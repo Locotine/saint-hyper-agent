@@ -368,20 +368,25 @@ export const ActivityThreadRow = memo(function ActivityThreadRow({
   );
 });
 
+const NO_REMOTE_ROWS: readonly ReactNode[] = [];
+
 /** The same accessible Snoozed section serves Activity and the classic sidebar. */
 export function SidebarSnoozedThreadsSection({
   threads,
   renderThreadRow,
   onVisibleThreadIdsChange,
+  remoteRows = NO_REMOTE_ROWS,
 }: {
   threads: readonly SidebarThreadSummary[];
   renderThreadRow: (thread: SidebarThreadSummary) => ReactNode;
   onVisibleThreadIdsChange?: (threadIds: readonly ThreadId[]) => void;
+  /** Connected hosts' snoozed threads, listed after this computer's. */
+  remoteRows?: readonly ReactNode[];
 }) {
   const [open, setOpen] = useState(false);
   const [extraPages, setExtraPages] = useState(0);
   const paging = resolveSidebarThreadListPaging({
-    totalCount: threads.length,
+    totalCount: threads.length + remoteRows.length,
     baseLimit: ACTIVITY_LIST_BASE_LIMIT,
     pageSize: ACTIVITY_LIST_PAGE_SIZE,
     requestedExtraPages: extraPages,
@@ -402,7 +407,7 @@ export function SidebarSnoozedThreadsSection({
     },
     [onVisibleThreadIdsChange],
   );
-  if (threads.length === 0) return null;
+  if (threads.length + remoteRows.length === 0) return null;
   return (
     <SidebarCollapsibleSection
       label="Snoozed"
@@ -410,6 +415,7 @@ export function SidebarSnoozedThreadsSection({
       onToggle={() => setOpen((current) => !current)}
     >
       {threads.slice(0, paging.previewLimit).map(renderThreadRow)}
+      {remoteRows.slice(0, Math.max(0, paging.previewLimit - threads.length))}
       <SidebarShowMoreRow
         canShowMore={paging.canShowMore}
         canShowLess={paging.canShowLess}
@@ -574,6 +580,7 @@ function ActivityFilterMenu({
 
 export function SidebarActivityView({
   threads,
+  remoteSnoozedRows,
   projectById,
   activeThreadId,
   visualActiveThreadId = activeThreadId,
@@ -604,6 +611,8 @@ export function SidebarActivityView({
   onAddProject,
 }: {
   threads: readonly SidebarThreadSummary[];
+  /** Connected hosts' snoozed threads, listed after this computer's. */
+  remoteSnoozedRows?: readonly ReactNode[];
   projectById: ReadonlyMap<ProjectId, Project>;
   activeThreadId: ThreadId | null;
   /** A hidden child can select its root row while the real chat still owns unread/draft state. */
@@ -1167,6 +1176,7 @@ export function SidebarActivityView({
         threads={model.snoozed}
         renderThreadRow={(thread) => renderRow(thread, false)}
         onVisibleThreadIdsChange={setSnoozedVisibleThreadIds}
+        {...(remoteSnoozedRows ? { remoteRows: remoteSnoozedRows } : {})}
       />
     </div>
   );

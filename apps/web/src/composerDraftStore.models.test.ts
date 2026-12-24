@@ -727,6 +727,17 @@ describe("composerDraftStore sticky composer settings", () => {
     expect(useComposerDraftStore.getState().stickyActiveProvider).toBe("codex");
   });
 
+  it("does not carry a Codex context window over to new threads", () => {
+    useComposerDraftStore
+      .getState()
+      .setStickyModelSelection(
+        modelSelection("codex", "gpt-5.6", { reasoningEffort: "high", contextWindow: "872k" }),
+      );
+    expect(useComposerDraftStore.getState().stickyModelSelectionByProvider.codex).toEqual(
+      modelSelection("codex", "gpt-5.6", { reasoningEffort: "high" }),
+    );
+  });
+
   it("preserves Claude Auto support through sticky updates, options, and hydration", () => {
     const store = useComposerDraftStore.getState();
     const threadId = ThreadId.makeUnsafe("thread-claude-auto-capability");

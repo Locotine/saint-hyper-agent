@@ -127,6 +127,14 @@ describe("host thread commands", () => {
 });
 
 describe("createHostThread", () => {
+  it("keeps worktree mode when the worktree is still to be made", async () => {
+    hostProviders = [status("claudeAgent", true)];
+    await createHostThread(hostId, projectId, { envMode: "worktree" });
+    expect(dispatchCommand).toHaveBeenLastCalledWith(
+      expect.objectContaining({ envMode: "worktree", worktreePath: null }),
+    );
+  });
+
   it("starts with Settings' default provider when the host has it", async () => {
     hostProviders = [status("codex", true), status("claudeAgent", true)];
     await createHostThread(hostId, projectId);

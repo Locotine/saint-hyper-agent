@@ -311,7 +311,12 @@ fn permission(control_id: &str, tool_use_id: &Value, mut result: Value) -> Strin
     if tool_use_id.is_string() {
         result["toolUseID"] = tool_use_id.clone();
     }
-    frame(json!({ "subtype": "success", "request_id": control_id, "response": result }))
+    success(&json!(control_id), result)
+}
+
+/// The line that answers the control request `id`.
+pub(super) fn success(id: &Value, response: Value) -> String {
+    frame(json!({ "subtype": "success", "request_id": id, "response": response }))
 }
 
 fn frame(response: Value) -> String {

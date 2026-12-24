@@ -46,6 +46,7 @@ import {
   githubIssueCommentMutationOptions,
   githubIssueDetailQueryOptions,
 } from "~/lib/githubInboxQueryOptions";
+import { useHostId } from "~/hosts/hostScope";
 import { pullRequestQueryErrorState } from "~/lib/pullRequestReactQuery";
 
 type IssueTab = "summary" | "timeline";
@@ -75,8 +76,9 @@ export function GitHubIssueDetailPanel({
   // The page remounts the panel per issue, so the tab starts on Summary for each one.
   const [tab, setTab] = useState<IssueTab>("summary");
   const queryClient = useQueryClient();
-  const detailQuery = useQuery(githubIssueDetailQueryOptions(input, { pollingEnabled }));
-  const commentMutation = useMutation(githubIssueCommentMutationOptions(queryClient));
+  const hostId = useHostId();
+  const detailQuery = useQuery(githubIssueDetailQueryOptions(input, { pollingEnabled, hostId }));
+  const commentMutation = useMutation(githubIssueCommentMutationOptions(queryClient, hostId));
   const detail = detailQuery.data;
   const { initialError, backgroundError } = pullRequestQueryErrorState(detailQuery);
   const { start: startItemThread, pendingAction } = useStartGitHubItemThread({

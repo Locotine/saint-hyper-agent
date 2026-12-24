@@ -614,6 +614,7 @@ async fn prepare(
         &spec["target"],
         availabilities.get(provider),
         Some(&workspace_root),
+        true,
     )
     .await?;
     let external_policy = context
@@ -2044,6 +2045,16 @@ pub(super) mod tests {
         assert_eq!(single["index"], 0);
         assert_eq!(single["title"], "Solo task");
         assert!(single["operationId"].as_str().is_some());
+        let effort = |thread: &Value| {
+            let shell = shell(&state, thread["threadId"].as_str().unwrap()).unwrap();
+            shell["modelSelection"]["options"]["reasoningEffort"].clone()
+        };
+        assert_eq!(effort(&single), "low");
+        // Without an effort, Saint matches it to the task.
+        running(&state, "t-9", "t-9:turn");
+        let open = json!({ "requestId": "open", "prompt": "Solo", "provider": "antigravity", "model": "Gemini 3.1 Pro" });
+        let open = body_of(&call_as(&state, "t-9", "saint_create_thread", open).await);
+        assert_eq!(effort(&open), "auto");
         assert!(single.get("threads").is_none());
 
         running(&state, "t-2", "t-2:turn");

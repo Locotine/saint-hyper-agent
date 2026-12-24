@@ -16,6 +16,7 @@ import { useQueries } from "@tanstack/react-query";
 import { useMemo, useRef } from "react";
 
 import { resolveSidebarThreadPullRequest } from "../components/Sidebar.logic";
+import { useHostId } from "../hosts/hostScope";
 import { gitResolvePullRequestQueryOptions, gitStatusQueryOptions } from "../lib/gitReactQuery";
 import type { SidebarThreadSummary } from "../types";
 
@@ -200,6 +201,7 @@ export function useThreadPullRequests(input: {
   readonly requireLiveStatus?: boolean;
 }): ReadonlyMap<ThreadId, ThreadPullRequest> {
   const { threads, projectCwdById, requireLiveStatus } = input;
+  const hostId = useHostId();
   const threadGitTargets = useMemo(
     () =>
       threads.map((thread) => ({
@@ -228,7 +230,7 @@ export function useThreadPullRequests(input: {
   );
   const threadGitStatusQueries = useQueries({
     queries: threadGitStatusCwds.map((cwd) => ({
-      ...gitStatusQueryOptions(cwd),
+      ...gitStatusQueryOptions(cwd, true, hostId),
       staleTime: THREAD_PR_STALE_TIME_MS,
       refetchInterval: THREAD_PR_REFETCH_INTERVAL_MS,
       ...(requireLiveStatus ? {} : { refetchOnWindowFocus: false, refetchOnReconnect: false }),
@@ -244,6 +246,7 @@ export function useThreadPullRequests(input: {
         cwd: target.cwd,
         reference: target.url,
         pollIntervalMs: THREAD_PR_REFETCH_INTERVAL_MS,
+        hostId,
       }),
       staleTime: THREAD_PR_STALE_TIME_MS,
       ...(requireLiveStatus ? {} : { refetchOnWindowFocus: false, refetchOnReconnect: false }),

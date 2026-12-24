@@ -2,7 +2,8 @@
 // Purpose: Lets a surface outside the sidebar (the open-thread tabs) open the sidebar's own
 //          thread context menu, optionally with rows of its own.
 // Layer: web UI utility
-// Exports: registerThreadContextMenu, showThreadContextMenu, ThreadContextMenuOptions
+// Exports: registerThreadContextMenu, showThreadContextMenu, ThreadContextMenuOptions,
+//          registerThreadSelectionMenu, showThreadSelectionMenu
 // Why: A thread has one menu wherever it is right-clicked. Its actions (rename, pin, handoff,
 //      fork, archive, delete) live in the sidebar, which is mounted next to every chat, so
 //      other surfaces call into it instead of rebuilding the menu.
@@ -46,5 +47,23 @@ export function showThreadContextMenu(
     return false;
   }
   void activeThreadContextMenuHandler(threadId, position, options);
+  return true;
+}
+
+type ThreadSelectionMenuHandler = (position: { x: number; y: number }) => Promise<void>;
+
+let activeThreadSelectionMenuHandler: ThreadSelectionMenuHandler | null = null;
+
+export function registerThreadSelectionMenu(handler: ThreadSelectionMenuHandler): () => void {
+  activeThreadSelectionMenuHandler = handler;
+  return () => {
+    if (activeThreadSelectionMenuHandler === handler) activeThreadSelectionMenuHandler = null;
+  };
+}
+
+/** Opens the menu for every selected thread, a remote host's included; false with no sidebar. */
+export function showThreadSelectionMenu(position: { x: number; y: number }): boolean {
+  if (!activeThreadSelectionMenuHandler) return false;
+  void activeThreadSelectionMenuHandler(position);
   return true;
 }

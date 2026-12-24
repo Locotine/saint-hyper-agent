@@ -2,6 +2,7 @@
 
 pub mod claude;
 pub mod claude_discovery;
+pub mod context_window;
 pub mod host_memory;
 pub mod codex;
 pub mod generic_cli;

@@ -12,8 +12,9 @@ import {
   applyClaudePromptEffortPrefix,
   claudeSelectionRequiresRestart,
   formatModelDisplayName,
+  contextWindowId,
+  contextWindowTokens,
   getClaudeContextWindowSuffix,
-  getDefaultAutoCompactWindow,
   getDefaultContextWindow,
   EMPTY_MODEL_CAPABILITIES,
   getModelCapabilities,
@@ -21,7 +22,6 @@ import {
   getPrimaryEffortOptionKey,
   humanizeModelSlug,
   hasContextWindowOption,
-  hasAutoCompactWindowOption,
   isClaudeUltrathinkPrompt,
   modelSelectionsEqual,
   normalizeAntigravityModelOptions,
@@ -419,28 +419,10 @@ describe("provider option descriptor helpers", () => {
     expect(descriptors[0]).toMatchObject({ id: "reasoningDepth", currentValue: "deep" });
   });
 
-  it("marks Auto as the default auto-compact option for a 1M Claude variant", () => {
+  it("offers Claude no context windows that the provider did not report", () => {
     const caps = getModelCapabilities("claudeAgent", "claude-fable-5-1[1m]");
-    const defaultDescriptor = getProviderOptionDescriptors({
-      provider: "claudeAgent",
-      caps,
-    }).find((descriptor) => descriptor.id === "autoCompactWindow");
-    const explicitDescriptor = getProviderOptionDescriptors({
-      provider: "claudeAgent",
-      caps,
-      selections: { autoCompactWindow: "200k" },
-    }).find((descriptor) => descriptor.id === "autoCompactWindow");
-
-    expect(defaultDescriptor).toMatchObject({
-      type: "select",
-      currentValue: "auto",
-      options: [
-        { id: "auto", label: "Auto (Claude Code)", isDefault: true },
-        { id: "200k", label: "200k" },
-        { id: "1m", label: "1M" },
-      ],
-    });
-    expect(explicitDescriptor).toMatchObject({ type: "select", currentValue: "200k" });
+    const descriptors = getProviderOptionDescriptors({ provider: "claudeAgent", caps });
+    expect(descriptors.map((descriptor) => descriptor.id)).toEqual(["effort"]);
   });
 });
 
@@ -448,17 +430,14 @@ describe("context window helpers", () => {
   it("separates Claude's real context capacity from its auto-compact budget", () => {
     const opusCaps = getModelCapabilities("claudeAgent", "claude-opus-4-6");
     expect(getDefaultContextWindow(opusCaps)).toBeNull();
-    expect(getDefaultAutoCompactWindow(opusCaps)).toBe("auto");
     expect(opusCaps.contextWindowTokens).toBe(1_000_000);
     expect(getModelCapabilities("claudeAgent", "claude-opus-4-5").contextWindowTokens).toBe(
       200_000,
     );
     const opus5Caps = getModelCapabilities("claudeAgent", "claude-opus-5");
     expect(opus5Caps.contextWindowTokens).toBe(1_000_000);
-    expect(getDefaultAutoCompactWindow(opus5Caps)).toBe("auto");
     const sonnet5Caps = getModelCapabilities("claudeAgent", "claude-sonnet-5");
     expect(sonnet5Caps.contextWindowTokens).toBe(1_000_000);
-    expect(getDefaultAutoCompactWindow(sonnet5Caps)).toBe("auto");
     expect(getDefaultContextWindow(getModelCapabilities("codex", "gpt-5.4"))).toBeNull();
   });
 
@@ -468,12 +447,20 @@ describe("context window helpers", () => {
     expect(getClaudeContextWindowSuffix("claude-fable-5-1")).toBeNull();
   });
 
-  it("validates auto-compact budgets against model capabilities", () => {
-    const opusCaps = getModelCapabilities("claudeAgent", "claude-opus-4-6");
-    expect(hasContextWindowOption(opusCaps, "1m")).toBe(false);
-    expect(hasAutoCompactWindowOption(opusCaps, "200k")).toBe(true);
-    expect(hasAutoCompactWindowOption(opusCaps, "1m")).toBe(true);
-    expect(hasAutoCompactWindowOption(opusCaps, "2m")).toBe(false);
+  it("names window sizes like the server", () => {
+    for (const [tokens, id] of [
+      [200_000, "200k"],
+      [872_000, "872k"],
+      [1_000_000, "1m"],
+      [131_072, "131072"],
+    ] as const) {
+      expect(contextWindowId(tokens)).toBe(id);
+      expect(contextWindowTokens(id)).toBe(tokens);
+    }
+    for (const id of ["auto", "", "0k", "m", null, undefined]) {
+      expect(contextWindowTokens(id)).toBeNull();
+    }
+    expect(hasContextWindowOption(getModelCapabilities("codex", "gpt-5.4"), "1m")).toBe(false);
   });
 });
 
@@ -619,15 +606,19 @@ describe("normalizeClaudeModelOptions", () => {
     });
   });
 
-  it("omits unsupported Claude auto-compact budgets", () => {
+  it("keeps any window the provider may offer and drops what names no size", () => {
     expect(
       normalizeClaudeModelOptions("claude-haiku-4-5", {
         thinking: false,
-        contextWindow: "1m",
+        contextWindow: "500k",
       }),
     ).toEqual({
       thinking: false,
+      autoCompactWindow: "500k",
     });
+    expect(
+      normalizeClaudeModelOptions("claude-haiku-4-5", { autoCompactWindow: "large" }),
+    ).toBeUndefined();
   });
 
   it("keeps Sonnet 5 xhigh and ultracode options while removing unsupported fast mode", () => {

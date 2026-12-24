@@ -40,7 +40,7 @@ import {
   type ProjectNormalizationInput,
 } from "./storeNormalization";
 import {
-  EMPTY_REMEMBERED_PROJECT_UI_STATE,
+  rememberedHostProjectUiState,
   forgetProjectState,
   projectCwdKey,
   rememberProjectState,
@@ -267,10 +267,11 @@ const turnDiffId = (summary: Thread["turnDiffSummaries"][number]): TurnId => sum
 
 /**
  * A remote host's store shares no remembered UI state with this computer, and must not
- * write to it: that state is keyed by cwd, and the same path can exist on both machines.
+ * write to it: that state is keyed by cwd, and the same path can exist on both machines. It
+ * only gets back the project icons chosen for that host.
  */
 function rememberedUiStateFor(state: AppState) {
-  return isLocalHostState(state) ? undefined : EMPTY_REMEMBERED_PROJECT_UI_STATE;
+  return isLocalHostState(state) ? undefined : rememberedHostProjectUiState(state.hostId ?? "");
 }
 
 export function upsertProject(

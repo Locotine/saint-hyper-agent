@@ -110,7 +110,18 @@ export function useHandleNewThread() {
     if (hostId !== LOCAL_HOST_ID) {
       return (async () => {
         try {
-          const threadId = await createHostThread(hostId, projectId);
+          const threadId = await createHostThread(
+            hostId,
+            projectId,
+            // A checkout prepared on the host (a pull request's branch or worktree) is kept;
+            // worktree mode without one creates it on the host with the first message.
+            {
+              envMode: options?.worktreePath ? "worktree" : options?.envMode,
+              worktreePath: options?.worktreePath,
+              branch: options?.branch,
+              entryPoint: options?.entryPoint,
+            },
+          );
           const scoped = scopeThread(hostId, threadId);
           if (options?.entryPoint === "terminal") {
             openTerminalThreadPage(scoped, { terminalOnly: true });

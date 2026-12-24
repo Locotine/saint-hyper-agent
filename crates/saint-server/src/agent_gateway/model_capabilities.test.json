@@ -88,11 +88,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-5-5."
@@ -120,11 +115,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": null
@@ -152,11 +142,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-9."
@@ -184,11 +169,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-sonnet-99-1-20991231."
@@ -229,11 +209,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/opus."
@@ -261,11 +236,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/sonnet[1m]."
@@ -293,11 +263,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-fable-5-2."
@@ -602,11 +567,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-fable-5-1."
@@ -634,11 +594,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-fable-5."
@@ -666,11 +621,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-5-5."
@@ -698,11 +648,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-5."
@@ -731,11 +676,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": ["ultrathink"],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-4-8."
@@ -764,11 +704,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": ["ultrathink"],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-4-7."
@@ -789,11 +724,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": ["ultrathink"],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-opus-4-6."
@@ -839,11 +769,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": [],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-sonnet-5."
@@ -864,11 +789,6 @@
       "supportsThinkingToggle": false,
       "promptInjectedEffortLevels": ["ultrathink"],
       "contextWindowOptions": [],
-      "autoCompactWindowOptions": [
-        { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-        { "value": "200k", "label": "200k" },
-        { "value": "1m", "label": "1M" }
-      ],
       "contextWindowTokens": 1000000
     },
     "effortError": "Target: Select a reasoning effort (effort) for claudeAgent/claude-sonnet-4-6."

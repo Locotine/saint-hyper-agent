@@ -55,6 +55,7 @@ import {
   pullRequestSetPinnedMutationOptions,
 } from "~/lib/pullRequestReactQuery";
 import { cn } from "~/lib/utils";
+import { useHostId } from "~/hosts/hostScope";
 import { useStore } from "~/store";
 import { formatShortTimestamp } from "~/timestampFormat";
 import { GitHubInboxFilterBar } from "./GitHubInboxFilterBar";
@@ -218,6 +219,7 @@ export function GitHubInbox({
   const isMobile = useIsMobile();
   const projects = useStore((store) => store.projects);
   const queryClient = useQueryClient();
+  const hostId = useHostId();
 
   const repositoryProjects = useMemo(
     () =>
@@ -244,9 +246,11 @@ export function GitHubInbox({
 
   // One list per state and sort; kind, project, involvement, label, and text filters apply below, so
   // switching them never reaches GitHub.
-  const listQuery = useQuery(githubInboxListQueryOptions(listState, settings.githubInboxSort));
-  const refreshMutation = useMutation(pullRequestsForceRefreshMutationOptions(queryClient));
-  const pinMutation = useMutation(pullRequestSetPinnedMutationOptions(queryClient));
+  const listQuery = useQuery(
+    githubInboxListQueryOptions(listState, settings.githubInboxSort, hostId),
+  );
+  const refreshMutation = useMutation(pullRequestsForceRefreshMutationOptions(queryClient, hostId));
+  const pinMutation = useMutation(pullRequestSetPinnedMutationOptions(queryClient, hostId));
   const activeActionCount = useIsMutating({
     mutationKey: pullRequestMutationKeys.action,
   });
@@ -308,7 +312,13 @@ export function GitHubInbox({
     if (search.involvement !== undefined) onSearchChange({ involvement: undefined });
   };
   const setProjectIds = (projectIds: ProjectId[]) => {
-    updateSettings({ githubInboxProjectIds: projectIds });
+    // One saved filter covers every machine; keep the choices made for the others.
+    const elsewhere = (settings.githubInboxProjectIds as ProjectId[]).filter(
+      (projectId) => !existingProjectIds.has(projectId),
+    );
+    updateSettings({
+      githubInboxProjectIds: [...elsewhere, ...projectIds],
+    });
     if (search.projectId !== undefined) onSearchChange({ projectId: undefined });
   };
   const setLabels = (labels: string[]) => updateSettings({ githubInboxLabels: labels });

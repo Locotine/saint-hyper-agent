@@ -12,7 +12,6 @@ const LOCAL_ROWS: LocalProjectMenuRows = {
   moveToSpace: <div role="menuitem">Move to space</div>,
   coordinator: null,
   hasArchivableThreads: true,
-  hasAnyThreads: true,
 };
 
 const screens: Awaited<ReturnType<typeof render>>[] = [];
@@ -26,6 +25,7 @@ async function mountMenu(local?: LocalProjectMenuRows) {
         onClose={() => undefined}
         onAction={onAction}
         pinLabel="Pin project"
+        hasThreads
         {...(local ? { local } : {})}
       />,
     ),
@@ -50,6 +50,8 @@ describe("ProjectContextMenu", () => {
       "Edit project",
       "Change project path…",
       "Pin project",
+      "Archive threads",
+      "Delete threads",
       "Remove",
     ]);
     await page.getByRole("menuitem", { name: "Remove" }).click();

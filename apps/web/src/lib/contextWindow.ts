@@ -5,7 +5,12 @@ import {
   type OrchestrationThreadActivity,
   type ThreadTokenUsageSnapshot,
 } from "@saint/contracts";
-import { normalizeModelSlug, stripClaudeContextWindowSuffix } from "@saint/shared/model";
+import {
+  contextWindowId,
+  contextWindowTokens,
+  normalizeModelSlug,
+  stripClaudeContextWindowSuffix,
+} from "@saint/shared/model";
 import { Schema } from "effect";
 
 const decodeClaudeCacheObservation = Schema.decodeUnknownOption(ClaudeCacheObservation);
@@ -76,11 +81,6 @@ export interface ContextWindowMeterDisplay {
   readonly compactLabel: string;
   readonly ariaLabel: string;
 }
-
-const KNOWN_CONTEXT_WINDOW_MAX_TOKENS = {
-  "200k": 200_000,
-  "1m": 1_000_000,
-} as const;
 
 export function isCompletedContextCompaction(activity: OrchestrationThreadActivity): boolean {
   if (activity.kind !== "context-compaction") {
@@ -179,6 +179,8 @@ export function deriveLatestContextWindowState(
 export interface ObservedClaudeContextBudget {
   readonly model: string;
   readonly maxTokens: number;
+  /** The model's whole window, when the runtime reported it. */
+  readonly rawMaxTokens?: number;
 }
 
 /** The context window a configuration activity applies: "auto" when cleared, else its size. */
@@ -205,8 +207,8 @@ export function deriveObservedClaudeContextBudget(
 ): ObservedClaudeContextBudget | null {
   // Walking back, reports gather until the configuration they ran under is reached; they
   // count only if that configuration matches the newest one.
-  const counted: Array<{ model: string; maxTokens: number }> = [];
-  let pending: Array<{ model: string; maxTokens: number }> = [];
+  const counted: ObservedClaudeContextBudget[] = [];
+  let pending: ObservedClaudeContextBudget[] = [];
   let newestConfiguredKey: string | null = null;
   for (let index = activities.length - 1; index >= 0; index -= 1) {
     const activity = activities[index];
@@ -227,17 +229,19 @@ export function deriveObservedClaudeContextBudget(
     const model = readClaudeCacheObservation(payload?.claudeCache)?.model;
     const maxTokens = asFiniteNumber(payload?.maxTokens);
     if (!model || maxTokens === null || maxTokens <= 0) continue;
-    pending.push({ model, maxTokens });
+    const rawMaxTokens = asFiniteNumber(payload?.rawMaxTokens);
+    pending.push({ model, maxTokens, ...(rawMaxTokens !== null ? { rawMaxTokens } : {}) });
   }
   // A history that never recorded its configuration still has one running session.
   if (newestConfiguredKey === null) counted.push(...pending);
   const newestModel = counted[0]?.model;
   if (newestModel === undefined) return null;
+  const reports = counted.filter((entry) => entry.model === newestModel);
+  const rawMaxTokens = Math.max(0, ...reports.map((entry) => entry.rawMaxTokens ?? 0));
   return {
     model: newestModel,
-    maxTokens: Math.max(
-      ...counted.filter((entry) => entry.model === newestModel).map((entry) => entry.maxTokens),
-    ),
+    maxTokens: Math.max(...reports.map((entry) => entry.maxTokens)),
+    ...(rawMaxTokens > 0 ? { rawMaxTokens } : {}),
   };
 }
 
@@ -249,23 +253,13 @@ export function deriveAppliedContextWindowSelection(
   const payload = asRecord(activity?.payload);
   if (payload?.cleared === true) return "auto";
   const maxTokens = asFiniteNumber(payload?.maxTokens);
-  return (
-    Object.entries(KNOWN_CONTEXT_WINDOW_MAX_TOKENS).find(
-      ([, tokens]) => tokens === maxTokens,
-    )?.[0] ?? null
-  );
+  return maxTokens === null || maxTokens <= 0 ? null : contextWindowId(maxTokens);
 }
 
 export function deriveSelectedContextWindowSnapshot(
   selectedValue: string | null | undefined,
 ): ContextWindowSnapshot | null {
-  const normalized = selectedValue?.trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  const maxTokens =
-    KNOWN_CONTEXT_WINDOW_MAX_TOKENS[normalized as keyof typeof KNOWN_CONTEXT_WINDOW_MAX_TOKENS] ??
-    null;
+  const maxTokens = contextWindowTokens(selectedValue);
   if (maxTokens === null) {
     return null;
   }
@@ -411,49 +405,65 @@ function formatContextWindowSelectionLabel(value: string | null | undefined): st
     return null;
   }
   if (normalized === "auto") return "Auto";
-  if (normalized === "1m") {
-    return "1M";
-  }
-  if (normalized === "200k") {
-    return "200k";
-  }
   return normalized.replace(/m$/u, "M");
 }
 
+interface WindowReport {
+  readonly maxTokens?: number | null | undefined;
+  readonly rawMaxTokens?: number | null | undefined;
+}
+
+/**
+ * The window behind the usable tokens a provider reports, which leave out what it reserves for
+ * compaction. `windows` are the sizes the provider offers for the model.
+ */
 export function inferContextWindowSelectionValue(
-  maxTokens: number | null | undefined,
+  reported: WindowReport | null,
+  windows: ReadonlyArray<string> = [],
 ): string | null {
-  if (maxTokens == null || !Number.isFinite(maxTokens) || maxTokens <= 0) {
+  const maxTokens = reported?.maxTokens ?? null;
+  if (maxTokens === null || !Number.isFinite(maxTokens) || maxTokens <= 0) {
     return null;
   }
-  const bestMatch = Object.entries(KNOWN_CONTEXT_WINDOW_MAX_TOKENS).reduce<{
-    value: string | null;
-    relativeDistance: number;
-  }>(
-    (best, [value, knownMaxTokens]) => {
-      const relativeDistance = Math.abs(maxTokens - knownMaxTokens) / knownMaxTokens;
-      return relativeDistance < best.relativeDistance ? { value, relativeDistance } : best;
-    },
-    { value: null, relativeDistance: Number.POSITIVE_INFINITY },
+  const sizes = [...windows.map(contextWindowTokens), reported?.rawMaxTokens ?? null];
+  let closest: { size: number; distance: number } | null = null;
+  for (const size of sizes) {
+    if (size === null || size <= 0) continue;
+    const distance = Math.abs(maxTokens - size) / size;
+    if (distance <= 0.2 && (closest === null || distance < closest.distance)) {
+      closest = { size, distance };
+    }
+  }
+  return closest === null ? null : contextWindowId(closest.size);
+}
+
+function observedWindowLabel(
+  reported: WindowReport | null,
+  windows: ReadonlyArray<string> | undefined,
+): string | null {
+  if (reported?.maxTokens == null) return null;
+  return formatContextWindowSelectionLabel(
+    inferContextWindowSelectionValue(reported, windows) ??
+      formatContextWindowTokens(reported.maxTokens),
   );
-  return bestMatch.relativeDistance <= 0.2 ? bestMatch.value : null;
 }
 
 export function deriveContextWindowSelectionStatus(input: {
   activeSnapshot: ContextWindowSnapshot | null;
   appliedValue?: string | null;
   selectedValue: string | null | undefined;
+  /** The windows the provider offers for the model. */
+  windows?: ReadonlyArray<string>;
 }): ContextWindowSelectionStatus {
   const activeValue =
     input.appliedValue === undefined
-      ? inferContextWindowSelectionValue(input.activeSnapshot?.maxTokens ?? null)
+      ? inferContextWindowSelectionValue(input.activeSnapshot, input.windows)
       : input.appliedValue;
   const selectedValue = input.selectedValue?.trim().toLowerCase() ?? null;
   const activeLabel =
-    formatContextWindowSelectionLabel(activeValue) ??
-    (input.appliedValue === undefined && input.activeSnapshot?.maxTokens != null
-      ? formatContextWindowTokens(input.activeSnapshot.maxTokens)
-      : null);
+    input.appliedValue === undefined
+      ? observedWindowLabel(input.activeSnapshot, input.windows)
+      : formatContextWindowSelectionLabel(activeValue);
   const selectedLabel = formatContextWindowSelectionLabel(selectedValue);
   const pendingSelectedLabel =
     selectedLabel !== null && activeValue !== null && selectedValue !== activeValue
@@ -475,23 +485,26 @@ export function deriveComposerContextWindowLabel(input: {
   status: ContextWindowSelectionStatus;
   /** Stable budget from `deriveObservedClaudeContextBudget`; preferred over the snapshot's. */
   observedBudget?: ObservedClaudeContextBudget | null;
+  /** The windows the provider offers for the model. */
+  windows?: ReadonlyArray<string>;
 }): string | null {
-  if (input.provider !== "claudeAgent") return null;
+  if (input.provider !== "claudeAgent") {
+    const { selectedLabel, activeLabel, pendingSelectedLabel } = input.status;
+    if (selectedLabel === null) return null;
+    return pendingSelectedLabel
+      ? `(${activeLabel} · ${pendingSelectedLabel} next)`
+      : `(${selectedLabel})`;
+  }
   const observedModel =
     input.observedBudget === undefined
       ? input.snapshot?.claudeCache?.model
       : input.observedBudget?.model;
-  const observedMaxTokens =
-    input.observedBudget === undefined
-      ? input.snapshot?.maxTokens
-      : input.observedBudget?.maxTokens;
+  const observed = input.observedBudget === undefined ? input.snapshot : input.observedBudget;
   const sameModel =
     observedModel !== undefined &&
     stripClaudeContextWindowSuffix(normalizeModelSlug(observedModel, "claudeAgent") ?? "") ===
       stripClaudeContextWindowSuffix(normalizeModelSlug(input.model, "claudeAgent") ?? "");
-  const budget = sameModel
-    ? formatContextWindowSelectionLabel(inferContextWindowSelectionValue(observedMaxTokens))
-    : null;
+  const budget = sameModel ? observedWindowLabel(observed, input.windows) : null;
   const { selectedLabel, activeLabel, pendingSelectedLabel } = input.status;
   const pending = pendingSelectedLabel ?? (!sameModel ? selectedLabel : null);
   if (budget) return pending ? `(${budget} · ${pending} next)` : `(${budget})`;

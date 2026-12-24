@@ -44,7 +44,12 @@ import {
   syncServerThreadDetailHotPath,
 } from "./storeProjection";
 import { applyOrchestrationEvents, applyOrchestrationEventsHotPath } from "./storeEventReducer";
-import { persistState, readPersistedState, rememberProjectState } from "./storePersistence";
+import {
+  persistState,
+  readPersistedState,
+  rememberHostProjectAppearance,
+  rememberProjectState,
+} from "./storePersistence";
 import { initialState, type AppState } from "./storeState";
 import { persistThreadVisitedState } from "./threadVisitedPersistence";
 import type { Project, ThreadWorkspacePatch } from "./types";
@@ -399,7 +404,12 @@ const appStoreCreator =
     },
     setProjectAppearanceLocally: (projectId, appearance) => {
       set((state) => setProjectAppearanceLocally(state, projectId, appearance));
-      if (hostId === LOCAL_HOST_ID) persistAppStateNow(get());
+      if (hostId === LOCAL_HOST_ID) {
+        persistAppStateNow(get());
+        return;
+      }
+      const project = get().projects.find((candidate) => candidate.id === projectId);
+      if (project) rememberHostProjectAppearance(hostId, project.cwd, project.appearance ?? null);
     },
     setError: (threadId, error) => set((state) => setError(state, threadId, error)),
     setThreadWorkspace: (threadId, patch) =>

@@ -121,23 +121,13 @@ fn model(provider: &Value, id: &str, model: &Value) -> Option<Value> {
         }
         row["supportedReasoningEfforts"] = json!(efforts);
     }
-    if let Some(window) = context_window(&model["limit"]["context"]) {
+    let window = model["limit"]["context"].as_u64().filter(|limit| *limit > 0);
+    if let Some(window) = window.map(saint_providers::context_window::id) {
         row["contextWindowOptions"] =
             json!([{ "value": window, "label": window.to_uppercase(), "isDefault": true }]);
         row["defaultContextWindow"] = json!(window);
     }
     Some(row)
-}
-
-fn context_window(limit: &Value) -> Option<String> {
-    let limit = limit.as_u64().filter(|limit| *limit > 0)?;
-    Some(if limit % 1_000_000 == 0 {
-        format!("{}m", limit / 1_000_000)
-    } else if limit % 1_000 == 0 {
-        format!("{}k", limit / 1_000)
-    } else {
-        limit.to_string()
-    })
 }
 
 /// The reasoning efforts among a model's variants. A server that lists variants has already

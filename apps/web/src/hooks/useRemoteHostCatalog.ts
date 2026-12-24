@@ -6,14 +6,16 @@
 import { sshHostId, type HostId } from "@saint/shared/hostId";
 import { useSyncExternalStore } from "react";
 
-import { useAppSettings, type SidebarThreadSortOrder } from "../appSettings";
+import { useAppSettings } from "../appSettings";
 import { hostStores, type HostStreamStatus } from "../hosts/hostStores";
 import {
   buildRemoteActivityThreadsFromState,
   buildRemoteCatalogFromState,
   type RemoteCatalogProject,
+  type RemoteCatalogSortOptions,
   type RemoteCatalogThread,
 } from "../lib/remoteHostCatalog";
+import { useRemoteProjectOrderStore } from "../remoteProjectOrderStore";
 
 export interface RemoteHostCatalog {
   readonly status: "loading" | "ready" | "error";
@@ -31,8 +33,7 @@ const catalogCache = new Map<
     summaries: unknown;
     hydrated: boolean;
     stream: HostStreamStatus;
-    sortOrder: SidebarThreadSortOrder;
-    attentionFirst: boolean;
+    options: RemoteCatalogSortOptions;
     result: RemoteHostCatalog;
   }
 >();
@@ -47,11 +48,7 @@ const activityCache = new Map<
 >();
 
 /** The host's catalog from its store, stable until something it shows changes. */
-function readHostCatalog(
-  hostId: HostId,
-  sortOrder: SidebarThreadSortOrder,
-  attentionFirst: boolean,
-): RemoteHostCatalog {
+function readHostCatalog(hostId: HostId, options: RemoteCatalogSortOptions): RemoteHostCatalog {
   const state = hostStores.peek(hostId)?.getState();
   const stream = hostStores.status(hostId);
   const projects = state?.projects;
@@ -64,12 +61,15 @@ function readHostCatalog(
     cached.summaries === summaries &&
     cached.hydrated === hydrated &&
     cached.stream === stream &&
-    cached.sortOrder === sortOrder &&
-    cached.attentionFirst === attentionFirst
+    cached.options.sortOrder === options.sortOrder &&
+    cached.options.attentionFirst === options.attentionFirst &&
+    cached.options.projectSortOrder === options.projectSortOrder &&
+    cached.options.manualProjectOrder === options.manualProjectOrder &&
+    cached.options.hideAutomationRunThreads === options.hideAutomationRunThreads
   ) {
     return cached.result;
   }
-  const entries = state ? buildRemoteCatalogFromState(state, { sortOrder, attentionFirst }) : [];
+  const entries = state ? buildRemoteCatalogFromState(state, options) : [];
   let result: RemoteHostCatalog;
   if (!hydrated) {
     result =
@@ -90,8 +90,7 @@ function readHostCatalog(
     summaries,
     hydrated,
     stream,
-    sortOrder,
-    attentionFirst,
+    options,
     result,
   });
   return result;
@@ -113,11 +112,19 @@ function readHostActivityThreads(hostId: HostId): readonly RemoteCatalogThread[]
 /** A host's projects and threads from its store, which `useRemoteHostStoreSync` keeps current. */
 export function useRemoteHostCatalog(hostKey: string | null): RemoteHostCatalog {
   const { settings } = useAppSettings();
-  const sortOrder = settings.sidebarThreadSortOrder;
-  const attentionFirst = settings.sidebarThreadAttentionFirst;
   const hostId = hostKey === null ? null : sshHostId(hostKey);
+  const manualProjectOrder = useRemoteProjectOrderStore((store) =>
+    hostId === null ? undefined : store.orderByHostId[hostId],
+  );
+  const options: RemoteCatalogSortOptions = {
+    sortOrder: settings.sidebarThreadSortOrder,
+    attentionFirst: settings.sidebarThreadAttentionFirst,
+    projectSortOrder: settings.sidebarProjectSortOrder,
+    manualProjectOrder,
+    hideAutomationRunThreads: !settings.showAutomationRunThreads,
+  };
   return useSyncExternalStore(hostStores.subscribe, () =>
-    hostId === null ? LOADING : readHostCatalog(hostId, sortOrder, attentionFirst),
+    hostId === null ? LOADING : readHostCatalog(hostId, options),
   );
 }
 

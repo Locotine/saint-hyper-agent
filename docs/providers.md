@@ -260,6 +260,16 @@ provider picker. Enabling a provider does not install its CLI or sign it in.
 
 New selections default to **Auto** across chat, automation, flows, and agent tasks. When no effort is selected, Saint leaves it to the provider. Models with multiple reasoning levels offer Auto alongside their specific levels. OpenCode variants remain separate from effort.
 
+Subagents also run on Auto: Saint picks the effort from the task text for threads created with
+`saint_create_thread(s)` and for Claude's own Agent tool. An effort named in the launch, a
+`worker-*` type, or a user-defined agent keeps its own setting. Codex chooses the effort of its
+native subagents itself.
+
+The model picker's **Context Window** row lists the sizes the installed provider reports. Codex
+sizes come from its model catalog; Claude sizes come from asking the CLI per model, and the
+answers are stored for a day. A model with a single size, or one the account cannot use, shows no
+row. Agents can pass the same choice when they create a thread.
+
 Providers expose different selection models:
 
 - A fixed catalog
@@ -438,10 +448,10 @@ a turn was interrupted, failed, or aborted for inactivity, Saint uses the full p
 recovery path. You can continue in the same task. Idle provider processes still shut down after
 10 minutes by default.
 
-### Claude Auto / 200k / 1M selection
+### Claude Context Window selection
 
-The auto-compact selector chooses an override, not a measured context limit. Auto leaves the
-window to Claude Code's settings and runtime. Explicit 200k or 1M targets are applied when the
+The Context Window selector chooses an override, not a measured context limit. Auto leaves the
+window to Claude Code's settings and runtime. Explicit targets are applied when the
 Claude process starts. Changing this override resumes the same native conversation in a new
 process once it is idle. Model-only changes, non-max effort, thinking and fast mode retain their
 existing live controls; max effort also requires a restart.
@@ -464,7 +474,7 @@ the tooltip still identifies Auto as the target. A pending change shows `(200k Â
 A new thread or missing/mismatched runtime provenance shows the explicit choice as `(1M next)`;
 an applied target with an unrecognized runtime budget is labeled `(1M target)`, not confirmed.
 No budget is inferred from the model catalog. Compact layouts retain the suffix in the button's
-title and accessible text alongside the hidden effort. Other providers are unchanged.
+title and accessible text alongside the hidden effort. Codex shows its chosen size the same way.
 See [Claude context configuration](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction).
 
 Restart/resume preserves the conversation and Saint's cache observations and counters, but

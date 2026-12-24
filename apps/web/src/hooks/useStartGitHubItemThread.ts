@@ -1,4 +1,3 @@
-import { scopeLocalProject } from "@saint/shared/hostId";
 // FILE: useStartGitHubItemThread.ts
 // Purpose: Hand a GitHub item to a fresh agent thread: for a pull request, prepare its branch
 //          (worktree or local, per Settings) first; then open a new draft thread in the chosen
@@ -9,6 +8,7 @@ import { scopeLocalProject } from "@saint/shared/hostId";
 // Exports: useStartGitHubItemThread, GitHubItemThreadAction
 
 import type { ProjectId } from "@saint/contracts";
+import { scopeProject } from "@saint/shared/hostId";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
@@ -17,7 +17,7 @@ import { toastManager } from "~/components/ui/toast";
 import { addChatPullRequestContext } from "~/lib/chatReferences";
 import { gitPreparePullRequestThreadMutationOptions } from "~/lib/gitReactQuery";
 import type { PullRequestContextDraft } from "~/lib/pullRequestContext";
-import { useStore } from "~/store";
+import { hostHandle, useHostId } from "~/hosts/hostScope";
 import { useProjectEnvironmentStore } from "~/projectEnvironmentStore";
 import { useHandleNewThread } from "./useHandleNewThread";
 
@@ -38,6 +38,8 @@ export function useStartGitHubItemThread(input: {
   workspaceRoot: string | null;
 }) {
   const queryClient = useQueryClient();
+  // The machine the item's project is on: its branch is prepared and its thread starts there.
+  const hostId = useHostId();
   const { settings } = useAppSettings();
   const { handleNewThread } = useHandleNewThread();
   const [pendingAction, setPendingAction] = useState<GitHubItemThreadAction | null>(null);
@@ -45,7 +47,7 @@ export function useStartGitHubItemThread(input: {
   // Shared git prepare mutation (instead of a raw native call) so Git status/snapshot caches
   // invalidate exactly like every other prepare-thread flow in the app.
   const prepareThreadMutation = useMutation(
-    gitPreparePullRequestThreadMutationOptions({ cwd: input.workspaceRoot, queryClient }),
+    gitPreparePullRequestThreadMutationOptions({ cwd: input.workspaceRoot, queryClient, hostId }),
   );
 
   // Promise chain instead of async/try-finally: React Compiler does not yet support
@@ -56,7 +58,7 @@ export function useStartGitHubItemThread(input: {
     setPendingAction(request.action);
     const mode =
       useProjectEnvironmentStore.getState().envModeByProjectId[
-        scopeLocalProject(request.projectId)
+        scopeProject(hostId, request.projectId)
       ] ?? settings.defaultThreadEnvMode;
     const pullRequestUrl = request.pullRequestUrl;
     // A toast stays visible when the initiating menu closes and during navigation.
@@ -70,8 +72,9 @@ export function useStartGitHubItemThread(input: {
       timeout: 0,
     });
     const targetCwd =
-      useStore.getState().projects.find((project) => project.id === request.projectId)?.cwd ??
-      undefined;
+      hostHandle(hostId)
+        .store.getState()
+        .projects.find((project) => project.id === request.projectId)?.cwd ?? undefined;
     const createThread =
       pullRequestUrl === undefined
         ? // An issue has no branch: the thread starts in the project like any new thread.
@@ -96,7 +99,7 @@ export function useStartGitHubItemThread(input: {
     void createThread
       .then(({ threadId, checkedOut }) => {
         if (!threadId) throw new Error("Could not create a draft thread for this item.");
-        addChatPullRequestContext(threadId, request.card({ checkedOut }));
+        addChatPullRequestContext(threadId, request.card({ checkedOut }), hostId);
       })
       .catch((error: unknown) => {
         toastManager.add({

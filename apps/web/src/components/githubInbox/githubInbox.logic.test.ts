@@ -130,6 +130,12 @@ function filters(overrides: Partial<GitHubInboxFilters> = {}): GitHubInboxFilter
 }
 
 describe("parseGitHubInboxSearch", () => {
+  it("names a connected host, never this computer or a malformed one", () => {
+    expect(parseGitHubInboxSearch({ host: "ssh:0a1b2c3d" })).toEqual({ host: "ssh:0a1b2c3d" });
+    expect(parseGitHubInboxSearch({ host: "local" })).toEqual({});
+    expect(parseGitHubInboxSearch({ host: "elsewhere" })).toEqual({});
+  });
+
   it("keeps valid overrides and selection, and drops everything else", () => {
     expect(
       parseGitHubInboxSearch({

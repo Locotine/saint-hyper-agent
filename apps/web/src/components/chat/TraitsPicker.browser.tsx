@@ -67,6 +67,23 @@ function ClaudeTraitsPickerHarness(props: {
   );
 }
 
+const CLAUDE_RUNTIME_MODEL_WITH_WINDOWS: ProviderModelDescriptor = {
+  slug: "claude-opus-4-6",
+  name: "Opus 4.6",
+  optionDescriptors: [
+    {
+      id: "autoCompactWindow",
+      label: "Context Window",
+      type: "select",
+      options: [
+        { id: "auto", label: "Auto (Claude Code)", isDefault: true },
+        { id: "200k", label: "200k" },
+        { id: "1m", label: "1M" },
+      ],
+    },
+  ],
+};
+
 async function mountClaudePicker(props?: {
   model?: string;
   runtimeModel?: ProviderModelDescriptor;
@@ -300,7 +317,10 @@ describe("TraitsPicker (Claude)", () => {
   it.each(["claude-opus-4-6", "claude-opus-4-6[1m]"])(
     "selects Auto and preserves explicit budgets for %s",
     async (model) => {
-      await using _ = await mountClaudePicker({ model });
+      await using _ = await mountClaudePicker({
+        model,
+        runtimeModel: CLAUDE_RUNTIME_MODEL_WITH_WINDOWS,
+      });
       await page.getByRole("button").click();
       await expect
         .element(page.getByRole("menuitemradio", { name: "Auto (Claude Code)" }))
@@ -327,6 +347,7 @@ describe("TraitsPicker (Claude)", () => {
     await using _ = await mountClaudePicker({
       model: "claude-opus-4-6",
       options: { autoCompactWindow: "200k" },
+      runtimeModel: CLAUDE_RUNTIME_MODEL_WITH_WINDOWS,
     });
 
     await page.getByRole("button").click();

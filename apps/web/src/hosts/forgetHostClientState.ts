@@ -15,6 +15,10 @@ import {
 } from "@saint/shared/hostId";
 
 import { useBrowserStateStore } from "../browserStateStore";
+import {
+  applyExternalSidebarUiState,
+  readSidebarUiStateSnapshot,
+} from "../components/Sidebar.uiState";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useDiffRenderModeStore } from "../diffRenderModeStore";
 import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
@@ -28,9 +32,11 @@ import { usePinnedThreadsStore } from "../pinnedThreadsStore";
 import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { useProjectInstructionsStore } from "../projectInstructionsStore";
 import { useRecentViewsStore } from "../recentViewsStore";
+import { useRemoteProjectOrderStore } from "../remoteProjectOrderStore";
 import { useRightDockStore } from "../rightDockStore";
 import { GITHUB_INBOX_DOCK_HOST_ID } from "../rightDockStore.logic";
 import { useSplitViewStore } from "../splitViewStore";
+import { forgetHostProjectAppearances } from "../storePersistence";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { useWorkflowRunUiStore } from "../workflowRunUiStore";
 import { clearRemoteHostThreadDetailTracking } from "./hostThreadDetail";
@@ -75,6 +81,19 @@ export function forgetHostClientState(hostId: HostId): void {
   const onHost = (id: ScopedId) => hostIdOf(id) === hostId;
 
   clearRemoteHostThreadDetailTracking(hostId);
+  forgetHostProjectAppearances(hostId);
+  useRemoteProjectOrderStore.getState().forgetHost(hostId);
+  const sidebarUi = readSidebarUiStateSnapshot();
+  const dismissedStatusKeys = withoutLooseHostKeys(
+    sidebarUi.dismissedThreadStatusKeyByThreadId,
+    hostId,
+  );
+  if (dismissedStatusKeys !== sidebarUi.dismissedThreadStatusKeyByThreadId) {
+    applyExternalSidebarUiState({
+      ...sidebarUi,
+      dismissedThreadStatusKeyByThreadId: dismissedStatusKeys,
+    });
+  }
 
   // Through the store action, so attachment blobs are released with the draft.
   const drafts = useComposerDraftStore.getState();

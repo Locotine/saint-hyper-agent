@@ -42,7 +42,12 @@ import { usePinnedThreadsStore } from "~/pinnedThreadsStore";
 import { useSpacesUiStore } from "~/spacesUiStore";
 import { persistAppStateNow, useStore } from "~/store";
 import { projectCwdKey, rememberProjectState } from "~/storePersistence";
-import { detectLocalDeviceMetadata, useUiSyncPresenceStore } from "./uiSyncPresenceStore";
+import {
+  detectLocalDeviceMetadata,
+  isEarlierUiSyncClientId,
+  useUiSyncPresenceStore,
+} from "./uiSyncPresenceStore";
+import { queuedTurnsKeyChanged, reconcileQueuedTurns } from "./uiSyncQueuedTurns";
 
 const APP_SETTINGS_STORAGE_KEY = "saint:app-settings:v1";
 const REMOTE_COLLAPSED_STORAGE_KEY = "saint:sidebar:remote-collapsed";
@@ -456,7 +461,6 @@ function applySnapshotToLocalStores(state: UiSyncState, selfClientId: string): v
         });
       }
     }
-    useUiSyncPresenceStore.getState().setAllRemoteQueuedTurns(state.drafts.queuedTurnsByThreadId);
   });
 }
 
@@ -824,6 +828,42 @@ export function startUiSyncCoordinator(): {
 
   captureLocalBaselines();
 
+  const queuedTurnsOp = (scopedThreadId: string): UiSyncOp => ({
+    kind: "drafts.setQueuedTurns",
+    scopedThreadId,
+    turns: (
+      useComposerDraftStore.getState().draftsByThreadId[scopedThreadId as ScopedThreadId]
+        ?.queuedTurns ?? []
+    ).map((turn) => ({
+      id: turn.id,
+      text: getQueuedTurnText(turn),
+      createdAt: turn.createdAt,
+      ownerClientId: selfClientId,
+    })),
+  });
+
+  /** Shows what other devices queued, and corrects the server's copy of this device's queue. */
+  const applyServerQueuedTurns = (
+    server: UiSyncState["drafts"]["queuedTurnsByThreadId"],
+    presences: Extract<UiSyncStreamEvent, { type: "snapshot" }>["presences"],
+  ) => {
+    const localIdsByThreadId = new Map(
+      Object.entries(useComposerDraftStore.getState().draftsByThreadId).map(([id, draft]) => [
+        id,
+        new Set(draft?.queuedTurns.map((turn) => turn.id)),
+      ]),
+    );
+    const { foreign, staleThreadIds } = reconcileQueuedTurns({
+      server,
+      localIdsByThreadId,
+      presences,
+      selfClientId,
+      isEarlierSelf: isEarlierUiSyncClientId,
+    });
+    useUiSyncPresenceStore.getState().setAllRemoteQueuedTurns(foreign);
+    sendOps(staleThreadIds.map(queuedTurnsOp));
+  };
+
   const handleStreamEvent = (event: UiSyncStreamEvent) => {
     if (disposed) return;
     if (event.type === "presenceUpdated") {
@@ -850,6 +890,7 @@ export function startUiSyncCoordinator(): {
         }
         hasInitialSnapshot = true;
         useUiSyncPresenceStore.getState().setSynced(true);
+        applyServerQueuedTurns(event.state.drafts.queuedTurnsByThreadId, event.presences);
       }
       pushPresence();
       return;
@@ -1156,19 +1197,10 @@ export function startUiSyncCoordinator(): {
 
       const nextQueued = draft?.queuedTurns ?? [];
       const nextQueuedKey = JSON.stringify(nextQueued.map((t) => [t.id, getQueuedTurnText(t)]));
-      if (prevQueuedTurnsKey.get(scopedId) !== nextQueuedKey) {
+      if (queuedTurnsKeyChanged(prevQueuedTurnsKey.get(scopedId), nextQueuedKey)) {
         if (nextQueued.length === 0) prevQueuedTurnsKey.delete(scopedId);
         else prevQueuedTurnsKey.set(scopedId, nextQueuedKey);
-        immediateOps.push({
-          kind: "drafts.setQueuedTurns",
-          scopedThreadId: scopedId,
-          turns: nextQueued.map((t) => ({
-            id: t.id,
-            text: getQueuedTurnText(t),
-            createdAt: t.createdAt,
-            ownerClientId: selfClientId,
-          })),
-        });
+        immediateOps.push(queuedTurnsOp(scopedId));
       }
     }
 

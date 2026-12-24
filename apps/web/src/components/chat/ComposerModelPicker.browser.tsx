@@ -844,6 +844,7 @@ describe("Claude composer budget suffix", () => {
         provider: "claudeAgent",
         model: slug,
         snapshot,
+        windows: ["200k", "1m"],
         status: deriveContextWindowSelectionStatus({
           activeSnapshot: snapshot,
           appliedValue: "1m",

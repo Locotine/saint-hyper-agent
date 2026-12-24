@@ -68,7 +68,7 @@ import { getThreadFromState } from "../threadDerivation";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import type { Project, SidebarThreadSummary } from "../types";
 
-const ARCHIVE_UNDO_TOAST_DURATION_MS = 8000;
+export const ARCHIVE_UNDO_TOAST_DURATION_MS = 8000;
 /**
  * How long a confirmed settle override may outlive its projection push. Well
  * past normal push latency: the expiry is a last resort against a lost or

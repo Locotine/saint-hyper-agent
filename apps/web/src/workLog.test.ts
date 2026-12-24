@@ -5520,6 +5520,39 @@ describe("deriveTimelineEntries", () => {
     },
   );
 
+  it("keeps a subagent's work below the messages its parent sends while it runs", () => {
+    const turnId = TurnId.makeUnsafe("launching-turn");
+    const at = (second: number) => `2026-12-23T08:23:0${second}Z`;
+    const brief = (key: string, second: number) => ({
+      id: MessageId.makeUnsafe(`subagent-brief:subagent:parent:call:${key}`),
+      role: "user" as const,
+      dispatchOrigin: "agent" as const,
+      text: "Compare the editors",
+      createdAt: at(second),
+      streaming: false,
+    });
+    const answer = (id: string, second: number) => ({
+      id: MessageId.makeUnsafe(id),
+      role: "assistant" as const,
+      turnId,
+      text: id,
+      createdAt: at(second),
+      streaming: false,
+    });
+    const entries = deriveTimelineEntries(
+      [brief("first", 0), answer("note", 2), brief("later", 3), answer("answer", 5)],
+      [],
+      [1, 4].map((second) => ({
+        id: `tool-${second}`,
+        turnId,
+        createdAt: at(second),
+        tone: "tool" as const,
+        label: "Running command",
+      })),
+    );
+    expect(entries.map((entry) => entry.createdAt)).toEqual([0, 1, 2, 3, 4, 5].map(at));
+  });
+
   it("keeps a block chronological when a server-written row carries an unrelated low sequence", () => {
     // Provider rows carry the runtime journal sequence; server-written rows
     // (checkpoint feedback) carry the orchestration sequence, which here is

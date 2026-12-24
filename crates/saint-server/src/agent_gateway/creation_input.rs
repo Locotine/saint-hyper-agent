@@ -315,7 +315,10 @@ fn option_fields(provider: &str) -> &'static [(&'static str, OptionKind)] {
     let table = TABLE.get_or_init(|| {
         use OptionKind::{Bool, Literal, Plain, Text};
         vec![
-            ("codex", vec![("reasoningEffort", Text), ("fastMode", Bool)]),
+            (
+                "codex",
+                vec![("reasoningEffort", Text), ("fastMode", Bool), ("contextWindow", Text)],
+            ),
             (
                 "claudeAgent",
                 vec![

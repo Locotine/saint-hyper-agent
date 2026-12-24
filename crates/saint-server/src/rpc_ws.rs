@@ -395,7 +395,7 @@ impl Drop for WsConnectionGuard {
                         let presence_list: Vec<Value> = ui.presence.values().cloned().collect();
                         let _ = st.events.ui_sync.send(json!({
                             "type": "presenceUpdated",
-                            "presence": presence_list,
+                            "presences": presence_list,
                         }));
                     }
                 });

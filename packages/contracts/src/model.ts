@@ -71,6 +71,7 @@ export const CodexModelOptions = Schema.Struct({
   // Codex runtime discovery can expose early-access effort values outside the built-in enum.
   reasoningEffort: Schema.optional(TrimmedNonEmptyString),
   fastMode: Schema.optional(Schema.Boolean),
+  contextWindow: Schema.optional(TrimmedNonEmptyString),
 });
 export type CodexModelOptions = typeof CodexModelOptions.Type;
 
@@ -140,7 +141,6 @@ export type ModelCapabilities = {
   readonly supportsThinkingToggle: boolean;
   readonly promptInjectedEffortLevels: readonly string[];
   readonly contextWindowOptions: readonly ContextWindowOption[];
-  readonly autoCompactWindowOptions?: readonly ContextWindowOption[];
   readonly contextWindowTokens?: number;
   readonly variantOptions?: readonly EffortOption[];
   readonly agentOptions?: readonly EffortOption[];
@@ -193,12 +193,6 @@ const CODEX_GPT_6_LUNA_CAPABILITIES: ModelCapabilities = {
 // Shared Claude building blocks. Capability shapes repeat across Claude
 // generations, so declare them once and let each model entry override only the
 // fields that genuinely differ (mirrors the CODEX_GPT_5_* pattern above).
-const CLAUDE_AUTO_COMPACT_WINDOWS: readonly ContextWindowOption[] = [
-  { value: "auto", label: "Auto (Claude Code)", isDefault: true },
-  { value: "200k", label: "200k" },
-  { value: "1m", label: "1M" },
-];
-
 function claudeApiEffortOption(
   value: ClaudeApiEffort,
   label: string,
@@ -235,7 +229,6 @@ const CLAUDE_NO_FAST_XHIGH_CAPABILITIES: ModelCapabilities = {
   supportsThinkingToggle: false,
   promptInjectedEffortLevels: [],
   contextWindowOptions: [],
-  autoCompactWindowOptions: CLAUDE_AUTO_COMPACT_WINDOWS,
   contextWindowTokens: 1_000_000,
 };
 
@@ -264,7 +257,6 @@ const CLAUDE_FLAGSHIP_CAPABILITIES: ModelCapabilities = {
   supportsThinkingToggle: false,
   promptInjectedEffortLevels: ["ultrathink"],
   contextWindowOptions: [],
-  autoCompactWindowOptions: CLAUDE_AUTO_COMPACT_WINDOWS,
   contextWindowTokens: 1_000_000,
 };
 

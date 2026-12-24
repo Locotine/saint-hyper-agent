@@ -7,7 +7,7 @@
 // Layer: GitHub inbox orchestration hook
 // Exports: useGitHubInboxSidechat
 
-import { scopeLocalThread } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, scopeThread, type HostId } from "@saint/shared/hostId";
 import type { ProjectId, ThreadId } from "@saint/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -36,7 +36,8 @@ import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
 import { createStandaloneSidechat, resolveSidechatRuntimeMode } from "~/lib/sidechatCreation";
 import { registerSidechatCreator } from "~/lib/sidechatCreatorRegistry";
 import { promoteThreadCreate } from "~/lib/threadCreatePromotion";
-import { readLocalNativeApi } from "~/nativeApi";
+import { hostHandle, useHostId } from "~/hosts/hostScope";
+import { resolveHostModelSelection } from "~/hosts/hostThreadCreate";
 import { selectRightDockState, useRightDockStore } from "~/rightDockStore";
 import { GITHUB_INBOX_DOCK_HOST_ID } from "~/rightDockStore.logic";
 import { useStore } from "~/store";
@@ -68,8 +69,8 @@ function liveSidechatId(sidechats: readonly SidebarThreadSummary[]): ThreadId | 
   return sidechats.find((thread) => !thread.sidechatExpiredAt)?.id ?? null;
 }
 
-function readItemSidechats(item: GitHubItemKey): readonly SidebarThreadSummary[] {
-  return createSidechatSummariesForGitHubItemSelector(item)(useStore.getState());
+function readItemSidechats(hostId: HostId, item: GitHubItemKey): readonly SidebarThreadSummary[] {
+  return createSidechatSummariesForGitHubItemSelector(item)(hostHandle(hostId).store.getState());
 }
 
 function showSidechat(threadId: ThreadId): void {
@@ -84,13 +85,14 @@ function showSidechat(threadId: ThreadId): void {
  * does for a new chat), so model, approvals, and recovery behave like any first send.
  */
 function enqueueItemQuestion(input: {
+  hostId: HostId;
   threadId: ThreadId;
   question: string;
   target: GitHubItemAgentTarget;
   modelSelection: ModelSelection;
   providerOptionsForDispatch: ReturnType<typeof getProviderStartOptions>;
 }): void {
-  useComposerDraftStore.getState().enqueueQueuedTurn(scopeLocalThread(input.threadId), {
+  useComposerDraftStore.getState().enqueueQueuedTurn(scopeThread(input.hostId, input.threadId), {
     id: randomUUID(),
     kind: "chat",
     createdAt: new Date().toISOString(),
@@ -121,6 +123,8 @@ function enqueueItemQuestion(input: {
 
 export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
   const queryClient = useQueryClient();
+  const hostId = useHostId();
+  const hostStore = hostHandle(hostId).store;
   const { settings } = useAppSettings();
   const threadsHydrated = useStore((store) => store.threadsHydrated);
   const dockState = useRightDockStore(
@@ -158,11 +162,11 @@ export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
   // reaches the thread list.
   useEffect(() => {
     if (!threadsHydrated) return;
-    const latest = selectItemSidechats(useStore.getState())[0]?.id ?? null;
+    const latest = selectItemSidechats(hostStore.getState())[0]?.id ?? null;
     const dock = useRightDockStore.getState();
     dock.setSidechatPaneThread(GITHUB_INBOX_DOCK_HOST_ID, latest);
     if (latest === null) dock.setDockOpen(GITHUB_INBOX_DOCK_HOST_ID, false);
-  }, [selectItemSidechats, threadsHydrated]);
+  }, [hostStore, selectItemSidechats, threadsHydrated]);
 
   const shortcutConfig = useQuery(serverConfigQueryOptions());
   const { focusSidechat } = useSidechatShortcut({
@@ -178,9 +182,21 @@ export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
     },
   });
 
-  // The same precedence a new chat uses: the last-used model, then the project's default.
-  const defaultModelSelectionFor = (projectId: ProjectId): ModelSelection => {
-    const project = useStore.getState().projects.find((entry) => entry.id === projectId);
+  // Provider start options (binary paths, homes) are this computer's; a host uses its own.
+  const providerOptionsFor = (modelSelection: ModelSelection) =>
+    hostId === LOCAL_HOST_ID
+      ? getProviderStartOptions(settings, modelSelection.instanceId)
+      : undefined;
+
+  // The same precedence a new chat uses: the last-used model, then the project's default. A host
+  // only runs the providers it has, so its choice follows a new chat's there.
+  const defaultModelSelectionFor = async (projectId: ProjectId): Promise<ModelSelection> => {
+    const project = hostStore.getState().projects.find((entry) => entry.id === projectId);
+    if (hostId !== LOCAL_HOST_ID) {
+      return resolveHostModelSelection(hostId, hostHandle(hostId).requireApi(), [
+        project?.defaultModelSelection,
+      ]);
+    }
     const draftStore = useComposerDraftStore.getState();
     return resolvePreferredComposerModelSelection({
       draft: {
@@ -203,50 +219,52 @@ export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
       number: target.source.number,
     });
     if (creatingKeys.current.has(key)) return Promise.resolve();
-    const api = readLocalNativeApi();
+    const api = hostHandle(hostId).api();
     if (!api) {
       toastManager.add({ type: "error", title: "Could not start a side chat" });
       return Promise.resolve();
     }
     creatingKeys.current.add(key);
     setPendingKeys(new Set(creatingKeys.current));
-    const modelSelection = defaultModelSelectionFor(target.projectId);
-    return createStandaloneSidechat({
-      api,
-      projectId: target.projectId,
-      context: githubItemSidechatContext(target.source),
-      itemTitle: target.source.title,
-      modelSelection,
-      runtimeMode: STANDALONE_SIDECHAT_RUNTIME_MODE,
-      dispatchCreate: (command) => promoteThreadCreate(command, api),
-      openSidechat: (threadId) => {
-        if (question) {
-          // The card travels with the queued turn; the user already wrote the question.
-          enqueueItemQuestion({
-            threadId,
-            question,
-            target,
-            modelSelection,
-            providerOptionsForDispatch: getProviderStartOptions(
-              settings,
-              modelSelection.instanceId,
-            ),
-          });
-        } else {
-          // Seed the card before the pane's composer mounts; the user writes the question.
-          addChatPullRequestContext(
-            threadId,
-            createGitHubItemContextDraft(target.source, { checkedOut: false }),
-          );
-        }
-        // Creation may finish after the user selected another item or left this page.
-        // Keep the created thread and its question, without replacing the current item's dock.
-        if (selectedKeyRef.current !== selectedKey) return;
-        showSidechat(threadId);
-        focusSidechat(threadId);
-      },
-      syncServerShellSnapshot: (snapshot) => useStore.getState().syncServerShellSnapshot(snapshot),
-    })
+    const create = (modelSelection: ModelSelection) =>
+      createStandaloneSidechat({
+        api,
+        projectId: target.projectId,
+        context: githubItemSidechatContext(target.source),
+        itemTitle: target.source.title,
+        modelSelection,
+        runtimeMode: STANDALONE_SIDECHAT_RUNTIME_MODE,
+        dispatchCreate: (command) => promoteThreadCreate(command, api, { hostId }),
+        openSidechat: (threadId) => {
+          if (question) {
+            // The card travels with the queued turn; the user already wrote the question.
+            enqueueItemQuestion({
+              hostId,
+              threadId,
+              question,
+              target,
+              modelSelection,
+              providerOptionsForDispatch: providerOptionsFor(modelSelection),
+            });
+          } else {
+            // Seed the card before the pane's composer mounts; the user writes the question.
+            addChatPullRequestContext(
+              threadId,
+              createGitHubItemContextDraft(target.source, { checkedOut: false }),
+              hostId,
+            );
+          }
+          // Creation may finish after the user selected another item or left this page.
+          // Keep the created thread and its question, without replacing the current item's dock.
+          if (selectedKeyRef.current !== selectedKey) return;
+          showSidechat(threadId);
+          focusSidechat(threadId);
+        },
+        syncServerShellSnapshot: (snapshot) =>
+          hostStore.getState().syncServerShellSnapshot(snapshot),
+      });
+    return defaultModelSelectionFor(target.projectId)
+      .then(create)
       .then((result) => {
         if (result.snapshotError) {
           toastManager.add({
@@ -275,7 +293,7 @@ export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
   /** Ask from a detail panel: reopen the item's live side chat, or start one seeded with it. */
   const ask = (target: GitHubItemAgentTarget) => {
     const existing = liveSidechatId(
-      readItemSidechats({
+      readItemSidechats(hostId, {
         projectId: target.projectId,
         repository: target.source.repository,
         number: target.source.number,
@@ -296,22 +314,21 @@ export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
   const askQuestion = (target: GitHubItemAgentTarget, question: string) => {
     const text = question.trim();
     if (!text) return;
-    const summaries = readItemSidechats({
+    const summaries = readItemSidechats(hostId, {
       projectId: target.projectId,
       repository: target.source.repository,
       number: target.source.number,
     });
     const existing = liveSidechatId(summaries);
     if (existing) {
-      const modelSelection =
-        summaries.find((thread) => thread.id === existing)?.modelSelection ??
-        defaultModelSelectionFor(target.projectId);
+      const modelSelection = summaries.find((thread) => thread.id === existing)!.modelSelection;
       enqueueItemQuestion({
+        hostId,
         threadId: existing,
         question: text,
         target,
         modelSelection,
-        providerOptionsForDispatch: getProviderStartOptions(settings, modelSelection.instanceId),
+        providerOptionsForDispatch: providerOptionsFor(modelSelection),
       });
       showSidechat(existing);
       return;
@@ -331,10 +348,10 @@ export function useGitHubInboxSidechat(selection: GitHubInboxSelection | null) {
     const loadSource =
       selection.kind === "issue"
         ? queryClient
-            .ensureQueryData(githubIssueDetailQueryOptions(input))
+            .ensureQueryData(githubIssueDetailQueryOptions(input, { hostId }))
             .then(githubItemCardSourceFromIssue)
         : queryClient
-            .ensureQueryData(pullRequestDetailQueryOptions(input))
+            .ensureQueryData(pullRequestDetailQueryOptions(input, { hostId }))
             .then(githubItemCardSourceFromPullRequest);
     return loadSource.then(
       (source) => createForTarget({ projectId: selection.projectId, source }),

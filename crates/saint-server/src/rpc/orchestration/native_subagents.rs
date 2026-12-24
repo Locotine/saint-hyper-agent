@@ -1392,6 +1392,18 @@ impl ChildConversationStreams {
         streams.find_map(|stream| stream.calls.call(tool_use_id))
     }
 
+    /// The new row of a launch that a subagent made, with its thread and turn.
+    pub(crate) fn set_effort(
+        &mut self,
+        tool_use_id: &str,
+        effort: &str,
+    ) -> Option<(String, String, crate::tool_rows::ToolRow)> {
+        self.streams.iter_mut().find_map(|(child, stream)| {
+            let row = stream.calls.set_effort(tool_use_id, effort)?;
+            Some((child.clone(), stream.turn_id.clone(), row))
+        })
+    }
+
     /// How a background subagent ended, on the thread that launched it.
     pub(crate) fn agent_finished(
         &mut self,
@@ -1964,6 +1976,9 @@ pub(crate) fn handle_claude_tool_use(
     );
 }
 
+/// How the summary starts that Claude gives itself in place of a conversation it compacted.
+const COMPACTION_SUMMARY: &str = "This session is being continued from a previous conversation";
+
 /// Text a subagent conversation received as a user turn: its brief, or a later message.
 fn claude_user_message_text(line: &Value) -> Option<String> {
     let content = line.pointer("/message/content")?;
@@ -2096,7 +2111,19 @@ pub(crate) fn handle_claude_child_line<FDelta, FAct, FReason, FSeal>(
             }
         }
         "user" => {
-            if let Some(text) = claude_user_message_text(line) {
+            let text = claude_user_message_text(line);
+            let compacted = line["isSynthetic"] == true
+                && text.as_ref().is_some_and(|text| text.starts_with(COMPACTION_SUMMARY));
+            if compacted {
+                let stream = streams.stream(&child_thread_id);
+                stream.settle_reasoning(state, &turn_id, emit_reasoning);
+                stream.mark_break();
+                let row = crate::claude_notices::compacted(json!({ "state": "compacted" }));
+                let (tone, kind) = (row.tone, row.kind);
+                // Nobody but Claude itself compacts a subagent, so the row does not say "manually".
+                let summary = "Context compacted";
+                emit_act(state, &child_thread_id, &turn_id, tone, kind, summary, row.payload);
+            } else if let Some(text) = text {
                 let key = trimmed(line.get("uuid")).unwrap_or_else(|| Uuid::new_v4().to_string());
                 subagents.record_brief(state, &child_thread_id, &key, &text);
             }
@@ -2636,6 +2663,8 @@ mod tests {
                 { "type": "tool_use", "id": "toolu_3", "name": "Agent", "input": { "name": "Deep", "prompt": "Go deeper" } }
             ] } }),
             json!({ "type": "user", "parent_tool_use_id": "toolu_1", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_2", "content": "..." }] } }),
+            // Claude compacts the subagent's conversation. That is no brief.
+            json!({ "type": "user", "parent_tool_use_id": "toolu_1", "uuid": "u-2", "isSynthetic": true, "message": { "role": "user", "content": [{ "type": "text", "text": format!("{COMPACTION_SUMMARY} that ran out of context.") }] } }),
         ];
         for line in &lines {
             let tool_use_id = claude_parent_tool_use_id(line).expect("child line");
@@ -2672,7 +2701,13 @@ mod tests {
             .map(|(_, k)| k.clone())
             .collect();
         // The nested agent never answered, so the end of the turn closes it.
-        let expected = ["tool.started", "tool.started", "tool.completed", "tool.completed"];
+        let expected = [
+            "tool.started",
+            "tool.started",
+            "tool.completed",
+            "context-compaction",
+            "tool.completed",
+        ];
         assert_eq!(kinds, expected);
         let briefs = messages(&state, &child);
         assert_eq!(briefs.len(), 1);

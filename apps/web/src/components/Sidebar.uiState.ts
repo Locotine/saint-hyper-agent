@@ -190,6 +190,18 @@ export function applyExternalSidebarUiState(input: SidebarUiState): void {
   }
 }
 
+/** Dismisses (or, with null, restores) one thread's status pill; every sidebar row follows it. */
+export function setDismissedThreadStatusKey(threadKey: string, statusKey: string | null): void {
+  const current = readSidebarUiState();
+  const { [threadKey]: previous, ...rest } = current.dismissedThreadStatusKeyByThreadId;
+  if ((previous ?? null) === statusKey) return;
+  applyExternalSidebarUiState({
+    ...current,
+    dismissedThreadStatusKeyByThreadId:
+      statusKey === null ? rest : { ...rest, [threadKey]: statusKey },
+  });
+}
+
 let snapshotRaw: string | null | undefined;
 let snapshot: SidebarUiState = DEFAULT_SIDEBAR_UI_STATE;
 

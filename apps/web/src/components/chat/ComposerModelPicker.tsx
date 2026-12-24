@@ -536,7 +536,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
         accountAccentColor={activeProviderTab?.accentColor}
         modelLabel={composerModelDisplayName(activeProvider, modelLabel)}
         statusLabel={resolveComposerTraitStatusLabel(currentTraitSelection)}
-        contextWindowLabel={activeProvider === "claudeAgent" ? props.contextWindowLabel : null}
+        contextWindowLabel={props.contextWindowLabel}
         showsFastBadge={showsComposerFastModeBadge(currentTraitSelection)}
         fastModeNotice={activeProvider === "claudeAgent" ? props.fastModeNotice : null}
         hideModelLabel={props.hideModelLabel}

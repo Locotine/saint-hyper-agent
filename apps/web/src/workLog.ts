@@ -3953,9 +3953,14 @@ function coalesceAdjacentMessageSegments(entries: TimelineEntry[]): TimelineEntr
   return runs.map((run) => (Array.isArray(run) ? (replacements.get(run) ?? run[0]!) : run));
 }
 
+// What an agent tells its subagent, at launch or later. All of the subagent's work carries the
+// launching turn's id, so none of these messages opens a turn that later work could belong to.
+const SUBAGENT_BRIEF_ID_PREFIX = "subagent-brief:";
+
 function startsNewUserTurn(message: ChatMessage): boolean {
   return (
     message.role === "user" &&
+    !message.id.startsWith(SUBAGENT_BRIEF_ID_PREFIX) &&
     // Effective dispatch semantics are recorded before an emulated steer waits
     // for interruption/promotion. Fall back to turn binding for events written
     // before startsNewTurn existed; native steers remain continuations.

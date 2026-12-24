@@ -688,7 +688,11 @@ export function gitResolvePullRequestQueryOptions(input: {
   hostId?: HostId;
 }) {
   return queryOptions({
-    queryKey: [...gitQueryKeys.pullRequest(input.cwd), input.reference] as const,
+    queryKey: [
+      ...gitQueryKeys.pullRequest(input.cwd),
+      input.reference,
+      ...hostKeyPart(input.hostId ?? LOCAL_HOST_ID),
+    ],
     queryFn: async () => {
       const api = gitApiFor(input.hostId ?? LOCAL_HOST_ID);
       if (!input.cwd || !input.reference) {
@@ -722,7 +726,13 @@ export function gitPullRequestSnapshotQueryOptions(input: {
 }) {
   return queryOptions({
     // Shares the ["git", "pull-request", cwd] prefix so existing invalidations cover it.
-    queryKey: [...gitQueryKeys.pullRequest(input.cwd), "snapshot", input.reference] as const,
+    // The host comes last: readers match the reference by its position in the key.
+    queryKey: [
+      ...gitQueryKeys.pullRequest(input.cwd),
+      "snapshot",
+      input.reference,
+      ...(input.hostId && input.hostId !== LOCAL_HOST_ID ? [input.hostId] : []),
+    ] as const,
     queryFn: async ({ client }) => {
       const readFence = capturePullRequestActionReadFence(client);
       const api = gitApiFor(input.hostId ?? LOCAL_HOST_ID);

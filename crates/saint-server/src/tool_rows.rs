@@ -173,6 +173,13 @@ impl ClaudeCalls {
         self.open.get(id)
     }
 
+    /// Updates the row of a subagent's launch with the effort Saint chose for it.
+    pub fn set_effort(&mut self, id: &str, effort: &str) -> Option<ToolRow> {
+        let (tool, input) = self.open.get_mut(id)?;
+        input["effort"] = json!(effort);
+        claude_row(Phase::Updated, tool, input, id, Map::new(), "inProgress")
+    }
+
     /// Updates the row of a background subagent with how it ended.
     pub fn agent_finished(&mut self, id: &str, status: &str) -> Option<ToolRow> {
         let (tool, input) = self.agents.remove(id)?;

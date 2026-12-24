@@ -225,8 +225,18 @@ export function getDefaultContextWindow(caps: ModelCapabilities): string | null 
   return caps.contextWindowOptions.find((option) => option.isDefault)?.value ?? null;
 }
 
-export function hasAutoCompactWindowOption(caps: ModelCapabilities, value: string): boolean {
-  return caps.autoCompactWindowOptions?.some((option) => option.value === value) ?? false;
+/** The size a context window id such as `200k` or `1m` names; `null` for `auto`. */
+export function contextWindowTokens(id: string | null | undefined): number | null {
+  const match = /^(\d+)([km]?)$/u.exec(id?.trim().toLowerCase() ?? "");
+  if (!match) return null;
+  const tokens = Number(match[1]) * (match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1);
+  return tokens > 0 ? tokens : null;
+}
+
+/** The id of a context window size; the server names the windows providers report the same way. */
+export function contextWindowId(tokens: number): string {
+  if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}m`;
+  return tokens % 1_000 === 0 ? `${tokens / 1_000}k` : `${tokens}`;
 }
 
 // Claude model ids may carry a context-window qualifier, e.g. `claude-fable-5-1[1m]`.
@@ -239,10 +249,6 @@ export function getClaudeContextWindowSuffix(model: string | null | undefined): 
 
 export function stripClaudeContextWindowSuffix(model: string): string {
   return model.replace(CLAUDE_CONTEXT_WINDOW_SUFFIX_PATTERN, "");
-}
-
-export function getDefaultAutoCompactWindow(caps: ModelCapabilities): string | null {
-  return caps.autoCompactWindowOptions?.find((option) => option.isDefault)?.value ?? null;
 }
 
 export function resolveLabeledOptionValue(
@@ -403,20 +409,6 @@ function legacyCapabilityDescriptors(
         ...(option.isDefault ? { isDefault: true as const } : {}),
       })),
       ...(defaultContextWindowOption ? { currentValue: defaultContextWindowOption.value } : {}),
-    });
-  }
-  if (caps.autoCompactWindowOptions && caps.autoCompactWindowOptions.length > 0) {
-    const defaultOption = caps.autoCompactWindowOptions.find((option) => option.isDefault);
-    descriptors.push({
-      id: "autoCompactWindow",
-      label: "Auto-compact",
-      type: "select",
-      options: caps.autoCompactWindowOptions.map((option) => ({
-        id: option.value,
-        label: option.label,
-        ...(option.isDefault ? { isDefault: true as const } : {}),
-      })),
-      ...(defaultOption ? { currentValue: defaultOption.value } : {}),
     });
   }
   if (caps.supportsFastMode) {
@@ -728,7 +720,6 @@ export function normalizeClaudeModelOptions(
   caps: ModelCapabilities = getModelCapabilities("claudeAgent", model),
 ): ClaudeModelOptions | undefined {
   const defaultReasoningEffort = getDefaultEffort(caps);
-  const defaultAutoCompactWindow = getDefaultAutoCompactWindow(caps);
   const resolvedEffort = trimOrNull(modelOptions?.effort);
   const resolvedAutoCompactWindow =
     trimOrNull(modelOptions?.autoCompactWindow) ?? trimOrNull(modelOptions?.contextWindow);
@@ -741,12 +732,9 @@ export function normalizeClaudeModelOptions(
     resolvedEffort !== defaultReasoningEffort
       ? resolvedEffort
       : undefined;
+  // Only the provider knows a model's windows; the server drops one that the model lacks.
   const autoCompactWindow =
-    resolvedAutoCompactWindow &&
-    hasAutoCompactWindowOption(caps, resolvedAutoCompactWindow) &&
-    resolvedAutoCompactWindow !== defaultAutoCompactWindow
-      ? resolvedAutoCompactWindow
-      : undefined;
+    contextWindowTokens(resolvedAutoCompactWindow) === null ? null : resolvedAutoCompactWindow;
   const thinking =
     caps.supportsThinkingToggle && modelOptions?.thinking === false ? false : undefined;
   const fastMode = caps.supportsFastMode && modelOptions?.fastMode === true ? true : undefined;

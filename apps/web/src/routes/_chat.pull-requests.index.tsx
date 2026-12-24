@@ -4,6 +4,7 @@
 //          GitHubInbox. The shell is a flex row: the Ask side chat docks beside the inset.
 // Layer: Route
 
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 
 import {
@@ -23,6 +24,7 @@ import {
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
 import { RouteSurfaceHeader } from "~/components/RouteSurface";
 import { useGitHubInboxSidechat } from "~/components/githubInbox/useGitHubInboxSidechat";
+import { HostScope } from "~/hosts/hostScope";
 import { cn } from "~/lib/utils";
 
 export const Route = createFileRoute("/_chat/pull-requests/")({
@@ -31,6 +33,16 @@ export const Route = createFileRoute("/_chat/pull-requests/")({
 });
 
 function GitHubInboxRouteView() {
+  const hostId = Route.useSearch().host ?? LOCAL_HOST_ID;
+  // Keyed: another machine's list starts fresh instead of carrying this one's page state.
+  return (
+    <HostScope key={hostId} hostId={hostId}>
+      <GitHubInboxPage />
+    </HostScope>
+  );
+}
+
+function GitHubInboxPage() {
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const updateSearch = (patch: GitHubInboxSearchPatch) =>

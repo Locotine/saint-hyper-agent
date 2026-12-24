@@ -4,6 +4,10 @@ import {
   parseScopedThreadId,
   scopeLocalThread,
   scopeLocalProject,
+  isRemoteThreadParam,
+  unscopeThread,
+  type ScopedThreadId,
+  type ThreadRef,
   LOCAL_HOST_ID,
   localProjectId,
   localProjectIds,
@@ -23,7 +27,6 @@ import {
   ClockIcon,
   CodeReviewIcon,
   CustomizeIcon,
-  GitBranchIcon,
   GiftIcon,
   InboxIcon,
   KanbanIcon,
@@ -42,15 +45,10 @@ import {
   TemporaryThreadIcon,
   TerminalIcon,
   TriangleAlertIcon,
-  WorktreeIcon,
   XIcon,
 } from "~/lib/icons";
 import { createCentralIconComponent } from "~/lib/central-icons";
-import {
-  PR_STATE_PRESENTATION_ICONS,
-  resolvePrStatePresentation,
-} from "~/components/pullRequest/pullRequestStatePresentation";
-import { PinStatusIcon, pinActionLabel } from "~/lib/pin";
+import { pinActionLabel } from "~/lib/pin";
 import { useTasksNeedingAttentionCount, useTodoEventSubscription } from "./tasks/useTodos";
 import { THREAD_CONTEXT_MENU_ICONS } from "~/lib/contextMenuIcons";
 import { ensureLocalNativeApi } from "~/nativeApi";
@@ -81,26 +79,8 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import {
-  DndContext,
-  type DragCancelEvent,
-  type CollisionDetection,
-  PointerSensor,
-  type DragStartEvent,
-  closestCorners,
-  pointerWithin,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from "@dnd-kit/core";
-import {
-  arrayMove,
-  SortableContext,
-  useSortable,
-  verticalListSortingStrategy,
-} from "@dnd-kit/sortable";
-import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-kit/modifiers";
-import { CSS } from "@dnd-kit/utilities";
+import type { DragEndEvent } from "@dnd-kit/core";
+import { arrayMove } from "@dnd-kit/sortable";
 import {
   type AutomationDefinition,
   type AutomationListResult,
@@ -153,9 +133,9 @@ import { useRailShellStore } from "../railShellStore";
 import { isElectron } from "../env";
 import { useRemoteSshState } from "../hooks/useRemoteSshState";
 import { addHostProjectAtPath } from "../hosts/hostThreadCreate";
+import { useRemoveHostThreads } from "../hooks/useRemoveHostThreads";
 import { useHostSearchThreads } from "../hosts/hostSearchThreads";
 import { remoteHostAlias, remoteHostRows } from "./settings/remoteHostsSettingsModel";
-import { formatRelativeTime } from "../lib/relativeTime";
 import { useAllHostProjects } from "../hosts/hostStores";
 import {
   AddProjectOnHostButton,
@@ -220,8 +200,6 @@ import {
   pullRequestQueryKeys,
 } from "../lib/pullRequestReactQuery";
 import { prefetchModelsForNewThread } from "../lib/providerModelPrefetch";
-import { resolveProviderDiscoveryCwd } from "../lib/providerDiscovery";
-import { modelQueryOptionsForProviderInstance } from "../hooks/useProviderModelCatalog";
 import {
   hasReconciledServerProviderStatuses,
   serverConfigQueryOptions,
@@ -237,14 +215,16 @@ import { createGroupProject, isGroupContainerProject } from "../lib/groupProject
 import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useLatestProjectStore } from "../latestProjectStore";
-import {
-  resolveThreadEnvironmentPresentation,
-  type ForkThreadTarget,
-} from "../lib/threadEnvironment";
+import { type ForkThreadTarget } from "../lib/threadEnvironment";
 import { canForkThread, dispatchThreadFork } from "../lib/threadFork";
 import { contextMenuGroup } from "../lib/contextMenuGroup";
 import { buildThreadContextMenuItems } from "../lib/threadContextMenuItems";
-import { registerThreadContextMenu, type ThreadContextMenuOptions } from "../lib/threadContextMenu";
+import {
+  registerThreadContextMenu,
+  registerThreadSelectionMenu,
+  type ThreadContextMenuOptions,
+} from "../lib/threadContextMenu";
+import { hostHandle } from "../hosts/hostScope";
 import { gitBranchesQueryOptions } from "../lib/gitReactQuery";
 import { resolveComposerSlashRootBranch } from "../composerSlashCommands";
 import { dispatchThreadRename } from "../lib/threadRename";
@@ -259,7 +239,6 @@ import {
 import {
   applyAutomationEvent,
   automationQueryKey,
-  formatCadence,
   groupAutomationsByContinuedThread,
 } from "../routes/-automations.shared";
 import { useIsMobile } from "../hooks/useMediaQuery";
@@ -285,19 +264,14 @@ import { AppRailMoreMenu } from "./AppRailMoreMenu";
 import { AppRailUsage } from "./AppRailUsage";
 import { HyperAgentRailStatus } from "./HyperAgentRailStatus";
 import { useFlowAttention } from "./flows/FlowAttention";
-import { ProjectDisclosureChevron, ProjectSidebarIcon } from "./ProjectSidebarIcon";
-import { ThreadHoverCardContent } from "./ThreadHoverCardContent";
+import { ProjectSidebarIcon } from "./ProjectSidebarIcon";
 import { ProjectHoverCardContent } from "./ProjectHoverCardContent";
 import {
   SIDEBAR_HOVER_CARD_POPUP_PROPS,
   SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME,
   SIDEBAR_HOVER_CARD_TRIGGER_PROPS,
 } from "./sidebarHoverCardStyles";
-import {
-  abbreviateHomePath,
-  createProjectHoverCardAnchor,
-  createThreadHoverCardAnchor,
-} from "./sidebarHoverCardAnchors";
+import { abbreviateHomePath, createProjectHoverCardAnchor } from "./sidebarHoverCardAnchors";
 import { LazySidebarPreviewCard, LazySidebarTooltip } from "./SidebarLazyHoverCard";
 import { PreviewCardPopup, PreviewCardTrigger } from "./ui/preview-card";
 import {
@@ -322,9 +296,37 @@ import { SidebarLeadingIcon } from "./SidebarLeadingIcon";
 import { SidebarPrimaryAction } from "./SidebarPrimaryAction";
 import { RailAutomationsPanel } from "./RailAutomationsPanel";
 import { SIDEBAR_PANEL_TITLE_CLASS_NAME, SidebarPanelTitle } from "./SidebarPanelTitle";
-import { SidebarMetaChipStack } from "./SidebarMetaChip";
 import { ThreadRowTrailingCluster } from "./ThreadRowTrailingCluster";
-import { RemoteThreadRow, useRemotePinnedThreads } from "./RemoteThreadRow";
+import {
+  resolveThreadRowMetaChips,
+  resolveThreadRowPrChip,
+  SidebarThreadHoverCardPopup,
+  terminalStatusFromThreadState,
+} from "./threadRowPresentation";
+import { ProjectRunIndicatorDot, SidebarProjectHeaderRow } from "./SidebarProjectHeaderRow";
+import {
+  preventFocusOnMouseDown,
+  SidebarThreadPagingRow,
+  THREAD_PREVIEW_LIMIT,
+  THREAD_PREVIEW_PAGE_SIZE,
+} from "./SidebarThreadPagingRow";
+import {
+  RemoteThreadRow,
+  useRemotePinnedThreads,
+  useRemoteSnoozedThreads,
+} from "./RemoteThreadRow";
+import {
+  mergeSidebarThreadOrder,
+  readHostAttentionCandidates,
+  readVisibleRemoteThreadIds,
+  RemoteThreadJumpLabels,
+  useOpenHostThread,
+} from "./remoteThreadNavigation";
+import {
+  SidebarSortableProjects,
+  type SortableProjectHandleProps,
+} from "./SidebarSortableProjects";
+import { markHostThreadUnread } from "./useRemoteThreadMenu";
 import { NestedThreadsToggle, SidebarNestedThreads } from "./SidebarNestedThreads";
 import {
   agentThreadParents,
@@ -334,15 +336,11 @@ import {
 import { useNestedThreadsStore } from "../nestedThreadsStore";
 import { SidebarRowHoverActions } from "./SidebarRowHoverActions";
 import { SidebarSectionToolbar } from "./SidebarSectionToolbar";
-import { SidebarGlyph, sidebarGlyphClass, SIDEBAR_TRAILING_ICON_CLASS } from "./sidebarGlyphs";
-import { SidebarStatusTrailingGlyph } from "./SidebarStatusTrailingGlyph";
+import { sidebarGlyphClass, SIDEBAR_TRAILING_ICON_CLASS } from "./sidebarGlyphs";
 import { ThreadArchiveActionButton } from "./ThreadArchiveActionButton";
 import { ThreadDeleteActionButton } from "./ThreadDeleteActionButton";
 import { ThreadPinToggleButton } from "./ThreadPinToggleButton";
-import {
-  SidebarThreadRowContent,
-  type SidebarThreadTerminalStatus,
-} from "./SidebarThreadRowContent";
+import { SidebarThreadRowContent } from "./SidebarThreadRowContent";
 import { GroupSettingsDialog } from "./chat/group/GroupSettingsDialog";
 import { SidebarGroupsSurface } from "./SidebarGroupsSurface";
 import {
@@ -395,7 +393,6 @@ import {
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
 import { Popover, PopoverPopup } from "./ui/popover";
-import { StatusDot } from "./ui/status-chip";
 import { DisclosureChevron } from "./ui/DisclosureChevron";
 import { Input } from "./ui/input";
 import {
@@ -469,13 +466,10 @@ import {
   type SettingsBackTarget,
   resolveSidebarNewThreadEnvMode,
   resolveSidebarProjectRowLabel,
-  resolveThreadHoverCardMetadata,
   resolveThreadProjectLabel,
   resolveThreadRowAriaLabel,
   resolveThreadRowClassName,
   resolveThreadStatusPill,
-  resolveThreadStatusTrailingIndicator,
-  type ThreadStatusPill,
   type SidebarDerivedProjectData,
   type SidebarActionBadge,
   type SidebarView,
@@ -499,7 +493,6 @@ import {
   canContinueThreadHandoff,
   resolveAvailableHandoffTargets,
   resolveThreadHandoffAvailability,
-  resolveThreadHandoffBadgeLabel,
   type ThreadHandoffTarget,
 } from "../lib/threadHandoff";
 import { isTerminalFocused } from "../lib/terminalFocus";
@@ -507,9 +500,6 @@ import { beginThreadDrag, endThreadDrag } from "../lib/threadDrag";
 import { useDiffRouteSearch } from "../hooks/useDiffRouteSearch";
 import { normalizeSettingsSection, type SettingsSectionId } from "../settingsNavigation";
 import {
-  sidebarHoverRevealHideClassName,
-  SIDEBAR_HEADER_LEADING_ACTION_CLASS_NAME,
-  SIDEBAR_HEADER_LEADING_ACTION_REVEAL_CLASS_NAME,
   SIDEBAR_HEADER_ROW_CLASS_NAME,
   SIDEBAR_NESTED_LIST_GAP_CLASS_NAME,
   SIDEBAR_NESTED_LIST_OFFSET_CLASS_NAME,
@@ -599,14 +589,6 @@ const subscribeGitHubProvisioningCapability = (listener: () => void) =>
 const readGitHubProvisioningCapability = () =>
   readNativeApiServerCapability(WS_GITHUB_PROJECT_PROVISIONING_CAPABILITY);
 const readGitHubProvisioningServerCapability = () => false;
-const THREAD_PREVIEW_LIMIT = 5;
-// Each "Show more" click reveals this many extra rows; "Show less" hides them again page by page.
-const THREAD_PREVIEW_PAGE_SIZE = 5;
-// Mouse clicks must not focus the paging buttons, or the focus ring lingers as a solid block
-// after the click; they should only light up on hover/press. Keyboard focus is unaffected.
-const preventFocusOnMouseDown = (event: React.MouseEvent) => {
-  event.preventDefault();
-};
 const SIDEBAR_SORT_LABELS: Record<SidebarProjectSortOrder, string> = {
   updated_at: "Last user message",
   created_at: "Created at",
@@ -645,9 +627,6 @@ type ProjectContextMenuState = {
 const PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME = SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME;
 const PROJECT_CONTEXT_MENU_ICON_CLASS_NAME = SIDEBAR_CONTEXT_MENU_ICON_CLASS_NAME;
 
-// Same gap and tone as the Chats header chevron.
-const PROJECT_ROW_CHEVRON_CLASS_NAME = "-ml-1 text-muted-foreground/79";
-
 function ProjectContextMenuIcon({ icon }: { icon: LucideIcon }) {
   return <SidebarContextMenuIcon icon={icon} />;
 }
@@ -673,6 +652,16 @@ function readDebugFeatureFlagsMenuVisibility(): boolean {
   }
 }
 
+const NO_THREAD_IDS: ReadonlySet<ThreadId> = new Set();
+
+/** The open thread as the shortcuts name it: a host's by its scoped id. */
+function shortcutActiveThreadId(
+  routeThreadId: ThreadId | null,
+  localThreadId: ThreadId | null,
+): ThreadId | null {
+  return routeThreadId && isRemoteThreadParam(routeThreadId) ? routeThreadId : localThreadId;
+}
+
 function threadJumpLabelMapsEqual(
   left: ReadonlyMap<ThreadId, string>,
   right: ReadonlyMap<ThreadId, string>,
@@ -696,15 +685,8 @@ function buildThreadJumpLabelMap(input: {
   keybindings: ResolvedKeybindingsConfig;
   platform: string;
   terminalOpen: boolean;
-  threadJumpCommandByThreadId: ReadonlyMap<
-    ThreadId,
-    NonNullable<ReturnType<typeof threadJumpCommandForIndex>>
-  >;
+  threadIds: readonly ThreadId[];
 }): ReadonlyMap<ThreadId, string> {
-  if (input.threadJumpCommandByThreadId.size === 0) {
-    return EMPTY_THREAD_JUMP_LABELS;
-  }
-
   const shortcutLabelOptions = {
     platform: input.platform,
     context: {
@@ -713,7 +695,9 @@ function buildThreadJumpLabelMap(input: {
     },
   } as const;
   const mapping = new Map<ThreadId, string>();
-  for (const [threadId, command] of input.threadJumpCommandByThreadId) {
+  for (const [index, threadId] of input.threadIds.entries()) {
+    const command = threadJumpCommandForIndex(index);
+    if (!command) break;
     const label = shortcutLabelForCommand(input.keybindings, command, shortcutLabelOptions);
     if (label) {
       mapping.set(threadId, label);
@@ -721,171 +705,14 @@ function buildThreadJumpLabelMap(input: {
   }
   return mapping.size > 0 ? mapping : EMPTY_THREAD_JUMP_LABELS;
 }
-function WorktreeBadgeGlyph({ className }: { className?: string }) {
-  return <WorktreeIcon aria-hidden="true" className={sidebarGlyphClass("meta", className)} />;
-}
-
-/** Pulsing green dot shown before a project name while a dev run is live. */
-function ProjectRunIndicatorDot({ className }: { className?: string }) {
-  return (
-    <StatusDot
-      aria-hidden="true"
-      title="Dev server running"
-      className={cn("bg-emerald-400 motion-safe:animate-pulse", className)}
-    />
-  );
-}
-
 function renderThreadRowTrailingCluster(input: ComponentProps<typeof ThreadRowTrailingCluster>) {
   return <ThreadRowTrailingCluster {...input} />;
-}
-
-function resolveWorktreeBadgeLabel(
-  thread: Pick<Thread, "envMode" | "worktreePath">,
-): string | null {
-  return resolveThreadEnvironmentPresentation({
-    envMode: thread.envMode,
-    worktreePath: thread.worktreePath,
-  }).worktreeBadgeLabel;
 }
 
 /** User message the coordinator receives when a thread is handed to a group. */
 function groupPickupMessageText(sourceThread: Pick<Thread, "id" | "title">): string {
   return `A thread was handed to this hub for you to pick up: "${sourceThread.title ?? "Untitled thread"}" (thread id ${sourceThread.id}). Use saint_read_thread to read it and continue the work it was doing.`;
 }
-
-type ThreadMetaChip = {
-  id: "automation" | "handoff" | "fork" | "worktree" | "pr";
-  tooltip: string;
-  icon: ReactNode;
-};
-
-/**
- * Back-to-front order: first = behind, last = in front.
- * Priority lowest -> highest: handoff -> fork -> worktree.
- */
-function resolveThreadRowMetaChips(input: {
-  thread: Pick<Thread, "forkSourceThreadId" | "envMode" | "worktreePath" | "handoff">;
-  includeHandoffBadge: boolean;
-  /**
-   * When the leading provider avatar already renders the source → target handoff
-   * pair, the trailing handoff chip is a redundant double icon and is dropped.
-   */
-  handoffShownInAvatar?: boolean;
-  /** Heartbeat automations targeting this thread; surfaced as an at-a-glance clock chip. */
-  threadAutomations?: readonly AutomationDefinition[] | undefined;
-}): ThreadMetaChip[] {
-  const chips: ThreadMetaChip[] = [];
-  const threadAutomations = input.threadAutomations;
-  if (threadAutomations && threadAutomations.length > 0) {
-    const anyEnabled = threadAutomations.some((automation) => automation.enabled);
-    const firstAutomation = threadAutomations[0]!;
-    const tooltip =
-      threadAutomations.length === 1
-        ? `${firstAutomation.name} · ${
-            firstAutomation.enabled ? formatCadence(firstAutomation.schedule) : "Paused"
-          }`
-        : `${threadAutomations.length} automations`;
-    chips.push({
-      id: "automation",
-      tooltip,
-      icon: (
-        <SidebarGlyph
-          icon={ClockIcon}
-          variant="meta"
-          className={anyEnabled ? "text-muted-foreground/55" : "text-muted-foreground/40"}
-        />
-      ),
-    });
-  }
-
-  const handoffBadgeLabel = resolveThreadHandoffBadgeLabel(input.thread);
-  if (input.includeHandoffBadge && !input.handoffShownInAvatar && handoffBadgeLabel) {
-    chips.push({
-      id: "handoff",
-      tooltip: handoffBadgeLabel,
-      icon: (
-        <SidebarGlyph icon={GitBranchIcon} variant="meta" className="text-muted-foreground/55" />
-      ),
-    });
-  }
-
-  if (input.thread.forkSourceThreadId) {
-    chips.push({
-      id: "fork",
-      tooltip: "Forked thread",
-      icon: (
-        <SidebarGlyph
-          icon={GitBranchIcon}
-          variant="meta"
-          className="text-emerald-600 dark:text-emerald-300/90"
-        />
-      ),
-    });
-  }
-
-  const worktreeBadgeLabel = resolveWorktreeBadgeLabel(input.thread);
-  if (worktreeBadgeLabel) {
-    chips.push({
-      id: "worktree",
-      tooltip: worktreeBadgeLabel,
-      icon: <WorktreeBadgeGlyph className="text-muted-foreground/55" />,
-    });
-  }
-
-  return chips;
-}
-
-// The thread's PR state, as a plain meta chip that closes the row (the hover card's PR
-// row is the clickable way to open it).
-function resolveThreadRowPrChip(pr: NonNullable<ThreadPullRequest>): ThreadMetaChip {
-  const presentation = resolvePrStatePresentation(pr);
-  return {
-    id: "pr",
-    tooltip: `#${pr.number} ${presentation.label}: ${pr.title}`,
-    icon: (
-      <SidebarGlyph
-        icon={PR_STATE_PRESENTATION_ICONS[presentation.iconKind]}
-        variant="meta"
-        className={presentation.colorClass}
-      />
-    ),
-  };
-}
-
-function terminalStatusFromThreadState(input: {
-  runningTerminalIds: string[];
-  terminalAttentionStatesById: Record<string, "attention" | "review">;
-}): SidebarThreadTerminalStatus | null {
-  const terminalAttentionStates = Object.values(input.terminalAttentionStatesById ?? {});
-  if (terminalAttentionStates.includes("attention")) {
-    return {
-      label: "Terminal input needed",
-      colorClass: "text-amber-600 dark:text-amber-300/90",
-      pulse: false,
-    };
-  }
-  if ((input.runningTerminalIds?.length ?? 0) > 0) {
-    return {
-      label: "Terminal process running",
-      colorClass: "text-teal-600 dark:text-teal-300/90",
-      pulse: true,
-    };
-  }
-  if (terminalAttentionStates.includes("review")) {
-    return {
-      label: "Terminal task completed",
-      colorClass: "text-emerald-600 dark:text-emerald-300/90",
-      pulse: false,
-    };
-  }
-  return null;
-}
-
-type SortableProjectHandleProps = Pick<
-  ReturnType<typeof useSortable>,
-  "attributes" | "listeners" | "setActivatorNodeRef"
->;
 
 function ProjectSortMenu({
   projectSortOrder,
@@ -1160,45 +987,6 @@ type SidebarNavItemDescriptor = {
   readonly onFocus?: () => void;
 };
 
-function SortableProjectItem({
-  projectId,
-  disabled: disabledProp,
-  children,
-}: {
-  projectId: ProjectId;
-  disabled?: boolean;
-  children: (handleProps: SortableProjectHandleProps) => React.ReactNode;
-}) {
-  // Default resolved in the body — see SidebarPrimaryAction.
-  const disabled = disabledProp ?? false;
-  const {
-    attributes,
-    listeners,
-    setActivatorNodeRef,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-    isOver,
-  } = useSortable({ id: projectId, disabled });
-  return (
-    <li
-      ref={setNodeRef}
-      style={{
-        transform: CSS.Translate.toString(transform),
-        transition,
-      }}
-      className={`group/menu-item relative rounded-md ${
-        isDragging ? "z-20 opacity-80" : ""
-      } ${isOver && !isDragging ? "ring-1 ring-primary/40" : ""}`}
-      data-sidebar="menu-item"
-      data-slot="sidebar-menu-item"
-    >
-      {children({ attributes, listeners, setActivatorNodeRef })}
-    </li>
-  );
-}
-
 /**
  * Header Activity toggle: a bell that lights up in the accent tone while the
  * Activity view is on, with an unread dot when completions are waiting.
@@ -1357,75 +1145,6 @@ interface SidebarThreadRowActions {
   readonly confirmAndArchiveThread: (threadId: ThreadId) => Promise<void>;
   readonly confirmAndDeleteThread: (threadId: ThreadId) => Promise<void>;
   readonly openPrLink: (event: MouseEvent<HTMLElement>, prUrl: string) => void;
-}
-
-function SidebarThreadHoverCardPopup({
-  thread,
-  hoverAnchorId,
-  isActive,
-  hoverProject,
-  pr,
-  threadStatus,
-  appSettings,
-  serverCwd,
-  onOpenPullRequest,
-}: {
-  readonly thread: SidebarThreadSummary;
-  readonly hoverAnchorId: string;
-  readonly isActive: boolean;
-  readonly hoverProject: Project | null;
-  readonly pr: ThreadPullRequest;
-  readonly threadStatus: ThreadStatusPill | null;
-  readonly appSettings: AppSettings;
-  readonly serverCwd: string | null;
-  readonly onOpenPullRequest: (event: MouseEvent<HTMLElement>, prUrl: string) => void;
-}) {
-  const hoverMetadata = resolveThreadHoverCardMetadata({
-    thread,
-    project: hoverProject,
-  });
-  const hoverStatus = resolveThreadStatusTrailingIndicator({
-    status: threadStatus,
-    isActive,
-  });
-  return (
-    <TooltipPopup
-      {...SIDEBAR_HOVER_CARD_POPUP_PROPS}
-      // Zero the viewport's px-2 py-1 inset so the card's own padding matches
-      // the project PreviewCard (which has no viewport). The var also drives
-      // the viewport width calc, so setting it to 0 keeps the content full-width.
-      viewportClassName="[--viewport-inline-padding:0px] py-0"
-      anchor={createThreadHoverCardAnchor(hoverAnchorId)}
-      className={cn(SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME, "whitespace-normal leading-tight")}
-    >
-      <ThreadHoverCardContent
-        threadId={thread.id}
-        title={thread.title}
-        timeLabel={formatRelativeTime(thread.updatedAt ?? thread.createdAt)}
-        projectName={hoverMetadata.projectName}
-        projectCwd={hoverMetadata.projectCwd}
-        projectAppearance={hoverProject?.appearance ?? null}
-        sourceProjectName={hoverMetadata.sourceProjectName}
-        branch={hoverMetadata.branch}
-        worktreeName={hoverMetadata.worktreeName}
-        pullRequest={pr}
-        onOpenPullRequest={onOpenPullRequest}
-        model={thread.modelSelection}
-        modelCatalogQueryOptions={modelQueryOptionsForProviderInstance({
-          provider: thread.modelSelection.provider,
-          instanceId: thread.modelSelection.instanceId ?? thread.modelSelection.provider,
-          settings: appSettings,
-          enabled: false,
-          cwd: resolveProviderDiscoveryCwd({
-            activeThreadWorktreePath: thread.worktreePath,
-            activeProjectCwd: hoverProject?.cwd ?? null,
-            serverCwd,
-          }),
-        })}
-        status={hoverStatus}
-      />
-    </TooltipPopup>
-  );
 }
 
 const SidebarPinnedThreadRow = memo(function SidebarPinnedThreadRow({
@@ -1884,6 +1603,7 @@ export default function Sidebar() {
   const hasRemoteHosts = remoteSshState ? remoteHostRows(remoteSshState).length > 0 : false;
   const remoteChatNeedsAnswer = useRemoteChatNeedsAnswer();
   const remotePinnedThreads = useRemotePinnedThreads();
+  const remoteSnoozedThreads = useRemoteSnoozedThreads();
   const projects = useStore((store) => store.projects);
   const spaces = useStore((store) => store.spaces);
   // Selection state only; the handlers and sync effects live in useSpacesController.
@@ -4259,6 +3979,7 @@ export default function Sidebar() {
   );
   // The open-thread tabs open this same menu for their thread, with their close rows added.
   useEffect(() => registerThreadContextMenu(handleThreadContextMenu), [handleThreadContextMenu]);
+  const removeHostThreads = useRemoveHostThreads();
   const handleMultiSelectContextMenu = useCallback(
     async (position: { x: number; y: number }) => {
       const api = readLocalNativeApi();
@@ -4285,10 +4006,30 @@ export default function Sidebar() {
         position,
       );
 
+      // A host's threads are selected by their host-qualified id.
+      const remoteRefs = ids
+        .filter(isRemoteThreadParam)
+        .map((id) => unscopeThread(id as string as ScopedThreadId));
+      const localIds = ids.filter((id) => !isRemoteThreadParam(id));
+      const removeOnHosts = async (verb: "archive" | "delete", refs: readonly ThreadRef[]) => {
+        const errors: unknown[] = [];
+        for (const hostId of new Set(refs.map((ref) => ref.hostId))) {
+          const threadIds = refs.filter((ref) => ref.hostId === hostId).map((ref) => ref.threadId);
+          errors.push(...(await removeHostThreads(verb, hostId, threadIds)));
+        }
+        if (errors.length === 0) return;
+        toastManager.add({
+          type: "error",
+          title: `Could not ${verb} every selected thread`,
+          description: errors[0] instanceof Error ? errors[0].message : String(errors[0]),
+        });
+      };
+
       if (clicked === "mark-unread") {
-        for (const id of ids) {
+        for (const id of localIds) {
           handleMarkThreadUnread(id);
         }
+        for (const ref of remoteRefs) markHostThreadUnread(ref.hostId, ref.threadId);
         clearSelection();
         return;
       }
@@ -4297,17 +4038,23 @@ export default function Sidebar() {
         // Subagent threads follow their parent's archive cascade. Archiving one
         // directly would strand it, and archiving it after its parent in this
         // loop would fail the not-archived invariant.
-        const archiveIds = ids.filter(
+        const archiveIds = localIds.filter(
           (id) => (getThreadFromState(useStore.getState(), id)?.parentThreadId ?? null) === null,
         );
-        if (archiveIds.length === 0) {
+        const remoteArchiveRefs = remoteRefs.filter(
+          (ref) =>
+            !hostHandle(ref.hostId).store.getState().sidebarThreadSummaryById[ref.threadId]
+              ?.parentThreadId,
+        );
+        const archiveCount = archiveIds.length + remoteArchiveRefs.length;
+        if (archiveCount === 0) {
           removeFromSelection(ids);
           return;
         }
         if (appSettings.confirmThreadArchive) {
           const confirmed = await api.dialogs.confirm(
             [
-              `Archive ${archiveIds.length} ${pluralize(archiveIds.length, "thread")}?`,
+              `Archive ${archiveCount} ${pluralize(archiveCount, "thread")}?`,
               "Archived threads are hidden from the sidebar but can be restored later.",
             ].join("\n"),
           );
@@ -4318,6 +4065,7 @@ export default function Sidebar() {
         for (const id of archiveIds) {
           await archiveThread(id, { excludedThreadIds });
         }
+        await removeOnHosts("archive", remoteArchiveRefs);
         removeFromSelection(ids);
         return;
       }
@@ -4337,7 +4085,7 @@ export default function Sidebar() {
       const deletedIds = new Set<ThreadId>(ids);
       const successfullyDeletedIds: ThreadId[] = [];
       const runDeletes = async (): Promise<void> => {
-        for (const id of ids) {
+        for (const id of localIds) {
           await deleteThread(id, { deletedThreadIds: deletedIds, reconcileDeletedThread: false });
           successfullyDeletedIds.push(id);
         }
@@ -4351,6 +4099,7 @@ export default function Sidebar() {
           });
         }
       });
+      await removeOnHosts("delete", remoteRefs);
       removeFromSelection(ids);
     },
     [
@@ -4361,8 +4110,15 @@ export default function Sidebar() {
       deleteThread,
       handleMarkThreadUnread,
       removeFromSelection,
+      removeHostThreads,
       selectedThreadIds,
     ],
+  );
+
+  // A remote host's rows open this menu too: one selection can span both lists.
+  useEffect(
+    () => registerThreadSelectionMenu(handleMultiSelectContextMenu),
+    [handleMultiSelectContextMenu],
   );
 
   const rememberLastThreadRouteNow = useCallback(
@@ -4418,6 +4174,15 @@ export default function Sidebar() {
       closeMobileSidebar();
     },
     [closeMobileSidebar, rawActivateThreadFromSidebarIntent],
+  );
+  const openHostThread = useOpenHostThread();
+  /** Opens what a thread shortcut picked: this computer's thread, or a host's by its scoped id. */
+  const openShortcutThread = useCallback(
+    (threadId: ThreadId) => {
+      if (isRemoteThreadParam(threadId)) openHostThread(threadId as string as ScopedThreadId);
+      else activateThreadFromSidebarIntent(threadId);
+    },
+    [activateThreadFromSidebarIntent, openHostThread],
   );
   // Capture at activation, after selection modifiers and before the route changes layout.
   const activateThreadRow = (threadId: ThreadId, row: HTMLElement) => {
@@ -4800,20 +4565,6 @@ export default function Sidebar() {
     [projectById],
   );
 
-  const projectDnDSensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { distance: 6 },
-    }),
-  );
-  const projectCollisionDetection = useCallback<CollisionDetection>((args) => {
-    const pointerCollisions = pointerWithin(args);
-    if (pointerCollisions.length > 0) {
-      return pointerCollisions;
-    }
-
-    return closestCorners(args);
-  }, []);
-
   const handleProjectDragEnd = useCallback(
     (event: DragEndEvent) => {
       if (appSettings.sidebarProjectSortOrder !== "manual") {
@@ -4831,18 +4582,15 @@ export default function Sidebar() {
     [appSettings.sidebarProjectSortOrder, projects, reorderProjects],
   );
 
-  const handleProjectDragStart = useCallback(
-    (_event: DragStartEvent) => {
-      if (appSettings.sidebarProjectSortOrder !== "manual") {
-        return;
-      }
-      dragInProgressRef.current = true;
-      suppressProjectClickAfterDragRef.current = true;
-    },
-    [appSettings.sidebarProjectSortOrder],
-  );
+  const handleProjectDragStart = useCallback(() => {
+    if (appSettings.sidebarProjectSortOrder !== "manual") {
+      return;
+    }
+    dragInProgressRef.current = true;
+    suppressProjectClickAfterDragRef.current = true;
+  }, [appSettings.sidebarProjectSortOrder]);
 
-  const handleProjectDragCancel = useCallback((_event: DragCancelEvent) => {
+  const handleProjectDragCancel = useCallback(() => {
     dragInProgressRef.current = false;
   }, []);
 
@@ -5448,8 +5196,11 @@ export default function Sidebar() {
     const retainedThreadIds = new Set(sidebarThreads.map((thread) => thread.id));
     const settle = window.setTimeout(() => {
       setDismissedThreadStatusKeyByThreadId((current) => {
-        const nextEntries = Object.entries(current).filter(([threadId]) =>
-          retainedThreadIds.has(ThreadId.makeUnsafe(threadId)),
+        // `sidebarThreads` is this computer's; hosts' entries go when the host is forgotten.
+        const nextEntries = Object.entries(current).filter(
+          ([threadId]) =>
+            retainedThreadIds.has(ThreadId.makeUnsafe(threadId)) ||
+            isRemoteThreadParam(ThreadId.makeUnsafe(threadId)),
         );
         if (nextEntries.length === Object.keys(current).length) {
           return current;
@@ -5589,21 +5340,32 @@ export default function Sidebar() {
     projectCwdById,
   });
   const isManualProjectSorting = appSettings.sidebarProjectSortOrder === "manual";
-  const threadJumpCommandByThreadId = useMemo(() => {
-    const mapping = new Map<ThreadId, NonNullable<ReturnType<typeof threadJumpCommandForIndex>>>();
-    for (const [visibleThreadIndex, threadId] of visibleSidebarThreadIds.entries()) {
-      const jumpCommand = threadJumpCommandForIndex(visibleThreadIndex);
-      if (!jumpCommand) {
-        break;
-      }
-      mapping.set(threadId, jumpCommand);
-    }
-
-    return mapping;
-  }, [visibleSidebarThreadIds]);
-  const threadJumpThreadIds = useMemo(
-    () => [...threadJumpCommandByThreadId.keys()],
-    [threadJumpCommandByThreadId],
+  // The threads the shortcuts walk, top to bottom: this computer's and the hosts' rows on screen.
+  const readShortcutThreadIds = useCallback(
+    () =>
+      mergeSidebarThreadOrder({
+        localIds: visibleSidebarThreadIds,
+        localPinnedIds:
+          activityViewEnabled && !isOnGroups
+            ? NO_THREAD_IDS
+            : new Set(pinnedThreads.map((thread) => thread.id)),
+        localSnoozedIds: new Set(
+          activityViewEnabled && !isOnGroups ? [] : classicSnoozedVisibleThreadIds,
+        ),
+        remote: {
+          pinned: readVisibleRemoteThreadIds("pinned"),
+          project: readVisibleRemoteThreadIds("project"),
+          snoozed: readVisibleRemoteThreadIds("snoozed"),
+        },
+        snoozedBeforeRemoteProjects: activityViewEnabled && !isOnGroups,
+      }),
+    [
+      activityViewEnabled,
+      classicSnoozedVisibleThreadIds,
+      isOnGroups,
+      pinnedThreads,
+      visibleSidebarThreadIds,
+    ],
   );
   const getCurrentSidebarShortcutContext = useCallback(() => {
     const routeTerminalState = routeThreadId
@@ -5702,6 +5464,19 @@ export default function Sidebar() {
   }
   // Identical "Pinned" header + rows block shared by the Threads and Groups surfaces.
   // `pinnedThreads` is already the surface-appropriate list, so a single helper keeps both in sync.
+  // The Snoozed section of both the classic list and Activity ends with the hosts' chats.
+  const remoteSnoozedRows = remoteSnoozedThreads.map(({ hostId, thread }) => (
+    <RemoteThreadRow
+      key={`${hostId}:${thread.id}`}
+      hostId={hostId}
+      host={remoteHostAlias(remoteSshState, hostId) ?? "Remote host"}
+      thread={thread}
+      activeThreadParam={routeThreadId}
+      variant="pinned"
+      section="snoozed"
+    />
+  ));
+
   function renderPinnedThreadsSection() {
     // Connected hosts' pinned threads list after this computer's, on the Threads surface.
     const hostPinnedThreads = isOnGroups ? [] : remotePinnedThreads;
@@ -5723,6 +5498,7 @@ export default function Sidebar() {
               thread={thread}
               activeThreadParam={routeThreadId}
               variant="pinned"
+              section="pinned"
             />
           ))}
         </div>
@@ -6012,44 +5788,12 @@ export default function Sidebar() {
       <>
         {visibleEntries.map((entry) => renderThreadRow(entry.thread, orderedProjectThreadIds))}
 
-        {(canShowMoreThreads || canShowLessThreads) && (
-          <SidebarMenuSubItem className="w-full">
-            <div className="flex w-full items-center gap-1">
-              {canShowMoreThreads && (
-                <SidebarMenuSubButton
-                  render={<button type="button" />}
-                  data-thread-selection-safe
-                  size="sm"
-                  className="h-7 flex-1 translate-x-0 justify-start rounded-lg pr-2 pl-8 text-left text-ui text-muted-foreground/79 hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground"
-                  onMouseDown={preventFocusOnMouseDown}
-                  onClick={() => {
-                    showMoreThreadsForProject(project.cwd, threadListExtraPages);
-                  }}
-                >
-                  <span>Show more</span>
-                </SidebarMenuSubButton>
-              )}
-              {canShowLessThreads && (
-                <SidebarMenuSubButton
-                  render={<button type="button" />}
-                  data-thread-selection-safe
-                  size="sm"
-                  className={cn(
-                    "h-7 translate-x-0 justify-start rounded-lg text-left text-ui text-muted-foreground/79 hover:bg-transparent hover:text-foreground active:bg-transparent active:text-foreground",
-                    // Keep the left indent when "Show less" is the only affordance left.
-                    canShowMoreThreads ? "w-auto flex-none px-2" : "flex-1 pr-2 pl-8",
-                  )}
-                  onMouseDown={preventFocusOnMouseDown}
-                  onClick={() => {
-                    showLessThreadsForProject(project.cwd, threadListExtraPages);
-                  }}
-                >
-                  <span>Show less</span>
-                </SidebarMenuSubButton>
-              )}
-            </div>
-          </SidebarMenuSubItem>
-        )}
+        <SidebarThreadPagingRow
+          canShowMore={canShowMoreThreads}
+          canShowLess={canShowLessThreads}
+          onShowMore={() => showMoreThreadsForProject(project.cwd, threadListExtraPages)}
+          onShowLess={() => showLessThreadsForProject(project.cwd, threadListExtraPages)}
+        />
       </>
     );
   }
@@ -6074,19 +5818,7 @@ export default function Sidebar() {
       return null;
     }
     const { allProjectThreadCount, projectStatus } = projectSidebarData;
-    const projectFolderIconClassName = isProjectPinned
-      ? "opacity-0"
-      : sidebarHoverRevealHideClassName("project-header");
     const isProjectRunning = isSidebarProjectRunning(project.id);
-    const collapsedProjectStatus = project.expanded ? null : projectStatus;
-    // The "open dev server" affordance now lives in the project context menu, so
-    // the hover toolbar always reserves space for the three thread actions and Remove. The
-    // reserve lives on the *name* container (not the button) so only the truncating
-    // name yields to the overlay toolbar; the trailing run dot stays put and fades
-    // in place instead of sliding left. Focus is read from the group because the
-    // name container itself is not focusable — the row's button is.
-    const projectToolbarReserveClassName =
-      "group-hover/project-header:pr-[6.5rem] project-header-focus:pr-[6.5rem]";
     // Configured display name only — folder identity lives in the hover card (#1000).
     const projectRowLabel = resolveSidebarProjectRowLabel(project);
 
@@ -6104,127 +5836,50 @@ export default function Sidebar() {
               />
             }
           >
-            <SidebarMenuButton
-              ref={isManualProjectSorting ? dragHandleProps?.setActivatorNodeRef : undefined}
-              size="sm"
-              className={cn(
-                SIDEBAR_HEADER_ROW_CLASS_NAME,
-                "hover:bg-[var(--sidebar-accent)] group-hover/project-header:bg-[var(--sidebar-accent)] group-hover/project-header:text-[var(--sidebar-accent-foreground)]",
-                isManualProjectSorting ? "cursor-grab active:cursor-grabbing" : "cursor-pointer",
-              )}
-              {...(isManualProjectSorting && dragHandleProps ? dragHandleProps.attributes : {})}
-              {...(isManualProjectSorting && dragHandleProps ? dragHandleProps.listeners : {})}
-              {...(!isManualProjectSorting && spaces.length > 0
-                ? {
-                    // Native drag-to-file: drop the row on a space tab to move the
-                    // project. Manual sort mode is excluded because dnd-kit owns the
-                    // drag gesture there for reordering.
-                    draggable: true,
-                    onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => {
-                      event.dataTransfer.effectAllowed = "move";
-                      event.dataTransfer.setData(
-                        PROJECT_SPACE_DRAG_MIME,
-                        JSON.stringify({ projectId: project.id }),
-                      );
-                    },
-                  }
-                : {})}
-              onPointerDownCapture={handleProjectTitlePointerDownCapture}
-              onClick={(event) => handleProjectTitleClick(event, project.id)}
-              onKeyDown={(event) => handleProjectTitleKeyDown(event, project.id)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                void handleProjectContextMenu(project.id, {
-                  x: event.clientX,
-                  y: event.clientY,
-                });
+            <SidebarProjectHeaderRow
+              name={projectRowLabel}
+              cwd={project.cwd}
+              appearance={project.appearance}
+              expanded={project.expanded}
+              isPinned={isProjectPinned}
+              isRunning={isProjectRunning}
+              status={projectStatus}
+              onTogglePin={() => toggleProjectPinned(project.id)}
+              toolbar={renderProjectThreadActions(project)}
+              buttonProps={{
+                ref: isManualProjectSorting ? dragHandleProps?.setActivatorNodeRef : undefined,
+                className: isManualProjectSorting
+                  ? "cursor-grab active:cursor-grabbing"
+                  : "cursor-pointer",
+                ...(isManualProjectSorting && dragHandleProps ? dragHandleProps.attributes : {}),
+                ...(isManualProjectSorting && dragHandleProps ? dragHandleProps.listeners : {}),
+                ...(!isManualProjectSorting && spaces.length > 0
+                  ? {
+                      // Native drag-to-file: drop the row on a space tab to move the
+                      // project. Manual sort mode is excluded because dnd-kit owns the
+                      // drag gesture there for reordering.
+                      draggable: true,
+                      onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => {
+                        event.dataTransfer.effectAllowed = "move";
+                        event.dataTransfer.setData(
+                          PROJECT_SPACE_DRAG_MIME,
+                          JSON.stringify({ projectId: project.id }),
+                        );
+                      },
+                    }
+                  : {}),
+                onPointerDownCapture: handleProjectTitlePointerDownCapture,
+                onClick: (event) => handleProjectTitleClick(event, project.id),
+                onKeyDown: (event) => handleProjectTitleKeyDown(event, project.id),
+                onContextMenu: (event) => {
+                  event.preventDefault();
+                  void handleProjectContextMenu(project.id, {
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                },
               }}
-            >
-              <SidebarLeadingIcon
-                size="sm"
-                tone={SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME}
-                className={projectFolderIconClassName}
-              >
-                <ProjectSidebarIcon
-                  cwd={project.cwd}
-                  expanded={project.expanded}
-                  appearance={project.appearance}
-                />
-              </SidebarLeadingIcon>
-              <div
-                className={cn(
-                  "flex min-w-0 flex-1 items-center gap-2 overflow-hidden transition-[padding] duration-150 ease-out",
-                  projectToolbarReserveClassName,
-                )}
-              >
-                {/* Sized to the name so the chevron follows it, like the Chats header. */}
-                <span className={cn(SIDEBAR_PROJECT_NAME_CLASS_NAME, "flex-initial")}>
-                  {projectRowLabel}
-                </span>
-                {/* The pin covers a pinned project's glyph, folder included. */}
-                {isProjectPinned ? (
-                  <DisclosureChevron
-                    open={project.expanded}
-                    className={PROJECT_ROW_CHEVRON_CLASS_NAME}
-                  />
-                ) : (
-                  <ProjectDisclosureChevron
-                    cwd={project.cwd}
-                    expanded={project.expanded}
-                    appearance={project.appearance}
-                    className={PROJECT_ROW_CHEVRON_CLASS_NAME}
-                  />
-                )}
-              </div>
-              {/* Closed folders surface child-chat status on the project row; open
-                  folders leave that signal to their visible child thread rows. */}
-              {isProjectRunning || collapsedProjectStatus ? (
-                <span
-                  aria-label={
-                    collapsedProjectStatus
-                      ? `Project status: ${collapsedProjectStatus.label}`
-                      : undefined
-                  }
-                  title={collapsedProjectStatus?.label}
-                  className={cn(
-                    "ml-auto flex min-w-[1.625rem] shrink-0 items-center justify-end gap-2 self-center",
-                    sidebarHoverRevealHideClassName("project-header"),
-                  )}
-                >
-                  {isProjectRunning ? <ProjectRunIndicatorDot /> : null}
-                  {collapsedProjectStatus ? (
-                    <SidebarStatusTrailingGlyph status={collapsedProjectStatus} />
-                  ) : null}
-                </span>
-              ) : null}
-            </SidebarMenuButton>
-            <button
-              type="button"
-              aria-label={pinActionLabel(project.name, isProjectPinned)}
-              aria-pressed={isProjectPinned}
-              title={pinActionLabel(project.name, isProjectPinned)}
-              className={cn(
-                SIDEBAR_HEADER_LEADING_ACTION_CLASS_NAME,
-                SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
-                isProjectPinned
-                  ? "pointer-events-auto opacity-100"
-                  : SIDEBAR_HEADER_LEADING_ACTION_REVEAL_CLASS_NAME,
-              )}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-              }}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                toggleProjectPinned(project.id);
-              }}
-            >
-              <PinStatusIcon pinned={isProjectPinned} className="size-3.5" />
-            </button>
-            <SidebarSectionToolbar placement="overlay" revealOnHover>
-              {renderProjectThreadActions(project)}
-            </SidebarSectionToolbar>
+            />
           </PreviewCardTrigger>
         </LazySidebarPreviewCard>
 
@@ -6420,11 +6075,12 @@ export default function Sidebar() {
   // the dot points.
   const openNextThreadNeedingAttention = useEffectEvent(() => {
     const nextThreadId = findNextThreadNeedingAttention(
-      visibleNonGroupSidebarThreads,
-      activeSidebarThreadId,
+      [...visibleNonGroupSidebarThreads, ...readHostAttentionCandidates()],
+      shortcutActiveThreadId(routeThreadId, activeSidebarThreadId),
+      // A host's candidate carries its host-qualified id, which its dismissal is kept under too.
       resolveActivityPriorityTierForSidebar,
     );
-    if (nextThreadId) activateThreadFromSidebarIntent(nextThreadId);
+    if (nextThreadId) openShortcutThread(nextThreadId);
   });
 
   useEffect(() => {
@@ -6468,7 +6124,7 @@ export default function Sidebar() {
               keybindings,
               platform: navigator.platform,
               terminalOpen: shortcutContext.terminalOpen,
-              threadJumpCommandByThreadId,
+              threadIds: readShortcutThreadIds(),
             });
             return threadJumpLabelMapsEqual(current, nextLabelMap) ? current : nextLabelMap;
           });
@@ -6555,9 +6211,9 @@ export default function Sidebar() {
         if (isModelPickerShortcutScopeActive()) return;
         event.preventDefault();
         event.stopPropagation();
-        const threadJumpTargetId = threadJumpThreadIds[jumpIndex];
+        const threadJumpTargetId = readShortcutThreadIds()[jumpIndex];
         if (threadJumpTargetId) {
-          activateThreadFromSidebarIntent(threadJumpTargetId);
+          openShortcutThread(threadJumpTargetId);
         }
         return;
       }
@@ -6573,13 +6229,14 @@ export default function Sidebar() {
 
       event.preventDefault();
       event.stopPropagation();
+      const activeThreadId = shortcutActiveThreadId(routeThreadId, visualActiveSidebarThreadId);
       const nextThreadId = getNextVisibleSidebarThreadId({
-        visibleThreadIds: visibleSidebarThreadIds,
-        activeThreadId: visualActiveSidebarThreadId ?? undefined,
+        visibleThreadIds: readShortcutThreadIds(),
+        activeThreadId: activeThreadId ?? undefined,
         direction: command === "chat.visible.previous" ? "backward" : "forward",
       });
-      if (nextThreadId && nextThreadId !== visualActiveSidebarThreadId) {
-        activateThreadFromSidebarIntent(nextThreadId);
+      if (nextThreadId && nextThreadId !== activeThreadId) {
+        openShortcutThread(nextThreadId);
       }
     };
     const onKeyUp = (event: KeyboardEvent) => {
@@ -6600,7 +6257,7 @@ export default function Sidebar() {
           keybindings,
           platform: navigator.platform,
           terminalOpen: shortcutContext.terminalOpen,
-          threadJumpCommandByThreadId,
+          threadIds: readShortcutThreadIds(),
         });
         return threadJumpLabelMapsEqual(current, nextLabelMap) ? current : nextLabelMap;
       });
@@ -6635,9 +6292,9 @@ export default function Sidebar() {
     searchPaletteMode,
     setActivityViewEnabledSmoothly,
     spaces,
-    threadJumpCommandByThreadId,
-    threadJumpThreadIds,
-    visibleSidebarThreadIds,
+    openShortcutThread,
+    readShortcutThreadIds,
+    routeThreadId,
   ]);
 
   useEffect(() => {
@@ -7419,7 +7076,7 @@ export default function Sidebar() {
   };
 
   return (
-    <>
+    <RemoteThreadJumpLabels value={visibleThreadJumpLabelByThreadId}>
       {isMobile ? null : <AppRailPortal {...appRailProps} />}
       {railCustomizeAnchor ? (
         <Popover
@@ -7616,6 +7273,7 @@ export default function Sidebar() {
                     <SidebarGroup className="px-1.5 py-1.5">
                       <SidebarActivityView
                         threads={activityNonGroupSidebarThreads}
+                        remoteSnoozedRows={remoteSnoozedRows}
                         projectById={projectById}
                         activeThreadId={activeSidebarThreadId}
                         visualActiveThreadId={visualActiveSidebarThreadId}
@@ -7735,27 +7393,17 @@ export default function Sidebar() {
 
                       {hasRemoteHosts ? <SidebarAreaLabel label="Local" /> : null}
                       {isManualProjectSorting ? (
-                        <DndContext
-                          sensors={projectDnDSensors}
-                          collisionDetection={projectCollisionDetection}
-                          modifiers={[restrictToVerticalAxis, restrictToFirstScrollableAncestor]}
+                        <SidebarSortableProjects
+                          projectIds={standardProjects.map((project) => project.id)}
+                          className="gap-3"
                           onDragStart={handleProjectDragStart}
                           onDragEnd={handleProjectDragEnd}
                           onDragCancel={handleProjectDragCancel}
-                        >
-                          <SidebarMenu className="gap-3">
-                            <SortableContext
-                              items={standardProjects.map((project) => project.id)}
-                              strategy={verticalListSortingStrategy}
-                            >
-                              {standardProjects.map((project) => (
-                                <SortableProjectItem key={project.id} projectId={project.id}>
-                                  {(dragHandleProps) => renderProjectItem(project, dragHandleProps)}
-                                </SortableProjectItem>
-                              ))}
-                            </SortableContext>
-                          </SidebarMenu>
-                        </DndContext>
+                          renderProject={(projectId, dragHandleProps) => {
+                            const project = standardProjects.find(({ id }) => id === projectId);
+                            return project ? renderProjectItem(project, dragHandleProps) : null;
+                          }}
+                        />
                       ) : (
                         <SidebarMenu ref={attachProjectListAutoAnimateRef} className="gap-3">
                           {standardProjects.map((project) => (
@@ -7811,12 +7459,13 @@ export default function Sidebar() {
             !activityViewEnabled &&
             !showRailSpacesPanel &&
             !showRailAutomationsPanel &&
-            snoozedSidebarThreads.length > 0 ? (
+            snoozedSidebarThreads.length + remoteSnoozedThreads.length > 0 ? (
               <SidebarGroup className="px-1.5 pt-1 pb-2">
                 <SidebarSnoozedThreadsSection
                   threads={snoozedSidebarThreads}
                   renderThreadRow={renderSnoozedThreadRow}
                   onVisibleThreadIdsChange={setClassicSnoozedVisibleThreadIds}
+                  remoteRows={remoteSnoozedRows}
                 />
               </SidebarGroup>
             ) : null}
@@ -8004,11 +7653,11 @@ export default function Sidebar() {
             void handleProjectContextMenuAction(projectContextMenuState.projectId, id)
           }
           pinLabel={pinActionLabel("project", projectContextMenuIsPinned)}
+          hasThreads={projectContextMenuHasAnyThreads}
           local={{
             isRunning: projectContextMenuIsRunning,
             hasOpenServer: projectContextMenuHasOpenServer,
             hasArchivableThreads: projectContextMenuHasArchivableThreads,
-            hasAnyThreads: projectContextMenuHasAnyThreads,
             moveToSpace: (
               <MenuSub keepOpenOnFocusOut>
                 <MenuSubTrigger className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}>
@@ -8372,7 +8021,7 @@ export default function Sidebar() {
           remoteSshState={remoteSshState}
         />
       ) : null}
-    </>
+    </RemoteThreadJumpLabels>
   );
 }
 

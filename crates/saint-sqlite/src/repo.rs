@@ -46,6 +46,17 @@ pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Gives quoted replies the id that messages need. The composer sends them without one, and a
+/// client refuses the whole conversation over a single message that lacks it.
+pub fn with_selection_ids(attachments: &mut Value, message_id: &str) {
+    for (index, item) in attachments.as_array_mut().into_iter().flatten().enumerate() {
+        if item["type"] == "assistant-selection" && !item["id"].is_string() {
+            let digest = sha256_hex(&format!("{message_id}:{index}"));
+            item["id"] = json!(format!("selection-{}", &digest[..32]));
+        }
+    }
+}
+
 pub(crate) fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
@@ -2050,8 +2061,9 @@ impl SqliteStore {
                         )
                     })
                     .unwrap_or_else(|| "native".to_string());
+                let id = r.get::<_, String>(0)?;
                 let mut obj = json!({
-                    "id": r.get::<_, String>(0)?,
+                    "id": id,
                     "role": r.get::<_, String>(3)?,
                     "text": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
                     "turnId": r.get::<_, Option<String>>(2)?,
@@ -2060,11 +2072,12 @@ impl SqliteStore {
                     "createdAt": r.get::<_, String>(6)?,
                     "updatedAt": r.get::<_, String>(7)?,
                 });
-                if let Some(att) = r
+                if let Some(mut att) = r
                     .get::<_, Option<String>>(8)?
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                     .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
                 {
+                    with_selection_ids(&mut att, &id);
                     obj["attachments"] = att;
                 }
                 if let Some(sk) = r

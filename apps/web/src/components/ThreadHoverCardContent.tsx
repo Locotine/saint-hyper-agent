@@ -8,13 +8,14 @@
 // Why: Shared by both the pinned and the nested thread-row tooltips so the two
 //      surfaces cannot drift apart.
 
-import { scopeLocalThread } from "@saint/shared/hostId";
+import { scopeThread } from "@saint/shared/hostId";
 import type { ModelSelection, OrchestrationThreadPullRequest, ThreadId } from "@saint/contracts";
 import { useQuery } from "@tanstack/react-query";
 import type { MouseEvent, ReactNode } from "react";
 
 import { useThreadDraftPreviewText } from "~/composerDraftStore";
 import { useThreadFastModeNotice } from "~/hooks/useThreadFastModeNotice";
+import { useHostId } from "~/hosts/hostScope";
 import { GitBranchIcon, WorktreeIcon, FolderIcon } from "~/lib/icons";
 import type { ProjectAppearance } from "~/lib/projectAppearance";
 import type { providerModelsQueryOptions } from "~/lib/providerDiscoveryReactQuery";
@@ -225,7 +226,7 @@ export function ThreadHoverCardContent({
 
 // Unsent composer text, clamped so a long draft cannot stretch the card.
 function DraftPreviewRow({ threadId }: { threadId: ThreadId }) {
-  const previewText = useThreadDraftPreviewText(scopeLocalThread(threadId));
+  const previewText = useThreadDraftPreviewText(scopeThread(useHostId(), threadId));
   if (!previewText) return null;
   return (
     <div className={cn(SIDEBAR_HOVER_CARD_ROW_CLASS_NAME, "items-start text-muted-foreground")}>

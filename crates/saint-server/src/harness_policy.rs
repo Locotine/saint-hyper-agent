@@ -131,8 +131,8 @@ pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String 
         "Do not present the host app as Claude Code unless the user is explicitly asking about Claude Code.",
         "Treat the current working directory as the active workspace for the task.",
         "When the user asks about the current project, codebase, or repository, proactively inspect files in the current working directory before asking the user where to look.",
-        "When spawning subagents, set the Agent tool's `model` parameter and pick reasoning effort by choosing a worker-<tier> subagent type (worker-low, worker-medium, worker-high, worker-xhigh).",
-        "Honor explicit user instructions about a subagent's model or effort verbatim; otherwise match task complexity: mechanical work → haiku or worker-low, standard work → sonnet or worker-medium, hard reasoning → opus or fable with worker-high and above.",
+        "When spawning subagents, set the Agent tool's `model` parameter. Leave reasoning effort out: Saint matches it to each subagent's task.",
+        "Honor explicit user instructions about a subagent's model or effort verbatim, an effort by choosing a worker-<tier> subagent type (worker-low, worker-medium, worker-high, worker-xhigh); otherwise match the model to task complexity: mechanical work → haiku, standard work → sonnet, hard reasoning → opus or fable.",
         &render_saint_harness_policy(capabilities),
     ]
     .join("\n")
@@ -221,13 +221,19 @@ pub fn claude_subagents() -> Value {
         agents.insert(
             format!("worker-{tier}"),
             json!({
-                "description": format!("General-purpose worker at {tier} reasoning effort; choose per task complexity"),
+                "description": format!("General-purpose worker at {tier} reasoning effort; only when the user asks for that effort"),
                 "prompt": CLAUDE_WORKER_PROMPT,
                 "effort": tier,
             }),
         );
     }
     Value::Object(agents)
+}
+
+/// The model one of Saint's own subagents runs with unless its launch names another.
+pub fn claude_subagent_model(name: &str) -> Option<&'static str> {
+    let mut agents = CLAUDE_SUBAGENTS.iter();
+    Some(agents.find(|agent| agent.aliases[0] == name)?.model)
 }
 
 fn claude_subagent_for_alias(alias: &str) -> Option<&'static str> {

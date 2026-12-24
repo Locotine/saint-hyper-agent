@@ -31,7 +31,7 @@ use super::{
     claude_requests::{self, Asker},
     emit_activity, emit_notice, emit_reasoning_activity,
     native_subagents::{ChildConversationStreams, ClaudeAgentIds, NativeSubagentMaterializer},
-    route_claude_line, seal_segment_message, start_woken_turn,
+    route_claude_line, seal_segment_message, start_woken_turn, subagent_effort,
     turn_tasks::{ClaudeTasks, Outcome, TaskCommand, TaskRequest},
     write_claude_line, FastToolsMcpTurnConfig, LiveTurnRequest,
 };
@@ -734,6 +734,16 @@ impl Background {
                 return Heard::Nothing;
             }
             Some("control_request") => {
+                let mut work = ClaudeWork {
+                    subagents: &mut self.subagents,
+                    children: &mut self.children,
+                    notices: &mut self.notices,
+                    calls: &mut self.calls,
+                    agents: &mut self.agents,
+                };
+                if let Some(answer) = subagent_effort::answer(&self.turn, &mut work, &line) {
+                    return Heard::Reply(answer);
+                }
                 let turn = &self.turn;
                 let asker = Asker {
                     state: &turn.state,

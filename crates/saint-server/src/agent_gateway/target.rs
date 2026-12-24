@@ -11,8 +11,8 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use super::model_capabilities::{
-    context_window_suffix, contract_efforts, get_model_capabilities, strip_context_window_suffix,
-    validate_model_selection_effort, AUTO_EFFORT_ROUTING_LEVELS, AUTO_EFFORT_VALUE,
+    context_window_suffix, contract_efforts, get_model_capabilities, primary_effort_option_key,
+    strip_context_window_suffix, supports_auto_effort_routing, validate_model_selection_effort, AUTO_EFFORT_ROUTING_LEVELS, AUTO_EFFORT_VALUE,
 };
 use super::GatewayError;
 use crate::provider_instances::{derive_provider_instances, PROVIDER_KINDS};
@@ -357,7 +357,11 @@ fn provider_option_config(provider: &str) -> (&'static str, Vec<OptionSpec>) {
     match provider {
         "codex" => (
             "reasoningEffort",
-            vec![effort("reasoningEffort"), boolean("fastMode", FastMode)],
+            vec![
+                effort("reasoningEffort"),
+                boolean("fastMode", FastMode),
+                window("contextWindow", WhenDiscovered),
+            ],
         ),
         "claudeAgent" => (
             "effort",
@@ -872,15 +876,17 @@ pub(super) async fn resolve(
 ) -> Result<Value, GatewayError> {
     let provider = target["provider"].as_str().unwrap_or_default();
     let availabilities = load_provider_availabilities(state).await;
-    resolve_with(state, target, availabilities.get(provider), cwd).await
+    resolve_with(state, target, availabilities.get(provider), cwd, false).await
 }
 
-/// TypeScript `resolveAgentGatewayTarget`.
+/// TypeScript `resolveAgentGatewayTarget`. With `auto_effort`, a target that names no effort
+/// gets "auto" when its model can choose one.
 pub(super) async fn resolve_with(
     state: &Arc<AppState>,
     target: &Value,
     availability: Option<&ProviderAvailability>,
     cwd: Option<&str>,
+    auto_effort: bool,
 ) -> Result<Value, GatewayError> {
     let provider = target["provider"].as_str().unwrap_or_default();
     let model = target["model"].as_str().unwrap_or_default();
@@ -978,7 +984,7 @@ pub(super) async fn resolve_with(
     };
     let descriptor = exact.or_else(|| (matches.len() == 1).then(|| matches[0]));
     // Capability claims come from discovery, never the agent's target input.
-    let resolved_target = if provider == "claudeAgent" {
+    let mut resolved_target = if provider == "claudeAgent" {
         let mut out = json!({ "provider": provider, "model": model });
         if let Some(instance) = target.get("instanceId") {
             out["instanceId"] = instance.clone();
@@ -1045,6 +1051,13 @@ pub(super) async fn resolve_with(
                 })
                 .collect(),
         );
+    }
+    let effort_key = primary_effort_option_key(provider);
+    if auto_effort
+        && resolved_target["options"].get(effort_key).is_none()
+        && supports_auto_effort_routing(provider, &caps)
+    {
+        resolved_target["options"][effort_key] = json!(AUTO_EFFORT_VALUE);
     }
     validate_model_selection_effort(&resolved_target, Some(&caps), "Target")
         .map_err(|issue| effort_error(&resolved_target, issue))?;

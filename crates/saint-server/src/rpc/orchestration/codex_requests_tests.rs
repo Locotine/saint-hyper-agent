@@ -19,6 +19,7 @@ for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
     if method == "thread/start":
+        log.write(json.dumps(["config", os.getpid(), msg["params"].get("config")]) + "\n"); log.flush()
         out({"id": msg["id"], "result": {"thread": {"id": "codex-thread"}}})
     elif method == "turn/start":
         out({"id": msg["id"], "result": {"turn": {"id": "codex-turn"}}})
@@ -47,10 +48,13 @@ async fn respond(f: &Fixture, fields: Value) {
 #[tokio::test]
 async fn codex_requests_reach_the_user_and_unrenderable_ones_are_answered() {
     let f = provider_fixture("codex", "gpt-5.4", FAKE_CODEX, "approval-required");
-    f.send("go", json!({})).await;
+    let options = json!({ "contextWindow": "872k" });
+    let selection = json!({ "provider": "codex", "model": "gpt-5.4", "options": options });
+    f.send("go", json!({ "modelSelection": selection })).await;
     f.wait("approval", |f| f.payloads("approval.requested").len() == 1)
         .await;
     let approval = f.payloads("approval.requested").remove(0);
+    assert_eq!(f.log("config")[0].1, json!({ "model_context_window": 872_000 }));
     assert_eq!(approval["requestKind"], "command");
     assert_eq!(approval["detail"], "rm -r build");
     let request = approval["requestId"].clone();

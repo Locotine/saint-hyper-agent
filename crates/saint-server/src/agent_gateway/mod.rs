@@ -54,7 +54,7 @@ mod tool_input;
 use automation_tools::require_thread_shell;
 pub(crate) use external::ExternalClient;
 pub(crate) use model_capabilities::{
-    auto_effort_levels, claude_api_model_id, claude_auto_compact_window,
+    auto_effort_levels, claude_api_model_id, claude_auto_compact_window, remember_claude_windows,
 };
 
 /// The provider session calling a tool: its thread and the turn the credential was issued for.

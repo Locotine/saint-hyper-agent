@@ -3038,6 +3038,7 @@ export default function ChatView({
           void navigate({
             to: "/pull-requests",
             search: {
+              ...(chatHost.hostId === LOCAL_HOST_ID ? {} : { host: chatHost.hostId }),
               kind,
               selectedProjectId: activeProjectId,
               selectedRepo: repository,
@@ -5081,6 +5082,11 @@ export default function ChatView({
     () => deriveAppliedContextWindowSelection(threadActivities),
     [threadActivities],
   );
+  const composerContextWindowOptions = composerTraitSelection.contextWindowOptions;
+  const composerContextWindows = useMemo(
+    () => composerContextWindowOptions.map((option) => option.value),
+    [composerContextWindowOptions],
+  );
   const contextWindowSelectionStatus = useMemo(
     () =>
       deriveContextWindowSelectionStatus({
@@ -5088,12 +5094,13 @@ export default function ChatView({
         ...(selectedProvider === "claudeAgent"
           ? { appliedValue: appliedContextWindowSelection }
           : {}),
-        selectedValue:
-          selectedProvider === "claudeAgent" ? composerTraitSelection.contextWindow : null,
+        selectedValue: composerTraitSelection.contextWindow,
+        windows: composerContextWindows,
       }),
     [
       runtimeUsageContextWindow,
       composerTraitSelection.contextWindow,
+      composerContextWindows,
       selectedProvider,
       appliedContextWindowSelection,
     ],
@@ -5108,6 +5115,7 @@ export default function ChatView({
     snapshot: runtimeUsageContextWindow,
     status: contextWindowSelectionStatus,
     observedBudget: observedClaudeContextBudget,
+    windows: composerContextWindows,
   });
   // Claude reports the speed it actually serves; the selection is only a request.
   const composerFastModeNotice = useMemo(

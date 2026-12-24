@@ -295,11 +295,15 @@ export function normalizeProviderModelOptions(
             (typeof legacy?.serviceTier === "string" && legacy.serviceTier === "fast")
           ? true
           : undefined;
+  const codexContextWindow = trimStringOrUndefined(codexCandidate?.contextWindow);
   const codex =
-    codexReasoningEffort !== undefined || codexFastMode !== undefined
+    codexReasoningEffort !== undefined ||
+    codexFastMode !== undefined ||
+    codexContextWindow !== undefined
       ? {
           ...(codexReasoningEffort !== undefined ? { reasoningEffort: codexReasoningEffort } : {}),
           ...(codexFastMode !== undefined ? { fastMode: codexFastMode } : {}),
+          ...(codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
         }
       : undefined;
 
@@ -493,6 +497,16 @@ export function reconcileProviderScopedModelSelection(
 }
 
 export function stripNonStickyModelOptions(selection: ModelSelection): ModelSelection {
+  if (selection.provider === "codex" && selection.options?.contextWindow) {
+    const { contextWindow: _contextWindow, ...rest } = selection.options;
+    return makeModelSelection(
+      selection.provider,
+      selection.model,
+      Object.keys(rest).length > 0 ? rest : undefined,
+      undefined,
+      selection.instanceId,
+    );
+  }
   if (
     selection.provider !== "claudeAgent" ||
     (!selection.options?.contextWindow && !selection.options?.autoCompactWindow)
@@ -518,12 +532,10 @@ export function sanitizeStickyModelSelectionMap(
 ): ModelSelectionByProviderInstance {
   let next = map;
   for (const [key, selection] of Object.entries(map)) {
-    if (
-      selection?.provider === "claudeAgent" &&
-      (selection.options?.contextWindow || selection.options?.autoCompactWindow)
-    ) {
+    const sticky = selection && stripNonStickyModelOptions(selection);
+    if (sticky !== selection) {
       if (next === map) next = { ...map };
-      next[key as ProviderInstanceId] = stripNonStickyModelOptions(selection);
+      next[key as ProviderInstanceId] = sticky;
     }
   }
   return next;

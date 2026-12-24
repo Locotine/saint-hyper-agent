@@ -6,7 +6,13 @@
 // Exports: createHostThread, addHostProject, addHostProjectAtPath, removeHostProject,
 //          renameHostProject, setHostProjectPinned, deleteHostThread, updateHostThreadMeta
 
-import type { ModelSelection, NativeApi, ProjectId, ThreadId } from "@saint/contracts";
+import type {
+  ModelSelection,
+  NativeApi,
+  ProjectId,
+  ThreadEnvironmentMode,
+  ThreadId,
+} from "@saint/contracts";
 import { GENERIC_CHAT_THREAD_TITLE } from "@saint/shared/chatThreads";
 import type { HostId } from "@saint/shared/hostId";
 import { getDefaultModel } from "@saint/shared/model";
@@ -59,7 +65,7 @@ async function resolveHostProvider(hostId: HostId, api: NativeApi) {
 }
 
 /** Model of a new chat on a host: Settings' pinned model, else the last one used there. */
-async function resolveHostModelSelection(
+export async function resolveHostModelSelection(
   hostId: HostId,
   api: NativeApi,
   candidates: ReadonlyArray<ModelSelection | null | undefined>,
@@ -82,8 +88,11 @@ export async function createHostThread(
   hostId: HostId,
   projectId: ProjectId,
   options?: {
-    readonly entryPoint?: "chat" | "terminal";
+    readonly entryPoint?: "chat" | "terminal" | undefined;
     readonly modelSelection?: ModelSelection | undefined;
+    readonly envMode?: ThreadEnvironmentMode | undefined;
+    readonly branch?: string | null | undefined;
+    readonly worktreePath?: string | null | undefined;
   },
 ): Promise<ThreadId> {
   const host = hostHandle(hostId);
@@ -112,9 +121,9 @@ export async function createHostThread(
     modelSelection,
     runtimeMode: DEFAULT_RUNTIME_MODE,
     interactionMode: DEFAULT_INTERACTION_MODE,
-    envMode: "local",
-    branch: null,
-    worktreePath: null,
+    envMode: options?.envMode ?? "local",
+    branch: options?.branch ?? null,
+    worktreePath: options?.worktreePath ?? null,
     createdAt: new Date().toISOString(),
   });
   return threadId;

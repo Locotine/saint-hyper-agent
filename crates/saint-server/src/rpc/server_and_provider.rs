@@ -62,6 +62,37 @@ pub(crate) async fn transcribe_voice(state: &AppState, payload: &Value) -> Resul
     crate::voice_transcription::transcribe_voice(&target, &clip).await
 }
 
+/// The windows a Codex model can run with, from `codex debug models`: its usual one and the
+/// largest, by model id.
+fn codex_windows(catalog: &Value) -> HashMap<String, Vec<u64>> {
+    let rows = catalog["models"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        let usual = row["context_window"].as_u64().filter(|window| *window > 0)?;
+        let largest = row["max_context_window"].as_u64().filter(|window| *window > usual);
+        let windows = std::iter::once(usual).chain(largest).collect();
+        Some((row["slug"].as_str()?.to_string(), windows))
+    })
+    .collect()
+}
+
+fn add_codex_windows(models: &mut [Value], windows: &HashMap<String, Vec<u64>>) {
+    use saint_providers::context_window::{id, label};
+    for model in models {
+        let Some(windows) = model["slug"].as_str().and_then(|slug| windows.get(slug)) else {
+            continue;
+        };
+        let options = windows.iter().enumerate().map(|(index, tokens)| {
+            let mut option = json!({ "value": id(*tokens), "label": label(*tokens) });
+            if index == 0 {
+                option["isDefault"] = json!(true);
+            }
+            option
+        });
+        model["contextWindowOptions"] = options.collect();
+        model["defaultContextWindow"] = json!(id(windows[0]));
+    }
+}
+
 fn codex_models(rows: &[Value]) -> Vec<Value> {
     fn field<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a str> {
         keys.iter()
@@ -1134,19 +1165,25 @@ pub async fn handle(
                         "Codex CLI is not installed on this host.",
                     )));
                 };
-                let result = crate::provider_runtime::query_codex_catalog_or_limits(
-                    &bin,
-                    &crate::provider_accounts::environment(&state.config, &settings, instance),
-                    "model/list",
-                )
-                .await;
+                let environment =
+                    crate::provider_accounts::environment(&state.config, &settings, instance);
+                let (result, catalog) = tokio::join!(
+                    crate::provider_runtime::query_codex_catalog_or_limits(
+                        &bin,
+                        &environment,
+                        "model/list",
+                    ),
+                    crate::provider_runtime::codex_model_catalog(&bin, &environment),
+                );
                 let Some(rows) = result.as_ref().and_then(Value::as_array) else {
                     return RpcOutcome::Unary(Err(RpcError::new(
                         "Codex app-server model/list failed or timed out.",
                     )));
                 };
+                let mut models = codex_models(rows);
+                add_codex_windows(&mut models, &codex_windows(&catalog.unwrap_or_default()));
                 return RpcOutcome::Unary(Ok(json!({
-                    "models": codex_models(rows), "source": "codex-app-server", "cached": false,
+                    "models": models, "source": "codex-app-server", "cached": false,
                 })));
             }
             if requested == "claudeAgent" {
@@ -4046,6 +4083,8 @@ fn composer_capabilities(provider: &str, enabled: bool) -> Value {
 }
 
 const CLAUDE_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How large a model's window is changes only with the CLI, the plan or the list of models.
+const CLAUDE_WINDOWS_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const CLAUDE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 type ClaudeProbeCache = HashMap<String, (std::time::Instant, Value)>;
@@ -4066,7 +4105,6 @@ async fn claude_initialize(
     force: bool,
 ) -> Result<(Value, bool), String> {
     let settings = load_settings(state);
-    let home_dir = state.config.home_dir.clone();
     let Some((bin, _)) =
         super::orchestration::resolve_configured_binary(state, "claudeAgent", instance)
     else {
@@ -4097,7 +4135,35 @@ async fn claude_initialize(
             }
         }
     }
-    let mut cmd = crate::provider_runtime::build_spawn_command(&bin);
+    let cmd = claude_probe_command(state, instance, &bin, cwd);
+    let mut value =
+        saint_providers::claude_discovery::run_initialize_probe(cmd, CLAUDE_PROBE_TIMEOUT).await?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("__saintArtifactsEnabled".into(), json!(enable_artifacts));
+    }
+    cache.insert(key, (std::time::Instant::now(), value.clone()));
+    if cache.len() > 32 {
+        cache.retain(|_, (at, _)| at.elapsed() < CLAUDE_PROBE_TTL);
+    }
+    Ok((value, false))
+}
+
+/// A temporary Claude that has what a chat session of the account has, and gets no prompt.
+fn claude_probe_command(
+    state: &AppState,
+    instance: &str,
+    bin: &Path,
+    cwd: &Path,
+) -> tokio::process::Command {
+    let settings = load_settings(state);
+    let instance_env = crate::provider_accounts::environment(&state.config, &settings, instance);
+    let config_dir =
+        crate::provider_accounts::claude_config_dir(&state.config, &settings, instance);
+    let enable_artifacts = settings
+        .pointer("/providers/claudeAgent/enableArtifacts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut cmd = crate::provider_runtime::build_spawn_command(bin);
     cmd.env_remove("CLAUDECODE")
         .args(saint_providers::claude_discovery::PROBE_ARGS);
     // Chat sessions register Saint's subagents; discovery lists what a session will have.
@@ -4115,21 +4181,121 @@ async fn claude_initialize(
     }
     crate::provider_runtime::apply_claude_process_env(
         &mut cmd,
-        &home_dir,
+        &state.config.home_dir,
         config_dir.as_deref(),
         &instance_env,
         enable_artifacts,
     );
-    let mut value =
-        saint_providers::claude_discovery::run_initialize_probe(cmd, CLAUDE_PROBE_TIMEOUT).await?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("__saintArtifactsEnabled".into(), json!(enable_artifacts));
+    cmd
+}
+
+/// What Claude said about the windows of an account's models. Claude checks every model with its
+/// API, which takes seconds, so the answers outlive the server.
+struct ClaudeWindowStore {
+    path: PathBuf,
+    /// Digest, because the environment can hold credentials.
+    key: String,
+}
+
+impl ClaudeWindowStore {
+    fn all(&self) -> serde_json::Map<String, Value> {
+        let stored = std::fs::read(&self.path).unwrap_or_default();
+        serde_json::from_slice(&stored).unwrap_or_default()
     }
-    cache.insert(key, (std::time::Instant::now(), value.clone()));
-    if cache.len() > 32 {
-        cache.retain(|_, (at, _)| at.elapsed() < CLAUDE_PROBE_TTL);
+
+    /// The models with their windows, and whether it is time to ask again.
+    fn get(&self) -> Option<(Vec<Value>, bool)> {
+        let entry = self.all().remove(&self.key)?;
+        let models = entry["models"].as_array()?.clone();
+        let answered = !saint_providers::claude_discovery::model_windows(&models).is_empty();
+        let holds = if answered { CLAUDE_WINDOWS_TTL } else { CLAUDE_PROBE_TTL };
+        let age = Utc::now().timestamp() - entry["at"].as_i64()?;
+        Some((models, !(0..holds.as_secs() as i64).contains(&age)))
     }
-    Ok((value, false))
+
+    fn put(&self, models: &[Value]) {
+        let now = Utc::now().timestamp();
+        let mut all = self.all();
+        // Of CLIs and accounts that are gone.
+        all.retain(|_, entry| now - entry["at"].as_i64().unwrap_or(0) < 30 * 24 * 60 * 60);
+        all.insert(self.key.clone(), json!({ "at": now, "models": models }));
+        let contents = Value::Object(all).to_string();
+        if let Err(error) = crate::keybindings::write_file_atomically(&self.path, contents.as_bytes()) {
+            tracing::warn!(%error, "could not store Claude's context windows");
+        }
+    }
+}
+
+/// `models` with the context windows Claude reports for them. Known answers come at once; old
+/// ones are asked for again in the background.
+async fn claude_models_with_windows(
+    state: &Arc<AppState>,
+    instance: &str,
+    cwd: &Path,
+    models: Vec<Value>,
+    refresh: bool,
+) -> Vec<Value> {
+    use sha2::{Digest, Sha256};
+    static PROBING: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+        std::sync::LazyLock::new(Default::default);
+    let Some((bin, _)) =
+        super::orchestration::resolve_configured_binary(state, "claudeAgent", instance)
+    else {
+        return models;
+    };
+    let settings = load_settings(state);
+    let changed = std::fs::metadata(&bin).and_then(|meta| meta.modified()).ok();
+    let key = format!(
+        "{}{changed:?}",
+        json!([
+            bin.to_string_lossy(),
+            crate::provider_accounts::environment(&state.config, &settings, instance),
+            crate::provider_accounts::claude_config_dir(&state.config, &settings, instance),
+            models,
+        ])
+    );
+    let store = ClaudeWindowStore {
+        path: state.config.state_dir.join("claude-context-windows.json"),
+        key: hex::encode(Sha256::digest(key.as_bytes())),
+    };
+    let ask = |models: Vec<Value>| {
+        let cmd = claude_probe_command(state, instance, &bin, cwd);
+        async move {
+            let probe = saint_providers::claude_discovery::run_model_probe(cmd, CLAUDE_PROBE_TIMEOUT);
+            probe.await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "Claude did not report its context windows");
+                models
+            })
+        }
+    };
+    let remember = |models: &[Value]| {
+        let windows = saint_providers::claude_discovery::model_windows(models);
+        let answered = !windows.is_empty();
+        crate::agent_gateway::remember_claude_windows(windows);
+        answered
+    };
+    if let Some((found, old)) = store.get() {
+        remember(&found);
+        if let (true, Ok(probing)) = (old || refresh, PROBING.clone().try_lock_owned()) {
+            let ask = ask(models);
+            tokio::spawn(async move {
+                let _probing = probing;
+                let found = ask.await;
+                if remember(&found) {
+                    store.put(&found);
+                }
+            });
+        }
+        return found;
+    }
+    let _probing = PROBING.lock().await;
+    if let Some((found, _)) = store.get() {
+        return found;
+    }
+    let found = ask(models).await;
+    remember(&found);
+    store.put(&found);
+    found
 }
 
 fn payload_cwd(state: &AppState, payload: &Value) -> PathBuf {
@@ -4243,6 +4409,7 @@ async fn handle_list_claude_models(
         .await
         .map_err(RpcError::new)?;
     let models = init["models"].as_array().cloned().unwrap_or_default();
+    let models = claude_models_with_windows(state, instance, &cwd, models, payload_force(payload)).await;
     Ok(json!({
         "models": saint_providers::claude_discovery::map_claude_models(&models),
         "source": "sdk",
@@ -4419,6 +4586,47 @@ pub(crate) mod tests {
                 serde_json::json!({"slug":"new","name":"New","supportedReasoningEfforts":[{"value":"high"}],"defaultReasoningEffort":"high","supportsFastMode":true})
             ]
         );
+    }
+
+    #[test]
+    fn codex_windows_come_from_its_own_catalog() {
+        let catalog = json!({ "models": [
+            { "slug": "wide", "context_window": 272_000, "max_context_window": 872_000 },
+            { "slug": "fixed", "context_window": 200_000, "max_context_window": 200_000 },
+        ] });
+        let mut models: Vec<Value> =
+            ["wide", "fixed", "unknown"].map(|slug| json!({ "slug": slug })).into();
+        add_codex_windows(&mut models, &codex_windows(&catalog));
+        assert_eq!(
+            models[0]["contextWindowOptions"],
+            json!([
+                { "value": "272k", "label": "272k", "isDefault": true },
+                { "value": "872k", "label": "872k" },
+            ])
+        );
+        assert_eq!(models[0]["defaultContextWindow"], "272k");
+        assert_eq!(models[1]["contextWindowOptions"].as_array().unwrap().len(), 1);
+        assert_eq!(models[2], json!({ "slug": "unknown" }));
+    }
+
+    #[test]
+    fn claude_windows_are_kept_per_key_until_they_are_old() {
+        let dir = std::env::temp_dir().join(format!("saint-windows-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("windows.json");
+        let store = |key: &str| ClaudeWindowStore { path: path.clone(), key: key.into() };
+        assert!(store("a").get().is_none());
+        let models = [json!({ "slug": "m" })];
+        store("a").put(&models);
+        let (found, old) = store("a").get().unwrap();
+        assert_eq!((found.as_slice(), old), (models.as_slice(), false));
+        assert!(store("b").get().is_none());
+        // Without windows the answer holds only for a short time.
+        let at = Utc::now().timestamp() - CLAUDE_PROBE_TTL.as_secs() as i64 - 1;
+        let stored = json!({ "a": { "at": at, "models": models } });
+        std::fs::write(&path, stored.to_string()).unwrap();
+        assert!(store("a").get().unwrap().1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     use super::*;

@@ -52,6 +52,7 @@ mod turn_diff;
 pub(crate) mod turn_tasks;
 mod user_requests;
 pub mod sidechat;
+mod subagent_effort;
 mod thread_archive;
 pub(crate) mod thread_metadata;
 
@@ -267,6 +268,12 @@ fn emit_caused_domain_event(
 }
 
 fn event_row_to_json(r: saint_sqlite::OrchestrationEventRow) -> Value {
+    let mut payload =
+        serde_json::from_str::<Value>(&r.payload_json).unwrap_or_else(|_| json!({}));
+    let message_id = payload["messageId"].as_str().map(str::to_string);
+    if let (Some(id), Some(attachments)) = (message_id, payload.get_mut("attachments")) {
+        saint_sqlite::repo::with_selection_ids(attachments, &id);
+    }
     json!({
         "sequence": r.sequence,
         "eventId": r.event_id,
@@ -278,7 +285,7 @@ fn event_row_to_json(r: saint_sqlite::OrchestrationEventRow) -> Value {
         "causationEventId": r.causation_event_id,
         "correlationId": r.correlation_id,
         "metadata": serde_json::from_str::<Value>(&r.metadata_json).unwrap_or_else(|_| json!({})),
-        "payload": serde_json::from_str::<Value>(&r.payload_json).unwrap_or_else(|_| json!({})),
+        "payload": payload,
     })
 }
 
@@ -1588,11 +1595,9 @@ pub(crate) async fn dispatch_command_scoped(
             // A bare UUID, as TypeScript `TurnId.makeUnsafe(crypto.randomUUID())`.
             let turn_id = Uuid::new_v4().to_string();
 
-            let attachments = payload
-                .pointer("/message/attachments")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let mut attachments = payload["message"]["attachments"].clone();
+            saint_sqlite::repo::with_selection_ids(&mut attachments, &message_id);
+            let attachments = attachments.as_array().cloned().unwrap_or_default();
             let skills = payload
                 .pointer("/message/skills")
                 .and_then(Value::as_array)
@@ -5587,6 +5592,7 @@ fn build_provider_command(
     instance_id: &str,
     model: Option<&str>,
     effort: Option<&str>,
+    context_window: Option<u64>,
     claude: &claude_live::ClaudeOptions,
     runtime_mode: &str,
     interaction_mode: &str,
@@ -5775,6 +5781,9 @@ fn build_provider_command(
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                 cmd.args(["--model", m]);
             }
+            if let Some(window) = context_window {
+                cmd.args(["-c", &format!("model_context_window={window}")]);
+            }
             if let Some(eff) = effort.filter(|e| !e.is_empty() && *e != "auto") {
                 cmd.args(["-c", &format!("model_reasoning_effort={eff}")]);
             }
@@ -5939,6 +5948,11 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             let model = model.as_deref().unwrap_or_default();
             effort_router::route(&provider, model, text, previous_failed).map(str::to_string)
         });
+    let context_window = req
+        .model_selection
+        .pointer("/options/contextWindow")
+        .and_then(Value::as_str)
+        .and_then(saint_providers::context_window::tokens);
     req.prompt = goals::with_goal(&req.state, &req.thread_id, req.prompt);
 
     let Some((bin_path, _default_bin)) =
@@ -6322,6 +6336,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     .and_then(Value::as_bool),
                 model: model.as_deref(),
                 effort: effort.as_deref(),
+                context_window,
                 runtime_mode: &req.runtime_mode,
                 plan_mode: req.interaction_mode == "plan",
                 resume_id: current_resume_id.as_deref(),
@@ -6392,6 +6407,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             &instance_id,
             model.as_deref(),
             effort.as_deref(),
+            context_window,
             &claude_options,
             &req.runtime_mode,
             &req.interaction_mode,
@@ -6602,12 +6618,14 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             if provider == "claudeAgent" {
                 // Claude's stream-json stdin stays open so mid-turn `steer` messages, and the
                 // thread's next turns, reach the same process.
+                let mut first = String::new();
                 if claude_live_stdin.is_none() {
                     claude_live_stdin = child.stdin.take();
+                    first = subagent_effort::register_line();
                 }
                 claude_unanswered.sent(&payload_str);
                 if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
-                    let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
+                    let _ = stdin_pipe.write_all((first + &payload_str).as_bytes()).await;
                     let _ = stdin_pipe.flush().await;
                 }
             } else if let Some(mut stdin_pipe) = child.stdin.take() {
@@ -6818,6 +6836,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                 calls: &mut claude_calls,
                                                 agents: &mut claude_agents,
                                             };
+                                            if let Some(answer) = subagent_effort::answer(&req, &mut work, &val) {
+                                                if let Some(pipe) = claude_live_stdin.as_mut() {
+                                                    let _ = write_claude_line(pipe, &answer).await;
+                                                }
+                                                continue;
+                                            }
                                             if !route_claude_line(&req, &mut work, &mut val) {
                                                 continue;
                                             }
@@ -8521,6 +8545,41 @@ mod ts_parity_tests {
         mark("interrupted", "interrupted");
         assert!(!restore().await);
         assert_eq!(shell()["session"]["status"], "interrupted");
+    }
+
+    /// A client refuses a whole conversation in which one quoted reply has no id.
+    #[tokio::test]
+    async fn quoted_replies_have_an_id_in_new_and_in_stored_messages() {
+        let state = std::sync::Arc::new(AppState::with_db(None, None));
+        let quote = json!([{ "type": "assistant-selection", "assistantMessageId": "a", "text": "x" }]);
+        // Keeps the message waiting, so that no provider starts.
+        assert!(state.turn_runtime.occupy("t", "turn-1"));
+        let command = json!({
+            "type": "thread.turn.start", "commandId": "c", "threadId": "t", "dispatchMode": "queue",
+            "message": { "messageId": "new", "role": "user", "text": "why", "attachments": quote },
+        });
+        dispatch_command(state.clone(), command).await.unwrap();
+
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        let stored = "UPDATE projection_thread_messages SET attachments_json = ?1";
+        let id_of = |attachments: &Value| attachments[0]["id"].as_str().map(str::to_string);
+        let listed = || id_of(&db.list_thread_messages_json("t").unwrap()[0]["attachments"]);
+        let sent = |rewrite: bool| {
+            let rows = db.list_thread_orchestration_events_after("t", 0, 100).unwrap();
+            let mut row = rows.into_iter().find(|r| r.event_type == "thread.message-sent").unwrap();
+            if rewrite {
+                let mut payload: Value = serde_json::from_str(&row.payload_json).unwrap();
+                payload["attachments"] = quote.clone();
+                row.payload_json = payload.to_string();
+            }
+            id_of(&event_row_to_json(row)["payload"]["attachments"])
+        };
+        let id = listed().expect("an id");
+        assert_eq!(sent(false).as_ref(), Some(&id));
+        // As an earlier version stored them.
+        db.connection().execute(stored, [quote.to_string()]).unwrap();
+        assert_eq!(listed().as_ref(), Some(&id));
+        assert_eq!(sent(true).as_ref(), Some(&id));
     }
 
     #[tokio::test]

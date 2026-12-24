@@ -24,7 +24,7 @@ for line in sys.stdin:
     if msg["type"] == "control_response":
         response = msg["response"]
         waiting.discard(response["request_id"])
-        note(response["request_id"], response.get("response") or response["error"])
+        note(response["request_id"], response.get("response", response.get("error")))
         if not waiting: finish()
     elif msg["type"] == "control_request":
         kind = msg["request"]["subtype"]
@@ -41,7 +41,7 @@ for line in sys.stdin:
                 waiting.discard(ask["cancel"])
                 out({"type": "control_cancel_request", "request_id": ask["cancel"]})
             elif "subtype" in ask:
-                out({"type": "control_request", "request_id": ask["id"], "request": {"subtype": ask["subtype"]}})
+                out({"type": "control_request", "request_id": ask["id"], "request": {key: ask[key] for key in ask if key != "id"}})
             else:
                 out({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "id": "tu-" + ask["id"], "name": ask["tool"], "input": ask["input"]}]}})
                 out({"type": "control_request", "request_id": ask["id"], "request": {"subtype": "can_use_tool", "tool_name": ask["tool"], "input": ask["input"], "tool_use_id": "tu-" + ask["id"], "permission_suggestions": ask.get("suggestions", [])}})
@@ -247,4 +247,35 @@ async fn withdrawn_and_interrupted_requests_close_their_cards() {
         assert_eq!(resolved["decision"], "cancel");
     }
     assert!(f.log("a").is_empty() && f.log("b").is_empty());
+}
+
+#[tokio::test]
+async fn a_launched_subagent_gets_the_effort_of_its_task() {
+    let f = provider_fixture("claudeAgent", "claude-sonnet-5-5", FAKE, "full-access");
+    let launch = json!({ "description": "Typo", "prompt": "Fix the typo in README.md" });
+    let hook = |id: &str, input: Value| {
+        json!({
+            "id": id, "subtype": "hook_callback", "callback_id": "saint-subagent-effort",
+            "tool_use_id": "tu-a",
+            "input": { "tool_name": "Agent", "tool_input": input, "model": "claude-sonnet-5-5" },
+        })
+    };
+    let asks = json!([
+        { "id": "a", "tool": "Agent", "input": launch },
+        hook("auto", launch.clone()),
+        hook("named", json!({ "prompt": "Fix the typo", "effort": "high" })),
+    ]);
+    f.send(&asks.to_string(), json!({})).await;
+    f.wait("end", |f| f.turns_completed() == 1).await;
+
+    let mut chosen = launch.clone();
+    chosen["effort"] = json!("low");
+    assert_eq!(
+        told(&f, "auto"),
+        json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "updatedInput": chosen } })
+    );
+    assert_eq!(told(&f, "named"), json!({}));
+    let shown = f.payloads("tool.updated");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["data"]["effort"], "low");
 }

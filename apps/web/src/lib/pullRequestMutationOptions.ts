@@ -9,11 +9,10 @@ import type {
   PullRequestState,
 } from "@saint/contracts";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
-import { pullRequestApiFor } from "./pullRequestQueryOptions";
+import { pullRequestApiFor, withHostKey } from "./pullRequestQueryOptions";
 import { normalizeGitHubPullRequestUrl } from "@saint/shared/githubRepository";
 import { mutationOptions, type QueryClient } from "@tanstack/react-query";
 
-import { ensureLocalNativeApi } from "~/nativeApi";
 import {
   optimisticallyPatchPullRequestGitCaches,
   pullRequestGitQueryFilters,
@@ -127,10 +126,11 @@ function pullRequestActionTargetState(
 function invalidatePullRequestActionDetails(
   queryClient: QueryClient,
   input: PullRequestActionInput,
+  hostId: HostId,
 ) {
   if (input.action !== "merge") {
     return queryClient.invalidateQueries({
-      queryKey: pullRequestQueryKeys.detail(input),
+      queryKey: withHostKey(pullRequestQueryKeys.detail(input), hostId),
       exact: true,
     });
   }
@@ -164,7 +164,7 @@ export function pullRequestActionMutationOptions(
       };
       const protection = beginPullRequestActionProtection(queryClient, input, optimisticListPatch);
       try {
-        const detailKey = pullRequestQueryKeys.detail(input);
+        const detailKey = withHostKey(pullRequestQueryKeys.detail(input), hostId);
         const affectedScopes = actionListScopes(
           queryClient,
           input,
@@ -218,7 +218,7 @@ export function pullRequestActionMutationOptions(
         const previousDetailFields = context.previousDetailFields;
         if (previousDetailFields) {
           queryClient.setQueryData<Record<string, unknown>>(
-            pullRequestQueryKeys.detail(input),
+            withHostKey(pullRequestQueryKeys.detail(input), hostId),
             (current) => (current ? { ...current, ...previousDetailFields } : current),
           );
         }
@@ -241,7 +241,7 @@ export function pullRequestActionMutationOptions(
         context
           ? invalidatePullRequestListScopes(queryClient, context.affectedScopes)
           : Promise.resolve(),
-        invalidatePullRequestActionDetails(queryClient, input),
+        invalidatePullRequestActionDetails(queryClient, input, hostId),
         queryClient.invalidateQueries(pullRequestGitQueryFilters(input)),
       ]);
     },
@@ -251,7 +251,7 @@ export function pullRequestActionMutationOptions(
       // and roll back an action that actually succeeded remotely.
       await Promise.allSettled([
         invalidatePullRequestListScopes(queryClient, context.affectedScopes),
-        invalidatePullRequestActionDetails(queryClient, input),
+        invalidatePullRequestActionDetails(queryClient, input, hostId),
         queryClient.invalidateQueries(pullRequestGitQueryFilters(input, result.workspaceRoot)),
       ]);
     },
@@ -301,7 +301,10 @@ function rollbackPullRequestPinInListCaches(
   }
 }
 
-export function pullRequestSetPinnedMutationOptions(queryClient: QueryClient) {
+export function pullRequestSetPinnedMutationOptions(
+  queryClient: QueryClient,
+  hostId: HostId = LOCAL_HOST_ID,
+) {
   return mutationOptions({
     mutationKey: pullRequestMutationKeys.setPinned,
     // Pins no longer block refreshes or unrelated PRs. The coordinator serializes only writes
@@ -309,7 +312,7 @@ export function pullRequestSetPinnedMutationOptions(queryClient: QueryClient) {
     networkMode: "always",
     mutationFn: (input: PullRequestSetPinnedInput) =>
       runPinMutationInIdentityOrder(queryClient, input, () =>
-        ensureLocalNativeApi().pullRequests.setPinned(input),
+        pullRequestApiFor(hostId).pullRequests.setPinned(input),
       ),
     onMutate: async (input): Promise<PinMutationContext> => {
       const mutation = beginPinMutation(queryClient, input);
@@ -363,7 +366,7 @@ export function pullRequestCommentMutationOptions(
     mutationFn: (input: PullRequestCommentInput) =>
       pullRequestApiFor(hostId).pullRequests.comment(input),
     onSettled: async (_result, _error, input) => {
-      const detailKey = pullRequestQueryKeys.detail(input);
+      const detailKey = withHostKey(pullRequestQueryKeys.detail(input), hostId);
       const detailState = queryClient.getQueryData<{ state?: PullRequestState }>(detailKey)?.state;
       const affectedScopes = listScopesContainingPullRequestRepository(queryClient, input);
       if (detailState) {
@@ -382,7 +385,10 @@ export function pullRequestCommentMutationOptions(
   });
 }
 
-export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient) {
+export function pullRequestsForceRefreshMutationOptions(
+  queryClient: QueryClient,
+  hostId: HostId = LOCAL_HOST_ID,
+) {
   return mutationOptions({
     mutationKey: pullRequestMutationKeys.forceRefresh,
     // State-changing actions and snapshots are serialized; pins remain concurrent and are
@@ -390,7 +396,7 @@ export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient
     scope: { id: PULL_REQUEST_ACTION_REFRESH_SCOPE_ID },
     networkMode: "always",
     mutationFn: (input: { state: GitHubInboxState; sort?: GitHubInboxSort }) =>
-      ensureLocalNativeApi().githubInbox.list({
+      pullRequestApiFor(hostId).githubInbox.list({
         state: input.state,
         sort: input.sort ?? "created",
         forceRefresh: true,
@@ -399,7 +405,7 @@ export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient
       const context = beginPullRequestRefresh(queryClient);
       try {
         await queryClient.cancelQueries({
-          queryKey: githubInboxQueryKeys.list(input.state, input.sort),
+          queryKey: githubInboxQueryKeys.list(input.state, input.sort, hostId),
           exact: true,
         });
         return context;
@@ -409,7 +415,7 @@ export function pullRequestsForceRefreshMutationOptions(queryClient: QueryClient
       }
     },
     onSuccess: (result, input, context) => {
-      const refreshedQueryKey = githubInboxQueryKeys.list(input.state, input.sort);
+      const refreshedQueryKey = githubInboxQueryKeys.list(input.state, input.sort, hostId);
       const protectedIdentities = context
         ? protectedPinIdentitiesForRefresh(queryClient, context)
         : new Set<string>();

@@ -294,6 +294,7 @@ describe("contextWindow", () => {
       deriveContextWindowSelectionStatus({
         activeSnapshot: snapshot,
         selectedValue: "1m",
+        windows: ["200k", "1m"],
       }),
     ).toEqual({
       activeLabel: "200k",
@@ -314,7 +315,7 @@ describe("composer context budget label", () => {
     [null, "1m", null, null, "(1M next)"],
     [null, "auto", null, null, null],
     ["1m", "1m", 967000, "claude-opus-4-7", "(1M next)"],
-    ["1m", "1m", 50000, model, "(1M target)"],
+    ["1m", "1m", 50000, model, "(50k)"],
   ])(
     "applied %s, selected %s, budget %s, model %s",
     (applied, selected, maxTokens, observedModel, expected) => {
@@ -338,14 +339,52 @@ describe("composer context budget label", () => {
         appliedValue: applied,
         selectedValue: selected,
       });
+      const windows = ["auto", "200k", "1m"];
       expect(
-        deriveComposerContextWindowLabel({ provider: "claudeAgent", model, snapshot, status }),
+        deriveComposerContextWindowLabel({
+          provider: "claudeAgent",
+          model,
+          snapshot,
+          status,
+          windows,
+        }),
       ).toBe(expected);
-      expect(
-        deriveComposerContextWindowLabel({ provider: "codex", model, snapshot, status }),
-      ).toBeNull();
     },
   );
+
+  // Codex reports the usable 95 % of the window it was started with.
+  it.each([
+    [null, "272k", "(272k)"],
+    [258_400, "272k", "(272k)"],
+    [258_400, "872k", "(272k · 872k next)"],
+    [828_400, "872k", "(872k)"],
+    [258_400, null, null],
+  ])("names the window of a Codex chat: used %s, selected %s", (maxTokens, selected, expected) => {
+    const windows = ["272k", "872k"];
+    const snapshot =
+      maxTokens === null ? null : { ...deriveSelectedContextWindowSnapshot("872k")!, maxTokens };
+    const status = deriveContextWindowSelectionStatus({
+      activeSnapshot: snapshot,
+      selectedValue: selected,
+      windows,
+    });
+    expect(
+      deriveComposerContextWindowLabel({ provider: "codex", model, snapshot, status, windows }),
+    ).toBe(expected);
+  });
+
+  it("names the window Claude reports when the model offers no choice", () => {
+    const snapshot = {
+      ...deriveSelectedContextWindowSnapshot("200k")!,
+      maxTokens: 167_000,
+      rawMaxTokens: 200_000,
+    };
+    const status = deriveContextWindowSelectionStatus({
+      activeSnapshot: snapshot,
+      selectedValue: null,
+    });
+    expect(status.activeLabel).toBe("200k");
+  });
 });
 
 describe("observed Claude context budget", () => {

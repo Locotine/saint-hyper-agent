@@ -1206,6 +1206,8 @@ pub struct CodexAppServerTurnParams<'a> {
     pub fast_mode: Option<bool>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    /// Tokens of a chosen context window; Codex caps it at what the model has.
+    pub context_window: Option<u64>,
     pub runtime_mode: &'a str,
     pub plan_mode: bool,
     pub resume_id: Option<&'a str>,
@@ -1356,6 +1358,9 @@ where
 
     let (approval_policy, approvals_reviewer, sandbox) =
         map_codex_runtime_mode(params.runtime_mode);
+    let thread_config = params
+        .context_window
+        .map(|window| json!({ "model_context_window": window }));
     let mut initialized = false;
     let mut provider_thread_id: Option<String> = None;
     let mut provider_turn_id: Option<String> = None;
@@ -1901,6 +1906,7 @@ where
                                         "approvalPolicy": approval_policy,
                                         "approvalsReviewer": approvals_reviewer,
                                         "sandbox": sandbox,
+                                        "config": thread_config,
                                     }
                                 })).await {
                                     let _ = child.kill().await;
@@ -1933,6 +1939,7 @@ where
                                         "approvalPolicy": approval_policy,
                                         "approvalsReviewer": approvals_reviewer,
                                         "sandbox": sandbox,
+                                        "config": thread_config,
                                         "excludeTurns": true,
                                     }
                                 })).await
@@ -1946,6 +1953,7 @@ where
                                         "approvalPolicy": approval_policy,
                                         "approvalsReviewer": approvals_reviewer,
                                         "sandbox": sandbox,
+                                        "config": thread_config,
                                     }
                                 })).await
                             };
@@ -2075,6 +2083,24 @@ pub async fn query_codex_rate_limits(
     environment: &[(String, String)],
 ) -> Option<Value> {
     query_codex_catalog_or_limits(bin_path, environment, "account/rateLimits/read").await
+}
+
+/// Codex's own list of models (`codex debug models`), which tells their context windows.
+/// `None` when this Codex has no such command.
+pub(crate) async fn codex_model_catalog(
+    bin_path: &Path,
+    environment: &[(String, String)],
+) -> Option<Value> {
+    let mut cmd = build_spawn_command(bin_path);
+    cmd.envs(environment.iter().map(|(name, value)| (name, value)));
+    cmd.args(["debug", "models"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let (child, _tree) = saint_providers::process_tree::spawn(&mut cmd).ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(6), child.wait_with_output()).await;
+    serde_json::from_slice(&output.ok()?.ok()?.stdout).ok()
 }
 
 pub async fn query_codex_catalog_or_limits(

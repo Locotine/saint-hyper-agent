@@ -10,9 +10,31 @@ import { isElectron } from "~/env";
 import { randomUUID } from "~/lib/utils";
 
 const CLIENT_ID_STORAGE_KEY = "saint:ui-sync-client-id:v1";
+const EARLIER_CLIENT_IDS_STORAGE_KEY = "saint:ui-sync-earlier-client-ids:v1";
+const EARLIER_CLIENT_IDS_LIMIT = 20;
 const FOLLOW_MODE_STORAGE_KEY = "saint:ui-sync-follow-mode:v1";
 
 export type UiSyncFollowMode = "off" | "any" | string;
+
+function readEarlierClientIds(): readonly string[] {
+  try {
+    const stored: unknown = JSON.parse(
+      window.localStorage.getItem(EARLIER_CLIENT_IDS_STORAGE_KEY) ?? "[]",
+    );
+    return Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether this app or browser had the id before it was restarted. The host's desktop app is the
+ * only desktop client of its server, so every desktop id was once its own.
+ */
+export function isEarlierUiSyncClientId(clientId: string): boolean {
+  if (isElectron && clientId.startsWith("desktop-")) return true;
+  return typeof window !== "undefined" && readEarlierClientIds().includes(clientId);
+}
 
 function resolveStableClientId(): string {
   if (typeof window === "undefined") return "ssr";
@@ -21,6 +43,10 @@ function resolveStableClientId(): string {
     if (existing && existing.length > 0) return existing;
     const generated = `${isElectron ? "desktop" : "web"}-${randomUUID().slice(0, 12)}`;
     window.sessionStorage.setItem(CLIENT_ID_STORAGE_KEY, generated);
+    window.localStorage.setItem(
+      EARLIER_CLIENT_IDS_STORAGE_KEY,
+      JSON.stringify([generated, ...readEarlierClientIds()].slice(0, EARLIER_CLIENT_IDS_LIMIT)),
+    );
     return generated;
   } catch {
     return `${isElectron ? "desktop" : "web"}-${randomUUID().slice(0, 12)}`;

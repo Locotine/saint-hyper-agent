@@ -75,7 +75,7 @@ export function SidebarRowContextMenu(props: {
   );
 }
 
-/** Rows only this computer's projects have: dev runs, spaces, coordinator, bulk thread actions. */
+/** Rows only this computer's projects have: dev runs, spaces, coordinator. */
 export interface LocalProjectMenuRows {
   readonly isRunning: boolean;
   readonly hasOpenServer: boolean;
@@ -84,7 +84,6 @@ export interface LocalProjectMenuRows {
   /** Edit coordinator and its pin, for group containers. */
   readonly coordinator: ReactNode;
   readonly hasArchivableThreads: boolean;
-  readonly hasAnyThreads: boolean;
 }
 
 /**
@@ -96,9 +95,12 @@ export function ProjectContextMenu(props: {
   onClose: () => void;
   onAction: (id: ProjectContextMenuId) => void;
   pinLabel: string;
+  /** Shows the archive and delete rows for all of the project's threads. */
+  hasThreads: boolean;
   local?: LocalProjectMenuRows;
 }) {
   const { local, onAction } = props;
+  const hasArchivableThreads = local ? local.hasArchivableThreads : props.hasThreads;
   const row = (id: ProjectContextMenuId, icon: typeof PinIcon, label: string) => (
     <MenuItem className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME} onClick={() => onAction(id)}>
       <SidebarContextMenuIcon icon={icon} />
@@ -125,9 +127,9 @@ export function ProjectContextMenu(props: {
       {local?.coordinator}
       {row("relocate", FolderOpenIcon, "Change project path…")}
       {row("toggle-pin", PinIcon, props.pinLabel)}
-      {local && (local.hasArchivableThreads || local.hasAnyThreads) ? <MenuSeparator /> : null}
-      {local?.hasArchivableThreads ? row("archive-threads", ArchiveIcon, "Archive threads") : null}
-      {local?.hasAnyThreads ? row("delete-threads", Trash2, "Delete threads") : null}
+      {hasArchivableThreads || props.hasThreads ? <MenuSeparator /> : null}
+      {hasArchivableThreads ? row("archive-threads", ArchiveIcon, "Archive threads") : null}
+      {props.hasThreads ? row("delete-threads", Trash2, "Delete threads") : null}
       <MenuSeparator />
       {row("delete", XIcon, "Remove")}
     </SidebarRowContextMenu>

@@ -10,7 +10,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+
+use crate::context_window;
 
 /// CLI arguments for a discovery-only session: plan mode, the same setting sources a chat
 /// session loads, and nothing persisted.
@@ -29,6 +31,8 @@ pub const PROBE_ARGS: &[&str] = &[
 
 const INITIALIZE_REQUEST_ID: &str = "saint-discovery-initialize";
 const USAGE_REQUEST_ID: &str = "saint-discovery-usage";
+/// How long Claude may take to say how large its models' context windows are.
+const WINDOWS_LIMIT: Duration = Duration::from_secs(20);
 
 /// How long a session that may have renewed its login lives on. The renewed refresh token works
 /// once; stopping Claude before it is stored would leave the saved login dead.
@@ -41,7 +45,98 @@ pub async fn run_initialize_probe(
     timeout: Duration,
 ) -> Result<Value, String> {
     let line = initialize_request_line();
-    run_probe(cmd, &line, INITIALIZE_REQUEST_ID, timeout, Duration::ZERO).await
+    run_probe(cmd, &line, INITIALIZE_REQUEST_ID, timeout, Duration::ZERO, false).await
+}
+
+/// `initialize.models` with how large each model's context window is, which `initialize` leaves
+/// out. A model gets `contextWindow`, and `extendedContextWindow` when the account may use a
+/// larger one through the `[1m]` form of its id. No prompt is sent.
+pub async fn run_model_probe(
+    cmd: tokio::process::Command,
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
+    let line = initialize_request_line();
+    let probe = run_probe(cmd, &line, INITIALIZE_REQUEST_ID, timeout, Duration::ZERO, true);
+    Ok(probe.await?["models"].as_array().cloned().unwrap_or_default())
+}
+
+const EXTENDED_WINDOW_SUFFIX: &str = "[1m]";
+
+/// The ids to ask the window of: every model's own, and its longer form. The flag tells them
+/// apart; the number is the model's place in the list.
+fn window_questions(models: &[Value]) -> Vec<(usize, bool, String)> {
+    let mut questions = Vec::new();
+    for (index, model) in models.iter().enumerate() {
+        let Some(id) = model["value"].as_str() else {
+            continue;
+        };
+        questions.push((index, false, id.to_string()));
+        // `default` is an alias without a longer form.
+        if id != "default" {
+            let base = strip_context_suffix(id);
+            questions.push((index, true, format!("{base}{EXTENDED_WINDOW_SUFFIX}")));
+        }
+    }
+    questions
+}
+
+/// Selects every model in turn and reads its window into `models`. One request at a time: Claude
+/// reads the window after selections it was sent later.
+async fn read_windows<W, R>(stdin: &mut W, lines: &mut Lines<R>, models: &mut [Value]) -> Option<()>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin,
+{
+    // Plan mode answers for another model than the selected one.
+    let mode = json!({ "subtype": "set_permission_mode", "mode": "default" });
+    ask(stdin, lines, "saint-discovery-mode", mode).await?.ok()?;
+    for (index, extended, id) in window_questions(models) {
+        // Claude checks a longer form with its API, so ask only where it can add something.
+        let own = models[index]["contextWindow"].as_u64();
+        if extended && own.map_or(true, |own| Some(own) >= context_window::tokens("1m")) {
+            continue;
+        }
+        let request_id = format!("saint-discovery-window:{index}:{extended}");
+        let select = json!({ "subtype": "set_model", "model": id });
+        // A refused selection leaves the model before it selected.
+        if ask(stdin, lines, &format!("{request_id}:select"), select).await?.is_err() {
+            continue;
+        }
+        let read = json!({ "subtype": "get_context_usage", "detail": "summary" });
+        let usage = ask(stdin, lines, &request_id, read).await?.unwrap_or_default();
+        let Some(window) = usage["rawMaxTokens"].as_u64().filter(|window| *window > 0) else {
+            continue;
+        };
+        let model = &mut models[index];
+        if !extended {
+            model["contextWindow"] = json!(window);
+        } else if own.is_some_and(|own| window > own) {
+            model["extendedContextWindow"] = json!(window);
+        }
+    }
+    Some(())
+}
+
+/// Sends one control request and waits for its answer. `None` when Claude is gone.
+async fn ask<W, R>(
+    stdin: &mut W,
+    lines: &mut Lines<R>,
+    request_id: &str,
+    request: Value,
+) -> Option<Result<Value, String>>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin,
+{
+    let line = json!({ "type": "control_request", "request_id": request_id, "request": request });
+    stdin.write_all(format!("{line}\n").as_bytes()).await.ok()?;
+    stdin.flush().await.ok()?;
+    while let Ok(Some(raw)) = lines.next_line().await {
+        if let Some(answer) = parse_response(&raw, request_id) {
+            return Some(answer);
+        }
+    }
+    None
 }
 
 /// Asks a session that sends no prompt what is left of the account's limits.
@@ -56,7 +151,7 @@ pub async fn run_usage_probe(
         "request": { "subtype": "get_usage", "skip_behaviors": true },
     });
     let lines = format!("{}{usage}\n", initialize_request_line());
-    run_probe(cmd, &lines, USAGE_REQUEST_ID, timeout, LOGIN_SETTLE).await
+    run_probe(cmd, &lines, USAGE_REQUEST_ID, timeout, LOGIN_SETTLE, false).await
 }
 
 /// Writes `requests` and returns the answer to the one called `request_id`. After an answer the
@@ -67,6 +162,7 @@ async fn run_probe(
     request_id: &str,
     timeout: Duration,
     settle: Duration,
+    windows: bool,
 ) -> Result<Value, String> {
     let what = request_name(request_id);
     cmd.stdin(Stdio::piped())
@@ -117,7 +213,15 @@ async fn run_probe(
         })
         .await;
         match outcome {
-            Ok(Some(result)) => Ok((result, stdin, lines)),
+            Ok(Some(mut result)) => {
+                let models = result.as_mut().ok().and_then(|value| value["models"].as_array_mut());
+                if let Some(models) = models.filter(|_| windows) {
+                    // Models without an answer keep Claude's own window, unnamed.
+                    let read = read_windows(&mut stdin, &mut lines, models);
+                    let _ = tokio::time::timeout(WINDOWS_LIMIT, read).await;
+                }
+                Ok((result, stdin, lines))
+            }
             Ok(None) => {
                 tree.kill();
                 let _ = child.start_kill();
@@ -313,7 +417,6 @@ struct Caps {
     efforts: Vec<EffortOption>,
     supports_thinking_toggle: bool,
     prompt_injected: Vec<String>,
-    auto_compact: bool,
 }
 
 fn api(value: &str, label: &str, is_default: bool) -> EffortOption {
@@ -362,7 +465,6 @@ fn static_caps(slug: &str) -> Option<Caps> {
         e.push(ultracode());
         Caps {
             efforts: e,
-            auto_compact: true,
             ..Caps::default()
         }
     };
@@ -378,7 +480,6 @@ fn static_caps(slug: &str) -> Option<Caps> {
             Caps {
                 efforts: e,
                 prompt_injected: vec!["ultrathink".into()],
-                auto_compact: true,
                 ..Caps::default()
             }
         }
@@ -389,7 +490,6 @@ fn static_caps(slug: &str) -> Option<Caps> {
             Caps {
                 efforts: e,
                 prompt_injected: vec!["ultrathink".into()],
-                auto_compact: true,
                 ..Caps::default()
             }
         }
@@ -598,7 +698,7 @@ fn select_descriptor(
 /// Shared wording for Saint's automatic effort routing (TypeScript `getProviderOptionDescriptors`).
 pub const AUTO_EFFORT_DESCRIPTION: &str = "Matches effort to task complexity and escalates after errors";
 
-fn option_descriptors(caps: &Caps) -> Vec<Value> {
+fn option_descriptors(caps: &Caps, windows: &[u64]) -> Vec<Value> {
     let mut out = Vec::new();
     let efforts: Vec<&EffortOption> = caps
         .efforts
@@ -647,19 +747,16 @@ fn option_descriptors(caps: &Caps) -> Vec<Value> {
         }
         out.push(select_descriptor("effort", "Reasoning", options, extra));
     }
-    if caps.auto_compact {
+    // One size leaves nothing to choose.
+    if windows.len() > 1 {
         let mut extra = Map::new();
         extra.insert("currentValue".into(), json!("auto"));
-        out.push(select_descriptor(
-            "autoCompactWindow",
-            "Auto-compact",
-            vec![
-                json!({ "id": "auto", "label": "Auto (Claude Code)", "isDefault": true }),
-                json!({ "id": "200k", "label": "200k" }),
-                json!({ "id": "1m", "label": "1M" }),
-            ],
-            extra,
-        ));
+        let mut options =
+            vec![json!({ "id": "auto", "label": "Auto (Claude Code)", "isDefault": true })];
+        options.extend(windows.iter().map(|tokens| {
+            json!({ "id": context_window::id(*tokens), "label": context_window::label(*tokens) })
+        }));
+        out.push(select_descriptor("autoCompactWindow", "Context Window", options, extra));
     }
     if caps.supports_thinking_toggle {
         out.push(json!({ "id": "thinking", "label": "Thinking", "type": "boolean", "currentValue": true }));
@@ -668,7 +765,7 @@ fn option_descriptors(caps: &Caps) -> Vec<Value> {
 }
 
 /// `mapClaudeModelInfo` for one `initialize.models` entry.
-pub fn map_claude_model(model: &Value) -> Option<Value> {
+fn map_claude_model(model: &Value, catalog_windows: &[u64]) -> Option<Value> {
     let slug = model
         .get("value")
         .and_then(Value::as_str)
@@ -689,7 +786,13 @@ pub fn map_claude_model(model: &Value) -> Option<Value> {
     {
         row["resolvedModel"] = Value::String(resolved.to_string());
     }
-    let descriptors = option_descriptors(&caps);
+    let largest = largest_window(model);
+    let windows: Vec<u64> = catalog_windows
+        .iter()
+        .copied()
+        .filter(|window| largest.is_some_and(|largest| *window <= largest))
+        .collect();
+    let descriptors = option_descriptors(&caps, &windows);
     if !descriptors.is_empty() {
         row["optionDescriptors"] = Value::Array(descriptors);
     }
@@ -721,8 +824,38 @@ pub fn map_claude_model(model: &Value) -> Option<Value> {
     Some(row)
 }
 
+/// The largest context window the account may use with a model.
+fn largest_window(model: &Value) -> Option<u64> {
+    let extended = model["extendedContextWindow"].as_u64();
+    extended.or_else(|| model["contextWindow"].as_u64())
+}
+
+/// Maps `initialize.models`. The windows to choose from are the sizes Claude reports for the
+/// account's models, up to what the model itself has.
 pub fn map_claude_models(models: &[Value]) -> Vec<Value> {
-    models.iter().filter_map(map_claude_model).collect()
+    let windows: std::collections::BTreeSet<u64> = models
+        .iter()
+        .flat_map(|model| [&model["contextWindow"], &model["extendedContextWindow"]])
+        .filter_map(Value::as_u64)
+        .collect();
+    let windows: Vec<u64> = windows.into_iter().collect();
+    models.iter().filter_map(|model| map_claude_model(model, &windows)).collect()
+}
+
+/// The largest window of each model id, from `initialize.models` with windows.
+pub fn model_windows(models: &[Value]) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    for model in models {
+        let Some(largest) = largest_window(model) else {
+            continue;
+        };
+        for id in [&model["value"], &model["resolvedModel"]] {
+            if let Some(id) = id.as_str() {
+                found.push((strip_context_suffix(id).to_string(), largest));
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -805,8 +938,9 @@ mod tests {
             "supportsAdaptiveThinking": true,
             "supportsFastMode": true,
             "supportsAutoMode": true,
+            "contextWindow": 1_000_000,
         });
-        let row = map_claude_model(&model).unwrap();
+        let row = map_claude_model(&model, &[200_000, 1_000_000]).unwrap();
         assert_eq!(row["slug"], "opus");
         assert_eq!(row["resolvedModel"], "claude-opus-5-5");
         assert_eq!(row["name"], "Opus");
@@ -842,7 +976,7 @@ mod tests {
             "value": "claude-opus-4-8[1m]",
             "displayName": "Opus 4.8",
             "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
-        }))
+        }), &[])
         .unwrap();
         let values: Vec<&str> = row["supportedReasoningEfforts"]
             .as_array()
@@ -877,7 +1011,7 @@ mod tests {
             "displayName": "Haiku",
             "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
             "supportsAdaptiveThinking": true,
-        }))
+        }), &[])
         .unwrap();
         let options = haiku["optionDescriptors"][0]["options"].as_array().unwrap();
         assert_eq!(options.len(), 6);
@@ -886,6 +1020,7 @@ mod tests {
 
         let legacy_haiku = map_claude_model(
             &json!({ "value": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5" }),
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -896,9 +1031,77 @@ mod tests {
 
         let custom = map_claude_model(
             &json!({ "value": "my-model", "displayName": "Mine", "supportsEffort": false }),
+            &[],
         )
         .unwrap();
         assert!(custom.get("optionDescriptors").is_none());
         assert_eq!(custom["supportedReasoningEfforts"], json!([]));
+    }
+
+    /// Answers like Claude, for an account with these models.
+    async fn fake_claude(stream: tokio::io::DuplexStream) {
+        let (read, mut write) = tokio::io::split(stream);
+        let mut lines = BufReader::new(read).lines();
+        let mut window = 0;
+        while let Ok(Some(raw)) = lines.next_line().await {
+            let line: Value = serde_json::from_str(&raw).unwrap();
+            let (id, request) = (&line["request_id"], &line["request"]);
+            let mut answer = json!({ "subtype": "success", "request_id": id, "response": {} });
+            if request["subtype"] == "set_model" {
+                let selected = match request["model"].as_str().unwrap() {
+                    "default" | "opus" | "opus[1m]" => Some(1_000_000),
+                    "claude-sonnet-4-6" | "claude-x[1m]" if window != 200_000 => Some(200_000),
+                    "claude-x[1m]" => Some(500_000),
+                    "claude-sonnet-4-6[1m]" => None,
+                    _ => Some(0),
+                };
+                match selected {
+                    Some(selected) => window = selected,
+                    None => answer["subtype"] = json!("error"),
+                }
+            } else if request["subtype"] == "get_context_usage" {
+                answer["response"] = json!({ "rawMaxTokens": window });
+            }
+            let line = json!({ "type": "control_response", "response": answer });
+            write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_come_from_the_answers_of_the_account() {
+        let mut models = vec![
+            json!({ "value": "default", "resolvedModel": "claude-opus-5-5" }),
+            json!({ "value": "opus", "resolvedModel": "claude-opus-5-5" }),
+            json!({ "value": "claude-x[1m]", "displayName": "X" }),
+            json!({ "value": "claude-sonnet-4-6", "displayName": "Sonnet 4.6" }),
+            json!({ "value": "silent" }),
+        ];
+        let asked: Vec<String> = window_questions(&models).into_iter().map(|q| q.2).collect();
+        assert_eq!(asked[..4], ["default", "opus", "opus[1m]", "claude-x[1m]"]);
+        let (ours, theirs) = tokio::io::duplex(4096);
+        tokio::spawn(fake_claude(theirs));
+        let (read, mut write) = tokio::io::split(ours);
+        let mut lines = BufReader::new(read).lines();
+        read_windows(&mut write, &mut lines, &mut models).await.unwrap();
+        assert_eq!(models[1]["contextWindow"], 1_000_000);
+        assert!(models[1]["extendedContextWindow"].is_null());
+        assert_eq!(models[2]["extendedContextWindow"], 500_000);
+        // Its longer form is refused.
+        assert!(models[3]["extendedContextWindow"].is_null());
+
+        let ids = |row: &Value| -> Vec<String> {
+            let window = row["optionDescriptors"].as_array().into_iter().flatten();
+            let window = window.filter(|option| option["id"] == "autoCompactWindow");
+            let options = window.flat_map(|option| option["options"].as_array().unwrap());
+            options.map(|option| option["id"].as_str().unwrap().to_string()).collect()
+        };
+        let rows = map_claude_models(&models);
+        assert_eq!(ids(&rows[1]), ["auto", "200k", "500k", "1m"]);
+        assert_eq!(ids(&rows[2]), ["auto", "200k", "500k"]);
+        assert!(ids(&rows[3]).is_empty());
+        assert!(ids(&rows[4]).is_empty());
+        let windows = model_windows(&models);
+        assert!(windows.contains(&("claude-sonnet-4-6".into(), 200_000)));
+        assert!(windows.contains(&("claude-x".into(), 500_000)));
     }
 }

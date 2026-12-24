@@ -20,6 +20,7 @@ import {
   coalescePullRequestListEntries,
   isValidGitHubRepositoryNameWithOwner,
 } from "@saint/shared/githubRepository";
+import { LOCAL_HOST_ID, parseHostId, type HostId } from "@saint/shared/hostId";
 
 import type {
   AppSettings,
@@ -46,6 +47,8 @@ import {
  * the sidebar's per-project button); selection fields keep an open item linkable.
  */
 export interface GitHubInboxSearch {
+  /** The connected host whose projects are listed; absent for this computer. */
+  host?: HostId;
   type?: GitHubInboxKindFilter;
   state?: GitHubInboxStateFilter;
   involvement?: GitHubInboxInvolvementFilter;
@@ -102,7 +105,9 @@ export function parseGitHubInboxSearch(raw: Record<string, unknown>): GitHubInbo
     typeof raw.number === "number" && Number.isInteger(raw.number) && raw.number > 0
       ? raw.number
       : undefined;
+  const host = parseHostId(nonEmptyString(raw.host) ?? "");
   return compactGitHubInboxSearch({
+    host: host && host !== LOCAL_HOST_ID ? host : undefined,
     type,
     state,
     involvement,

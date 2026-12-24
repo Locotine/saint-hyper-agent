@@ -7,8 +7,10 @@ import type {
   GitHubIssueCommentInput,
   GitHubIssueDetailInput,
 } from "@saint/contracts";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { mutationOptions, queryOptions, type QueryClient } from "@tanstack/react-query";
 
+import { apiFor } from "~/hosts/hostApi";
 import { ensureLocalNativeApi } from "~/nativeApi";
 
 export const GITHUB_INBOX_STATES: readonly GitHubInboxState[] = ["open", "closed"];
@@ -16,8 +18,15 @@ export const GITHUB_INBOX_STATES: readonly GitHubInboxState[] = ["open", "closed
 export const githubInboxQueryKeys = {
   all: ["github-inbox"] as const,
   lists: (state: GitHubInboxState) => ["github-inbox", "list", state] as const,
-  list: (state: GitHubInboxState, sort: GitHubInboxSort = "created") =>
-    ["github-inbox", "list", state, sort] as const,
+  /** A connected host's list keys by the host after the usual key, so prefix matches reach it. */
+  list: (
+    state: GitHubInboxState,
+    sort: GitHubInboxSort = "created",
+    hostId: HostId = LOCAL_HOST_ID,
+  ): readonly string[] =>
+    hostId === LOCAL_HOST_ID
+      ? ["github-inbox", "list", state, sort]
+      : ["github-inbox", "list", state, sort, hostId],
   issueDetail: (
     input: Pick<GitHubIssueDetailInput, "projectId" | "repository" | "number"> | null,
   ) =>
@@ -38,17 +47,30 @@ export const GITHUB_INBOX_BADGE_POLL_INTERVAL_MS = 15 * 60_000;
 export const GITHUB_ITEM_DETAIL_POLL_INTERVAL_MS = 2 * 60_000;
 export const GITHUB_ITEM_DETAIL_STALE_TIME_MS = 60_000;
 
-function fetchGitHubInboxList(state: GitHubInboxState, sort: GitHubInboxSort) {
-  return ensureLocalNativeApi().githubInbox.list({ state, sort });
+/** GitHub reads and writes run with the `gh` sign-in of the machine the project is on. */
+export function githubApiFor(hostId: HostId) {
+  if (hostId === LOCAL_HOST_ID) return ensureLocalNativeApi();
+  const api = apiFor(hostId);
+  if (!api) throw new Error("This host is not connected.");
+  return api;
+}
+
+function fetchGitHubInboxList(
+  state: GitHubInboxState,
+  sort: GitHubInboxSort,
+  hostId: HostId = LOCAL_HOST_ID,
+) {
+  return githubApiFor(hostId).githubInbox.list({ state, sort });
 }
 
 export function githubInboxListQueryOptions(
   state: GitHubInboxState,
   sort: GitHubInboxSort = "created",
+  hostId: HostId = LOCAL_HOST_ID,
 ) {
   return queryOptions({
-    queryKey: githubInboxQueryKeys.list(state, sort),
-    queryFn: () => fetchGitHubInboxList(state, sort),
+    queryKey: githubInboxQueryKeys.list(state, sort, hostId),
+    queryFn: () => fetchGitHubInboxList(state, sort, hostId),
     staleTime: 60_000,
     gcTime: 30 * 60_000,
     refetchInterval: GITHUB_INBOX_POLL_INTERVAL_MS,
@@ -89,14 +111,16 @@ export function githubInboxReviewBadgeQueryOptions(sort: GitHubInboxSort = "crea
 
 export function githubIssueDetailQueryOptions(
   input: GitHubIssueDetailInput | null,
-  behavior: { pollingEnabled?: boolean } = {},
+  behavior: { pollingEnabled?: boolean; hostId?: HostId } = {},
 ) {
   const pollingEnabled = behavior.pollingEnabled ?? true;
+  const hostId = behavior.hostId ?? LOCAL_HOST_ID;
+  const queryKey: readonly unknown[] = githubInboxQueryKeys.issueDetail(input);
   return queryOptions({
-    queryKey: githubInboxQueryKeys.issueDetail(input),
+    queryKey: hostId === LOCAL_HOST_ID ? queryKey : [...queryKey, hostId],
     queryFn: () => {
       if (!input) throw new Error("Issue detail is unavailable.");
-      return ensureLocalNativeApi().githubInbox.issueDetail(input);
+      return githubApiFor(hostId).githubInbox.issueDetail(input);
     },
     enabled: input !== null,
     staleTime: GITHUB_ITEM_DETAIL_STALE_TIME_MS,
@@ -111,18 +135,21 @@ export const githubInboxMutationKeys = {
   issueComment: ["github-inbox", "issue-comment"] as const,
 };
 
-export function githubIssueCommentMutationOptions(queryClient: QueryClient) {
+export function githubIssueCommentMutationOptions(
+  queryClient: QueryClient,
+  hostId: HostId = LOCAL_HOST_ID,
+) {
   return mutationOptions({
     mutationKey: githubInboxMutationKeys.issueComment,
     networkMode: "always",
     mutationFn: (input: GitHubIssueCommentInput) =>
-      ensureLocalNativeApi().githubInbox.issueComment(input),
+      githubApiFor(hostId).githubInbox.issueComment(input),
     // A comment changes the issue's comment count and `updatedAt`, so both lists may reorder.
     onSettled: (_result, _error, input) =>
       Promise.all([
         queryClient.invalidateQueries({
+          // Prefix match: a connected host's copy keys by the host after this.
           queryKey: githubInboxQueryKeys.issueDetail(input),
-          exact: true,
         }),
         ...GITHUB_INBOX_STATES.map((state) =>
           queryClient.invalidateQueries({

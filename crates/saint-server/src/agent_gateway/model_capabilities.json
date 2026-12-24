@@ -147,11 +147,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": [],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-fable-5": {
@@ -173,11 +168,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": [],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-opus-5-5": {
@@ -199,11 +189,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": [],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-opus-5": {
@@ -225,11 +210,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": [],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-opus-4-8": {
@@ -252,11 +232,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": ["ultrathink"],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-opus-4-7": {
@@ -279,11 +254,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": ["ultrathink"],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-opus-4-6": {
@@ -298,11 +268,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": ["ultrathink"],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-opus-4-5": {
@@ -336,11 +301,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": [],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-sonnet-4-6": {
@@ -355,11 +315,6 @@
         "supportsThinkingToggle": false,
         "promptInjectedEffortLevels": ["ultrathink"],
         "contextWindowOptions": [],
-        "autoCompactWindowOptions": [
-          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
-          { "value": "200k", "label": "200k" },
-          { "value": "1m", "label": "1M" }
-        ],
         "contextWindowTokens": 1000000
       },
       "claude-haiku-4-5": {

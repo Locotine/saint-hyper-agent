@@ -52,6 +52,70 @@ export const EMPTY_REMEMBERED_PROJECT_UI_STATE: RememberedProjectUiState = {
   projectAppearanceForCwd: () => undefined,
 };
 
+// Icons chosen here for a remote host's projects. Kept per host: the same path can exist on both
+// machines, and the host itself stores no icon.
+const HOST_PROJECT_APPEARANCE_KEY = "saint:host-project-appearance:v1";
+type HostProjectAppearances = Record<string, Record<string, ProjectAppearance>>;
+let hostProjectAppearances: HostProjectAppearances | undefined;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readHostProjectAppearances(): HostProjectAppearances {
+  if (hostProjectAppearances) return hostProjectAppearances;
+  const result: HostProjectAppearances = {};
+  try {
+    const parsed: unknown = JSON.parse(
+      window.localStorage.getItem(HOST_PROJECT_APPEARANCE_KEY) ?? "{}",
+    );
+    for (const [hostId, byCwd] of Object.entries(isRecord(parsed) ? parsed : {})) {
+      for (const [cwd, value] of Object.entries(isRecord(byCwd) ? byCwd : {})) {
+        const appearance = parseProjectAppearance(value);
+        if (appearance) (result[hostId] ??= {})[cwd] = appearance;
+      }
+    }
+  } catch {
+    // Unreadable storage: the projects show their default folder.
+  }
+  hostProjectAppearances = result;
+  return result;
+}
+
+function writeHostProjectAppearances(next: HostProjectAppearances): void {
+  hostProjectAppearances = next;
+  try {
+    window.localStorage.setItem(HOST_PROJECT_APPEARANCE_KEY, JSON.stringify(next));
+  } catch {
+    // Storage is full or blocked: the icon lasts until the app restarts.
+  }
+}
+
+/** What a remote host's store remembers: only the icons chosen for its projects. */
+export function rememberedHostProjectUiState(hostId: string): RememberedProjectUiState {
+  const byCwd = readHostProjectAppearances()[hostId];
+  return byCwd
+    ? { ...EMPTY_REMEMBERED_PROJECT_UI_STATE, projectAppearanceForCwd: (cwdKey) => byCwd[cwdKey] }
+    : EMPTY_REMEMBERED_PROJECT_UI_STATE;
+}
+
+export function rememberHostProjectAppearance(
+  hostId: string,
+  cwd: string,
+  appearance: ProjectAppearance | null,
+): void {
+  const { [projectCwdKey(cwd)]: _previous, ...rest } = readHostProjectAppearances()[hostId] ?? {};
+  writeHostProjectAppearances({
+    ...readHostProjectAppearances(),
+    [hostId]: appearance ? { ...rest, [projectCwdKey(cwd)]: appearance } : rest,
+  });
+}
+
+export function forgetHostProjectAppearances(hostId: string): void {
+  const { [hostId]: forgotten, ...rest } = readHostProjectAppearances();
+  if (forgotten) writeHostProjectAppearances(rest);
+}
+
 export function projectCwdKey(cwd: string): string {
   return normalizeWorkspaceRootForComparison(cwd);
 }

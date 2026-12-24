@@ -6,7 +6,7 @@
 import type { GitRemoveWorktreeInput, ThreadId } from "@saint/contracts";
 
 import { toastManager } from "../components/ui/toast";
-import { useStore } from "../store";
+import { useStore, type HostStore } from "../store";
 import { getThreadFromState } from "../threadDerivation";
 import { formatWorktreePathForDisplay } from "../worktreeCleanup";
 
@@ -20,6 +20,8 @@ export type ArchiveWorktreeCleanupOutcome = "removed" | "kept" | "skipped";
  */
 export async function releaseOrphanedWorktreeAfterArchive(input: {
   readonly threadId: ThreadId;
+  /** The store of the host the thread lives on; this computer's by default. */
+  readonly store?: HostStore;
   /** Receipt sequence of the archive event that scheduled this cleanup. */
   readonly archiveSequence: number;
   /** The `archiveDeletesOrphanedWorktree` app setting. */
@@ -27,7 +29,7 @@ export async function releaseOrphanedWorktreeAfterArchive(input: {
   readonly removeWorktree: (input: GitRemoveWorktreeInput) => Promise<unknown>;
 }): Promise<ArchiveWorktreeCleanupOutcome> {
   if (!input.enabled) return "skipped";
-  const state = useStore.getState();
+  const state = (input.store ?? useStore).getState();
   const thread = getThreadFromState(state, input.threadId);
   if (!thread || thread.archivedAt == null) return "skipped";
   const project = state.projects.find((candidate) => candidate.id === thread.projectId) ?? null;

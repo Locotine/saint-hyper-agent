@@ -6,7 +6,6 @@ import { syncServerShellSnapshot } from "../storeProjection";
 import { initialState } from "../storeState";
 import { makeReadModelThread, makeShellSnapshot } from "../storeTestFixtures";
 import {
-  REMOTE_CATALOG_THREAD_LIMIT,
   buildRemoteActivityThreadsFromState,
   buildRemoteCatalogFromState,
   buildRemoteCatalogProjects,
@@ -139,12 +138,41 @@ describe("buildRemoteCatalogProjects", () => {
     expect(states).toEqual({ "10": "running", "11": "attention", "12": "idle", "13": "running" });
   });
 
-  it("caps listed threads and reports how many are hidden", () => {
-    const total = REMOTE_CATALOG_THREAD_LIMIT + 3;
-    const threads = Array.from({ length: total }, (_, index) => thread(String(index + 10), "a"));
-    const result = buildRemoteCatalogProjects(snapshot([project("a", "Alpha")], threads));
-    expect(result[0]?.threads).toHaveLength(REMOTE_CATALOG_THREAD_LIMIT);
-    expect(result[0]?.hiddenThreadCount).toBe(3);
+  it("leaves out snoozed chats, side chats and hidden automation runs like the local list", () => {
+    const snapshotWithExtras = snapshot(
+      [project("a", "Alpha")],
+      [
+        thread("10", "a"),
+        thread("11", "a", { snoozedUntil: "2026-10-30T09:00:00.000Z" }),
+        thread("12", "a", { sidechatSourceThreadId: "10" }),
+        thread("13", "a", { creationSource: "automation_run" }),
+        thread("14", "a", { creationSource: "automation_run", isPinned: true }),
+      ],
+    );
+    const ids = (hideAutomationRunThreads: boolean) =>
+      buildRemoteCatalogProjects(snapshotWithExtras, {
+        hideAutomationRunThreads,
+      })[0]?.threads.map((entry) => entry.id);
+    expect(ids(false)).toEqual(["14", "13", "10"]);
+    expect(ids(true)).toEqual(["14", "10"]);
+  });
+
+  it("orders projects by the sidebar's project sort setting", () => {
+    const full = snapshot(
+      [project("a", "Alpha"), project("b", "Beta")],
+      [thread("10", "a"), thread("20", "b")],
+    );
+    const titles = (projectSortOrder: "manual" | "created_at") =>
+      buildRemoteCatalogProjects(full, { projectSortOrder }).map((entry) => entry.title);
+    expect(titles("manual")).toEqual(["Alpha", "Beta"]);
+    expect(titles("created_at")).toEqual(["Beta", "Alpha"]);
+    // A dragged order wins in manual mode; a project it does not know yet follows.
+    expect(
+      buildRemoteCatalogProjects(full, {
+        projectSortOrder: "manual",
+        manualProjectOrder: ["b"],
+      }).map((entry) => entry.title),
+    ).toEqual(["Beta", "Alpha"]);
   });
 });
 
@@ -197,7 +225,7 @@ describe("buildRemoteCatalogFromState", () => {
     ]);
   });
 
-  it("keeps running and attention activity threads stably ordered by createdAt even past the per-project cap", () => {
+  it("keeps running and attention activity threads stably ordered by createdAt even past newer idle threads", () => {
     const base = makeShellSnapshot(makeReadModelThread({}));
     const shellProject = (id: string, title: string, kind: ShellProject["kind"] = "project") =>
       ({
@@ -220,7 +248,7 @@ describe("buildRemoteCatalogFromState", () => {
         session: null,
         ...extra,
       }) as unknown as ShellThread;
-    const newerIdleThreads = Array.from({ length: REMOTE_CATALOG_THREAD_LIMIT }, (_, index) =>
+    const newerIdleThreads = Array.from({ length: 8 }, (_, index) =>
       shellThread(String(30 + index), "a"),
     );
     const full: OrchestrationShellSnapshot = {
