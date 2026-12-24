@@ -23,8 +23,20 @@ import type { WhatsNewEntry } from "./logic";
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
     version: "2.0.2",
-    date: "Dec 23",
+    date: "Dec 24",
     features: [
+      {
+        id: "remote-projects-like-local",
+        title: "Remote Projects Work Like Local Ones",
+        description:
+          "Threads and projects on an SSH host have the same menus, hover cards, shortcuts, multi-select and Undo as the ones on this computer, and Code review opens the host's own pull requests and issues.",
+      },
+      {
+        id: "context-window-in-model-picker",
+        title: "Pick the Context Window",
+        description:
+          "The model picker offers the context windows Claude and Codex report for each model.",
+      },
       {
         id: "running-turns-stay-visible",
         title: "Running Turns Stay Visible",

@@ -1,8 +1,15 @@
 # Changelog
 
-## 2.0.2 — 2026-12-23
+## 2.0.2 — 2026-12-24
 
-**A thread no longer loses its running turn, Stop and queued messages keep their order, and Claude and Codex models know how to use Saint's tools.**
+**A thread no longer loses its running turn, Stop and queued messages keep their order, Claude and Codex models know how to use Saint's tools, and projects on a remote SSH host work like the ones on this computer.**
+
+### Added
+
+- The model picker offers the context windows Claude and Codex report for each model.
+- A subagent can start with automatic effort and with a context window its provider offers.
+- Threads and projects of a remote host have the same menus, hover cards, pull request and automation marks, multi-select, paging, icons and Undo as local ones. Thread shortcuts reach them, projects can be dragged into order, and **Code review** opens the pull requests and issues of the host's projects.
+- Archiving a remote thread follows **Delete worktree on archive**, and deleting one offers to delete a worktree no other thread uses.
 
 ### Fixed
 
@@ -13,12 +20,18 @@
 - **Compact now** works with Codex 0.179, which no longer sends the old notification; Saint used to wait until it gave up.
 - Every Claude and Codex model is told which built-in tool each Saint tool replaces, Codex also how to call them, and again after a compaction. Claude's subagents get them too.
 - Saint's tools understand line anchors, tool names and arguments the way models write them, and a call with wrong arguments is answered with the right ones.
+- A remote thread with a quoted reply opens again instead of "This conversation didn't load". The host needs this version too.
+- A message queued on this computer no longer comes back as "Queued · Other device" after a restart.
+- The summary Claude writes when it compacts a subagent's context no longer shows as the task the subagent was given.
+- **Send to agent** on a pull request of a remote thread prepares the branch on the host. It used to try on this computer.
+- Comments and actions on a remote pull request show up at once, and pull requests of two machines with the same folder path are no longer mixed up.
 - A copied link keeps its icon.
 - On Windows, a passphrase entered for an SSH key could get lost on its way to SSH.
 
 ### Not verified
 
 - Claude Fable and the models of Antigravity and OpenCode could not be tried because of used-up quotas. Antigravity lists all Saint tools; OpenCode was tried with a stand-in model. The built desktop app, macOS and remote SSH hosts were not tried.
+- Dragging a remote project, removing a remote worktree and the code review page of a host are covered by automated checks of their parts only.
 
 ## 2.0.1 — 2026-12-23
 
