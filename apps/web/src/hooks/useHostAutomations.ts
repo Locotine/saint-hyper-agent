@@ -5,7 +5,7 @@
 // Exports: useHostAutomationsByThread
 
 import type { AutomationDefinition, AutomationListResult, ThreadId } from "@saint/contracts";
-import type { HostId } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useQuery } from "@tanstack/react-query";
 
 import { apiFor } from "~/hosts/hostApi";
@@ -21,7 +21,10 @@ const HOST_AUTOMATIONS_REFRESH_MS = 60_000;
 const selectByThread = (result: AutomationListResult) =>
   groupAutomationsByContinuedThread(result.definitions);
 
-/** Every row of a host shares one query. Undefined until read, or when the host cannot say. */
+/**
+ * Every row and chat of a host shares one query. Undefined until read, when the host cannot say,
+ * and for this computer, whose automations are pushed (see `useAutomations`).
+ */
 export function useHostAutomationsByThread(
   hostId: HostId,
 ): ReadonlyMap<ThreadId, readonly AutomationDefinition[]> | undefined {
@@ -32,6 +35,7 @@ export function useHostAutomationsByThread(
       if (!api) throw new Error("This host is not connected.");
       return api.automation.list({});
     },
+    enabled: hostId !== LOCAL_HOST_ID,
     select: selectByThread,
     staleTime: HOST_AUTOMATIONS_REFRESH_MS,
     refetchInterval: HOST_AUTOMATIONS_REFRESH_MS,

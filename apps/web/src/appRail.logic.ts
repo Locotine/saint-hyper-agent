@@ -45,6 +45,7 @@ export const RAIL_ORDERABLE_ITEM_IDS = [
   "tasks",
   "pullRequests",
   "automations",
+  "learn",
   "studio",
   "flows",
   "cyberSecurity",
@@ -184,7 +185,7 @@ export function resolveActiveRailShortcutKey(input: {
 /**
  * Whether the panel column shows next to the rail for the active item. Every section either
  * owns a panel (Home/Spaces: projects and threads; Automations, Studio, Settings: their own
- * lists) or takes the full width: Kanban, Tasks, Pull requests, and Inbox each own
+ * lists) or takes the full width: Kanban, Tasks, Pull requests, Inbox and Learn each own
  * their page layout.
  */
 export function railItemShowsPanel(id: RailItemId): boolean {
@@ -193,6 +194,7 @@ export function railItemShowsPanel(id: RailItemId): boolean {
     id !== "tasks" &&
     id !== "pullRequests" &&
     id !== "inbox" &&
+    id !== "learn" &&
     id !== "flows" &&
     id !== "cyberSecurity" &&
     id !== "hostEconomy"
@@ -210,6 +212,7 @@ export function railItemForPathname(pathname: string): RailRouteItemId | null {
   if (matchesRoute(pathname, "/tasks")) return "tasks";
   if (matchesRoute(pathname, "/pull-requests")) return "pullRequests";
   if (matchesRoute(pathname, "/automations")) return "automations";
+  if (matchesRoute(pathname, "/learn")) return "learn";
   if (matchesRoute(pathname, "/flows")) return "flows";
   if (matchesRoute(pathname, "/cyber-security")) return "cyberSecurity";
   if (matchesRoute(pathname, "/host-economy")) return "hostEconomy";

@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
-import { ensureLocalNativeApi } from "~/nativeApi";
+import { useHostHandle } from "~/hosts/hostScope";
 
 export const automationProposalListQueryKey = ["automation-proposals", "include-archived"] as const;
 
@@ -15,9 +15,11 @@ export function AutomationProposalActions({
   readonly onResolved?: (resolution: Exclude<AutomationProposalState, "pending">) => void;
 }) {
   const queryClient = useQueryClient();
+  // The automation lives on the chat's machine, which is this computer outside a chat.
+  const chatHost = useHostHandle();
   const resolutionMutation = useMutation({
-    mutationFn: (resolution: Exclude<AutomationProposalState, "pending">) =>
-      ensureLocalNativeApi().automation.resolveProposal({
+    mutationFn: async (resolution: Exclude<AutomationProposalState, "pending">) =>
+      chatHost.requireApi().automation.resolveProposal({
         automationId: AutomationId.makeUnsafe(automationId),
         resolution,
       }),

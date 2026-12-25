@@ -346,7 +346,7 @@ pub(crate) async fn read_watched<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-pub(super) fn gate_command(cmd_text: &str) -> tokio::process::Command {
+pub(crate) fn gate_command(cmd_text: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
@@ -374,9 +374,17 @@ pub(crate) fn kill_gate_tree(
     child: &mut tokio::process::Child,
     tree: &saint_providers::process_tree::ChildTree,
 ) {
+    kill_group(child.id(), tree);
+    let _ = child.start_kill();
+}
+
+/// Stops what `leader` started, also when it has ended itself.
+fn kill_group(leader: Option<u32>, tree: &saint_providers::process_tree::ChildTree) {
     tree.kill();
+    #[cfg(windows)]
+    let _ = leader;
     #[cfg(not(windows))]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = leader {
         // The child leads its own process group (see `gate_command`).
         let _ = std::process::Command::new("kill")
             .args(["-KILL", "--", &format!("-{pid}")])
@@ -385,7 +393,6 @@ pub(crate) fn kill_gate_tree(
             .stderr(Stdio::null())
             .status();
     }
-    let _ = child.start_kill();
 }
 
 /// Runs the gate command once (TypeScript `runFlowGate`). `cancel` flips to `true` when the flow
@@ -414,6 +421,7 @@ pub(super) async fn run_flow_gate(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let (mut child, tree) = saint_providers::process_tree::spawn(&mut command)?;
+    let leader = child.id();
     let stdout = child.stdout.take().map(|p| tokio::spawn(read_limited(p, GATE_OUTPUT_LIMIT_BYTES)));
     let stderr = child.stderr.take().map(|p| tokio::spawn(read_limited(p, GATE_OUTPUT_LIMIT_BYTES)));
 
@@ -445,22 +453,38 @@ pub(super) async fn run_flow_gate(
         }
     };
     let killed = timed_out || cancelled;
+    // What the gate left running keeps its output open: `npm run dev & curl localhost`.
+    let mut left_open = false;
+    if !killed {
+        let open = |pipe: &Option<tokio::task::JoinHandle<Vec<u8>>>| {
+            pipe.as_ref().is_some_and(|read| !read.is_finished())
+        };
+        let ended = Instant::now();
+        left_open = loop {
+            if !open(&stdout) && !open(&stderr) {
+                break false;
+            }
+            if ended.elapsed() >= KILL_DRAIN_GRACE {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+    }
+    if left_open {
+        kill_group(leader, &tree);
+    }
     let collect = |handle: Option<tokio::task::JoinHandle<Vec<u8>>>| async move {
         let Some(handle) = handle else {
             return String::new();
         };
         let abort = handle.abort_handle();
-        let bytes = if killed {
-            // A grandchild outside the tree could keep the pipe open; do not wait on it forever.
-            match tokio::time::timeout(KILL_DRAIN_GRACE, handle).await {
-                Ok(joined) => joined.unwrap_or_default(),
-                Err(_) => {
-                    abort.abort();
-                    Vec::new()
-                }
+        // A grandchild outside the tree could keep the pipe open; do not wait on it forever.
+        let bytes = match tokio::time::timeout(KILL_DRAIN_GRACE, handle).await {
+            Ok(joined) => joined.unwrap_or_default(),
+            Err(_) => {
+                abort.abort();
+                Vec::new()
             }
-        } else {
-            handle.await.unwrap_or_default()
         };
         String::from_utf8_lossy(&bytes).into_owned()
     };
@@ -908,6 +932,19 @@ pub(super) async fn snapshot_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_gate_that_leaves_a_process_behind_still_ends() {
+        let folder = crate::rpc::Scratch::create("gate test").unwrap();
+        let (_stop, mut cancel) = watch::channel(false);
+        let gate = json!({ "cmd": "sleep 60 & echo checked" });
+        let started = Instant::now();
+        let result = run_flow_gate(&gate, &folder.0, None, &mut cancel).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(result.passed);
+        assert_eq!(result.output.trim(), "checked");
+    }
 
     #[test]
     fn protected_paths_and_failure_summary_match_typescript() {

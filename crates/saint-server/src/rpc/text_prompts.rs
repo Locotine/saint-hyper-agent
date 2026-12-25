@@ -51,6 +51,11 @@ pub(super) fn recap(payload: &Value) -> String {
     )
 }
 
+pub(super) fn suggestion(conversation: &str) -> String {
+    let values = [("conversation", conversation.to_owned())];
+    fill(include_str!("text_prompts/suggestion.txt"), &values)
+}
+
 /// TypeScript `sanitizeThreadRecap`.
 pub(super) fn clean_recap(raw: &str) -> String {
     let raw = raw.trim();

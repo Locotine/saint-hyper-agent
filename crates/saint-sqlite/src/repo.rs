@@ -1653,6 +1653,26 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// The threads whose last turn completed between two times, with when it did.
+    pub fn threads_resting_between(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread.thread_id, turn.completed_at
+             FROM projection_turns turn
+             JOIN projection_threads thread
+               ON thread.thread_id = turn.thread_id AND thread.latest_turn_id = turn.turn_id
+             WHERE turn.turn_id IS NOT NULL AND turn.completed_at BETWEEN ?1 AND ?2
+               AND turn.state = 'completed'
+               AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+             ORDER BY turn.completed_at",
+        )?;
+        let rows = stmt.query_map([from, to], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn list_threads_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY created_at ASC, thread_id ASC",

@@ -56,6 +56,7 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
 
   return {
     backgroundCompactionEnabled: false,
+    idleCompactionEnabled: false,
     enableAssistantStreaming: false,
     enableProviderUpdateChecks: true,
     keepAwakeMode: "off",

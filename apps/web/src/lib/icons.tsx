@@ -218,6 +218,8 @@ export const ServerIcon: LucideIcon = centralIconWrapper("server");
 export const FlowsIcon: LucideIcon = centralIconWrapper("branch");
 export const ShieldCheckIcon: LucideIcon = centralIconWrapper("shield-check");
 export const ShieldCodeIcon: LucideIcon = centralIconWrapper("shield-code");
+/** Learn: the sidebar nav entry; the rail names the same glyph. */
+export const LearnIcon: LucideIcon = centralIconWrapper("graduate-cap");
 export const WebSearchIcon: LucideIcon = GlobeIcon;
 // Handset glyph for the iOS Simulator dock pane.
 export const DeviceMobileIcon: LucideIcon = centralIconWrapper("phone");

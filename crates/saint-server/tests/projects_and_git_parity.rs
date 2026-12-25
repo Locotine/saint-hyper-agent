@@ -364,3 +364,45 @@ async fn git_status_reports_configured_pr_base_branch() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&not_repo);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_action_on_a_link_leaves_what_it_points_to() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_workspace("links");
+    let outside = temp_workspace("links-outside");
+    std::fs::write(dir.join("AGENTS.md"), "kept").unwrap();
+    std::fs::create_dir_all(dir.join("packages/ui")).unwrap();
+    std::fs::write(dir.join("packages/ui/index.ts"), "kept").unwrap();
+    symlink("AGENTS.md", dir.join("CLAUDE.md")).unwrap();
+    symlink("packages/ui", dir.join("ui")).unwrap();
+    symlink(&outside, dir.join("out")).unwrap();
+    let state = Arc::new(AppState::with_db(None, None));
+    let act = |method: &'static str, mut payload: Value| {
+        payload["cwd"] = json!(dir);
+        projects_and_git::handle(state.clone(), method, payload)
+    };
+    let renamed = json!({ "relativePath": "CLAUDE.md", "newName": "NOTES.md" });
+    act("projects.renameEntry", renamed).await.unwrap();
+    let moved = json!({ "relativePath": "NOTES.md", "destinationDirectory": "packages" });
+    act("projects.moveEntry", moved).await.unwrap();
+    for link in ["packages/NOTES.md", "ui", "out"] {
+        let deleted = act("projects.deleteEntry", json!({ "relativePath": link })).await;
+        assert_eq!(deleted.unwrap()["kind"], "file", "{link}");
+        assert!(std::fs::symlink_metadata(dir.join(link)).is_err(), "{link}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "kept");
+    assert!(dir.join("packages/ui/index.ts").is_file());
+    assert!(outside.is_dir());
+    for refused in [".", "..", "../x", "packages/.."] {
+        let result = act("projects.deleteEntry", json!({ "relativePath": refused })).await;
+        assert!(result.is_err(), "{refused}");
+    }
+    let taken = json!({ "relativePath": "AGENTS.md", "newName": "packages" });
+    assert!(act("projects.renameEntry", taken).await.is_err());
+    let recased = json!({ "relativePath": "AGENTS.md", "newName": "agents.md" });
+    act("projects.renameEntry", recased).await.unwrap();
+    assert!(dir.join("agents.md").is_file());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(outside);
+}

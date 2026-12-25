@@ -57,13 +57,13 @@ import {
   showAllRailUsageAccountsOnce,
 } from "./appSettings";
 
-describe("background compaction", () => {
+describe.each(["backgroundCompactionEnabled", "idleCompactionEnabled"] as const)("%s", (key) => {
   it("defaults to off", () => {
-    expect(Schema.decodeSync(AppSettingsSchema)({}).backgroundCompactionEnabled).toBe(false);
+    expect(Schema.decodeSync(AppSettingsSchema)({})[key]).toBe(false);
   });
 
-  it.each([true, false])("round trips %s", (backgroundCompactionEnabled) => {
-    const patch = { backgroundCompactionEnabled };
+  it.each([true, false])("round trips %s", (enabled) => {
+    const patch = { [key]: enabled };
     expect(appSettingsPatchToServerSettingsPatch(patch)).toEqual(patch);
     expect(
       serverSettingsToAppSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, ...patch }),

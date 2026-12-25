@@ -1,15 +1,8 @@
 // FILE: EnvironmentUsageSection.tsx
 // Purpose: "Usage" section of the Environment panel — a compact menu per account of the active provider.
 
-import {
-  DEFAULT_SERVER_SETTINGS_VIEW,
-  type ProviderKind,
-  type ServerProviderUsageSnapshot,
-} from "@saint/contracts";
-import {
-  deriveProviderInstances,
-  type ResolvedProviderInstance,
-} from "@saint/shared/providerInstances";
+import type { ProviderKind, ServerProviderUsageSnapshot } from "@saint/contracts";
+import type { ResolvedProviderInstance } from "@saint/shared/providerInstances";
 import { providerUsageDisplayName } from "@saint/shared/providerUsage";
 import { useQuery } from "@tanstack/react-query";
 
@@ -18,13 +11,11 @@ import {
   useProviderUsageMenuModel,
 } from "~/components/ProviderUsageMenuControl";
 import { ProviderIcon } from "~/components/ProviderIcon";
+import { useUsageProviderInstances } from "~/hooks/useUsageProviderInstances";
 import { useViewedHostId } from "~/hosts/viewedHost";
 import { isHostUsageHidden } from "~/lib/providerUsageSnapshot";
 import { MenuTrigger } from "~/components/ui/menu";
-import {
-  serverAllProviderUsageQueryOptions,
-  serverSettingsQueryOptions,
-} from "~/lib/serverReactQuery";
+import { serverAllProviderUsageQueryOptions } from "~/lib/serverReactQuery";
 
 import { resolveEnvironmentProviderUsageSummary } from "./EnvironmentUsageSection.logic";
 import {
@@ -108,10 +99,9 @@ function EnvironmentUsageAccountRow({
 export function EnvironmentUsageSection({ provider }: { provider: ProviderKind }) {
   const hostId = useViewedHostId();
   const usageQuery = useQuery(serverAllProviderUsageQueryOptions({ hostId }));
-  const settingsQuery = useQuery(serverSettingsQueryOptions());
-  const providerInstances = deriveProviderInstances(
-    settingsQuery.data ?? DEFAULT_SERVER_SETTINGS_VIEW,
-  ).filter((instance) => instance.enabled && instance.driver === provider);
+  const providerInstances = useUsageProviderInstances(hostId).filter(
+    (instance) => instance.enabled && instance.driver === provider,
+  );
   const accounts = providerInstances.flatMap((instance) => {
     const snapshot = usageQuery.data?.find(
       (entry) =>

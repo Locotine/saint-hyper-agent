@@ -49,6 +49,7 @@ export * from "./hubWork";
 export * from "./flow";
 export * from "./sap";
 export * from "./cyberSecurity";
+export * from "./learning";
 export * from "./hostEconomy";
 export * from "./projectImport";
 export * from "./studio";

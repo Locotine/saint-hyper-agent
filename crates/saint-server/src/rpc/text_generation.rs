@@ -302,6 +302,11 @@ fn validate(field: &str, v: Value) -> Result<Value, RpcError> {
             v["stopMatched"].is_boolean() && v["confidence"].is_number() && v["reason"].is_string();
         return if complete { Ok(v) } else { Err(invalid()) };
     }
+    if field == "suggestion" {
+        // An empty one says that there is none.
+        let text = v[field].as_str().map(str::trim).ok_or_else(invalid)?;
+        return Ok(json!({ (field): text }));
+    }
     if field != "intent" {
         let text = v[field]
             .as_str()
@@ -446,7 +451,9 @@ pub(super) async fn write(
             &settings["textGenerationModelSelection"]
         });
     let (provider, instance) = selected_profile(&settings, selection);
-    if !can_write(provider) || instance.contains(['/', '~']) {
+    // It answers for its own chats only: each question costs it a whole agent prompt.
+    let known = can_write(provider) || (provider == "antigravity" && field == "suggestion");
+    if !known || instance.contains(['/', '~']) {
         return Err(RpcError::new(
             "The selected provider does not support isolated text generation yet.",
         ));
@@ -458,11 +465,17 @@ pub(super) async fn write(
             !s.is_empty()
                 && !s.starts_with('-')
                 && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./:[]".contains(c))
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./:[]".contains(c)
+                        // `Gemini 3 Pro (Low)`
+                        || (provider == "antigravity" && " ()".contains(c)))
         })
         .ok_or_else(|| RpcError::new("Missing text generation model."))?;
     if provider == "opencode" {
         let answer = opencode(state, &settings, instance, model, selection, field, prompt).await?;
+        return validate(field, answer);
+    }
+    if provider == "antigravity" {
+        let answer = antigravity(state, &settings, instance, model, field, prompt).await?;
         return validate(field, answer);
     }
     let profile = &settings["providerInstances"][instance];
@@ -553,6 +566,62 @@ async fn opencode(
     let folder = scratch.0.to_string_lossy();
     let answer = ask(state, &account, &folder, &question).await;
     json_object(&answer.map_err(RpcError::new)?).ok_or_else(invalid)
+}
+
+/// Asks a model of Antigravity in an empty folder. It keeps the user's sign-in, so it runs with
+/// their environment; without a terminal the CLI denies every tool that needs permission.
+async fn antigravity(
+    state: &AppState,
+    settings: &Value,
+    instance: &str,
+    named: &str,
+    field: &str,
+    prompt: &str,
+) -> Result<Value, RpcError> {
+    let off = |config: &Value| config["enabled"] == false;
+    let profile = &settings["providerInstances"][instance];
+    if off(&settings["providers"]["antigravity"]) || off(profile) || off(&profile["config"]) {
+        return Err(RpcError::new("Unknown or disabled Antigravity account."));
+    }
+    let (bin, _) = super::orchestration::resolve_configured_binary(state, "antigravity", instance)
+        .ok_or_else(|| RpcError::new("Missing CLI for antigravity."))?;
+    let scratch = Scratch::create("generation").map_err(io)?;
+    let environment = crate::provider_accounts::environment(&state.config, settings, instance);
+    let command = |args: &[&str]| {
+        let mut command = crate::provider_runtime::build_spawn_command(&bin);
+        command
+            .envs(environment.iter().map(|(name, value)| (name, value)))
+            .envs(super::orchestration::ANTIGRAVITY_ENV)
+            .current_dir(&scratch.0)
+            .args(args);
+        command
+    };
+    let schema = claude_schema(field).to_string();
+    let mut ask = command(&["--new-project", "--sandbox", "--disable-slash-commands"]);
+    if !matches!(named, "auto" | "default") {
+        let model = saint_providers::generic_cli::resolve_antigravity_cli_model_label;
+        ask.args(["--model", &model(named, Some("low"))]);
+    }
+    ask.args(["--print-timeout", "80s", "--json-schema", &schema]);
+    ask.args(["--output-format", "json", "-p", prompt]);
+    let limit = tokio::time::sleep(Duration::from_secs(90));
+    let finished = crate::bounded_command::run(ask, limit, 512 * 1024)
+        .await
+        .map_err(io)?;
+    if finished.stopped {
+        return Err(RpcError::new("Text generation timed out."));
+    }
+    let mut answer = json_object(&finished.stdout).ok_or_else(invalid)?;
+    if let Some(id) = answer["conversation_id"].as_str().filter(|id| !id.is_empty()) {
+        // It saves every question as a conversation of the user's.
+        let clean = command(&["conversations", "clean", "--yes", id]);
+        let limit = tokio::time::sleep(Duration::from_secs(15));
+        let _ = crate::bounded_command::run(clean, limit, 4096).await;
+    }
+    if answer["status"] != "SUCCESS" || !answer["structured_output"].is_object() {
+        return Err(invalid());
+    }
+    Ok(answer["structured_output"].take())
 }
 
 /// The JSON object in an answer that may have words or a code fence around it.

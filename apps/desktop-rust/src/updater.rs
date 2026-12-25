@@ -4,6 +4,7 @@
 // Layer: Desktop Auto-Updater state machine.
 
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::Mutex;
 
 pub const SAINT_RELEASES_URL: &str = "https://github.com/Locotine/saint-hyper-agent/releases";
@@ -128,16 +129,42 @@ fn detect_rosetta_translation() -> bool {
             .map(|s| s.trim() == "1")
             .unwrap_or(false)
     }
+
     #[cfg(not(target_os = "macos"))]
     {
         false
     }
 }
 
+/// The update to install: what the check offers when that is newer, or the one downloaded before
+/// when the check failed, so a finished download also installs offline.
+pub fn choose_update_to_install<U>(
+    check: Result<Option<U>, String>,
+    downloaded: Option<U>,
+    is_newer: impl Fn(&U) -> bool,
+) -> Option<U> {
+    match check {
+        Ok(offered) => offered.filter(is_newer),
+        Err(_) => downloaded,
+    }
+}
+
+/// Stops the server only once the installer is in hand: a failed download leaves the app working.
+pub async fn fetch_installer_then_stop(
+    fetch: impl Future<Output = Result<Vec<u8>, String>>,
+    stop: impl Future<Output = ()>,
+) -> Result<Vec<u8>, String> {
+    let bytes = fetch.await?;
+    stop.await;
+    Ok(bytes)
+}
+
 pub struct UpdaterCoordinator {
     state: Mutex<DesktopUpdateState>,
     install_in_flight: Mutex<bool>,
     downloaded_payload: Mutex<Option<(String, Vec<u8>)>>,
+    /// What the payload came from. It installs the payload without asking the server again.
+    downloaded_update: Mutex<Option<tauri_plugin_updater::Update>>,
 }
 
 impl UpdaterCoordinator {
@@ -199,6 +226,7 @@ impl UpdaterCoordinator {
             state: Mutex::new(initial),
             install_in_flight: Mutex::new(false),
             downloaded_payload: Mutex::new(None),
+            downloaded_update: Mutex::new(None),
         }
     }
 
@@ -226,8 +254,21 @@ impl UpdaterCoordinator {
         }
     }
 
+    pub fn store_downloaded_update(&self, update: tauri_plugin_updater::Update) {
+        if let Ok(mut guard) = self.downloaded_update.lock() {
+            *guard = Some(update);
+        }
+    }
+
+    pub fn downloaded_update(&self) -> Option<tauri_plugin_updater::Update> {
+        self.downloaded_update.lock().ok()?.clone()
+    }
+
     pub fn clear_downloaded_payload(&self) {
         if let Ok(mut guard) = self.downloaded_payload.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.downloaded_update.lock() {
             *guard = None;
         }
     }
@@ -459,5 +500,73 @@ mod tests {
         assert!(timed_out.can_retry);
         let (recheck_again, _) = coord.begin_check();
         assert!(recheck_again);
+    }
+
+    #[test]
+    fn install_prefers_a_newer_offer_and_falls_back_to_the_download_only_offline() {
+        let newer = |version: &&str| is_update_version_newer("2.0.3", version);
+        let downloaded = Some("2.0.4");
+        let choose = |check| choose_update_to_install(check, downloaded, newer);
+
+        assert_eq!(choose(Ok(Some("2.0.4"))), Some("2.0.4"));
+        // A later release replaced the downloaded one.
+        assert_eq!(choose(Ok(Some("2.0.5"))), Some("2.0.5"));
+        assert_eq!(choose(Err("offline".to_string())), Some("2.0.4"));
+        // The release was pulled: the server answered, so its answer counts.
+        assert_eq!(choose(Ok(None)), None);
+        assert_eq!(choose(Ok(Some("2.0.3"))), None);
+    }
+
+    #[tokio::test]
+    async fn server_stops_only_after_the_installer_is_in_hand() {
+        let steps = Mutex::new(Vec::new());
+        let step = |name: &'static str| steps.lock().unwrap().push(name);
+
+        let failed = fetch_installer_then_stop(
+            async {
+                step("download");
+                Err("stalled".to_string())
+            },
+            async { step("stop") },
+        )
+        .await;
+        assert_eq!(failed, Err("stalled".to_string()));
+        assert_eq!(*steps.lock().unwrap(), ["download"]);
+
+        steps.lock().unwrap().clear();
+        let fetched = fetch_installer_then_stop(
+            async {
+                step("download");
+                // The server must keep running for as long as the download takes.
+                tokio::task::yield_now().await;
+                step("downloaded");
+                Ok(vec![1, 2])
+            },
+            async { step("stop") },
+        )
+        .await;
+        assert_eq!(fetched, Ok(vec![1, 2]));
+        assert_eq!(*steps.lock().unwrap(), ["download", "downloaded", "stop"]);
+    }
+
+    #[test]
+    fn a_superseded_download_keeps_its_payload_until_the_new_one_arrives() {
+        let coord = UpdaterCoordinator::new();
+        coord.set_enabled_for_test(true);
+        coord.begin_check();
+        coord.mark_available("2.0.4".to_string(), "2026-12-25T00:00:00Z".to_string());
+        coord.begin_download();
+        coord.store_downloaded_payload("2.0.4".to_string(), vec![4]);
+        coord.mark_downloaded("2.0.4".to_string());
+        assert!(coord.begin_install().0);
+
+        // 2.0.5 is offered at install time and its download fails: 2.0.4 can still be installed.
+        assert_eq!(coord.take_downloaded_payload("2.0.5"), None);
+        coord.update_download_progress(40.0);
+        let failed = coord.mark_error("install", "stalled".to_string());
+        assert_eq!(failed.status, "downloaded");
+        assert_eq!(failed.downloaded_version.as_deref(), Some("2.0.4"));
+        assert_eq!(coord.take_downloaded_payload("2.0.4"), Some(vec![4]));
+        assert!(coord.begin_install().0);
     }
 }

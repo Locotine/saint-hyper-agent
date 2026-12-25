@@ -29,11 +29,13 @@ use crate::{
 };
 
 mod acp;
+pub(crate) use acp::OWN_ENV as ANTIGRAVITY_ENV;
 pub(crate) mod opencode;
 pub(crate) mod cache_review;
 mod claude_compaction;
 mod effort_router;
 mod first_turn_names;
+pub mod idle_compaction;
 pub mod goals;
 pub(crate) mod claude_inspect;
 pub(crate) mod claude_live;
@@ -5604,6 +5606,7 @@ fn build_provider_command(
     additional_directories: &[String],
     settings: &Value,
     config: &crate::config::ServerConfig,
+    cwd: Option<&str>,
     fast_tools_mcp: Option<&FastToolsMcpTurnConfig>,
 ) -> (Command, Option<String>) {
     let mut cmd = crate::provider_runtime::build_spawn_command(bin_path);
@@ -5693,6 +5696,10 @@ fn build_provider_command(
             if fast_tools_mcp.is_some_and(|mcp| mcp.computer) {
                 policy.push('\n');
                 policy.push_str(crate::agent_gateway::computer_guidance::INSTRUCTIONS);
+            }
+            if let Some(lesson) = crate::learning::instructions(&config.chat_workspace_root, cwd) {
+                policy.push_str("\n\n");
+                policy.push_str(&lesson);
             }
             if let Some(path) = crate::harness_policy::content_file("txt", &policy) {
                 cmd.arg("--append-system-prompt-file").arg(path);
@@ -6178,6 +6185,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     crate::harness_policy::render_saint_harness_policy(capabilities)
                 };
                 parts.push(policy);
+                parts.extend(crate::learning::instructions(
+                    &req.state.config.chat_workspace_root,
+                    req.cwd.as_deref(),
+                ));
             }
             if takes_context && gateway && computer {
                 parts.push(crate::agent_gateway::computer_guidance::INSTRUCTIONS.to_string());
@@ -6419,6 +6430,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             &req.additional_directories,
             &settings,
             &req.state.config,
+            req.cwd.as_deref(),
             fast_tools_mcp.as_ref(),
         );
         // The gateway token reaches each provider only through its own MCP config (Claude

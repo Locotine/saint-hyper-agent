@@ -64,6 +64,7 @@ const NAMES: Kind = Kind::List(&Kind::Raw(256));
 
 const PATCH: Kind = Kind::Struct(&[
     field("backgroundCompactionEnabled", Kind::Bool),
+    field("idleCompactionEnabled", Kind::Bool),
     field("enableAssistantStreaming", Kind::Bool),
     field("enableProviderUpdateChecks", Kind::Bool),
     field("keepAwakeMode", Kind::OneOf(&["always", "agent", "off"])),

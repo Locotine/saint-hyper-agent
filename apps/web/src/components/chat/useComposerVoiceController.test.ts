@@ -3,6 +3,7 @@
 // Layer: Chat composer hook tests
 
 import { ProjectId, ThreadId, type ProviderKind } from "@saint/contracts";
+import { LOCAL_HOST_ID, sshHostId } from "@saint/shared/hostId";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const reactHarness = vi.hoisted(() => {
@@ -87,6 +88,8 @@ const nativeApi = vi.hoisted(() => ({
   available: true,
 }));
 
+const remoteApi = vi.hoisted(() => ({ prewarmVoice: vi.fn(), transcribeVoice: vi.fn() }));
+
 const toast = vi.hoisted(() => ({ add: vi.fn() }));
 const voiceAvailability = vi.hoisted(() => ({
   canStartVoiceNotes: true,
@@ -116,16 +119,18 @@ vi.mock("../../lib/voiceRecorder", () => ({
   }),
 }));
 
-vi.mock("../../nativeApi", () => ({
-  readLocalNativeApi: () =>
-    nativeApi.available
-      ? {
-          server: {
-            prewarmVoice: nativeApi.prewarmVoice,
-            transcribeVoice: nativeApi.transcribeVoice,
-          },
-        }
-      : null,
+vi.mock("../../hosts/hostApi", () => ({
+  apiFor: (hostId: string) =>
+    hostId !== LOCAL_HOST_ID
+      ? { server: remoteApi }
+      : nativeApi.available
+        ? {
+            server: {
+              prewarmVoice: nativeApi.prewarmVoice,
+              transcribeVoice: nativeApi.transcribeVoice,
+            },
+          }
+        : null,
 }));
 
 vi.mock("../ui/toast", () => ({ toastManager: toast }));
@@ -410,5 +415,35 @@ describe("useComposerVoiceController", () => {
 
     expect(options.onTranscriptReady).toHaveBeenCalledTimes(1);
     expect(options.onTranscriptReady).toHaveBeenCalledWith("current second transcript");
+  });
+
+  it("records and transcribes on the machine that has the voice account", async () => {
+    const hostId = sshHostId("a1b2c3d4");
+    remoteApi.prewarmVoice.mockResolvedValue(undefined);
+    remoteApi.transcribeVoice.mockResolvedValue({ text: "from the host" });
+    render({ voiceHostId: hostId });
+    render();
+
+    await result.startComposerVoiceRecording();
+    await expect(result.submitComposerVoiceRecording()).resolves.toBe(true);
+
+    expect(remoteApi.prewarmVoice).toHaveBeenCalledTimes(1);
+    expect(remoteApi.transcribeVoice).toHaveBeenCalledTimes(1);
+    expect(nativeApi.prewarmVoice).not.toHaveBeenCalled();
+    expect(nativeApi.transcribeVoice).not.toHaveBeenCalled();
+  });
+
+  it("drops a transcript when the voice machine changes meanwhile", async () => {
+    const transcription = deferred<{ text: string }>();
+    remoteApi.transcribeVoice.mockReturnValueOnce(transcription.promise);
+    render({ voiceHostId: sshHostId("a1b2c3d4") });
+    const submission = result.submitComposerVoiceRecording();
+    await vi.waitFor(() => expect(remoteApi.transcribeVoice).toHaveBeenCalled());
+
+    render({ voiceHostId: LOCAL_HOST_ID });
+    transcription.resolve({ text: "stale" });
+
+    await expect(submission).resolves.toBe(false);
+    expect(options.onTranscriptReady).not.toHaveBeenCalled();
   });
 });

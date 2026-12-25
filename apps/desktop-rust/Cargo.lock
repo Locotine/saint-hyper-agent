@@ -3717,7 +3717,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saint-desktop"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -3747,6 +3747,7 @@ dependencies = [
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "time",
  "tokio",
@@ -3764,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "saint-fast-tools"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "globset",
  "grep-matcher",
@@ -3782,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "saint-script"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "futures-util",
  "rquickjs",
@@ -4665,6 +4666,22 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "url",
+ "zbus",
+]
+
+[[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

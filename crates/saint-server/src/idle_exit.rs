@@ -21,6 +21,10 @@ async fn busy_with(state: &AppState) -> Option<&'static str> {
     if !state.turn_runtime.active_thread_ids().await.is_empty() {
         return Some("a turn");
     }
+    // Also a turn that starts or settles, and a compaction.
+    if state.turn_runtime.has_occupied_threads() {
+        return Some("a thread at work");
+    }
     if !state.turn_runtime.background_thread_ids().is_empty() {
         return Some("a background task");
     }

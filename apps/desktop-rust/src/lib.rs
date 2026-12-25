@@ -3,6 +3,15 @@
 //          and `window.desktopBridge` initialization script injection.
 // Layer: Desktop shell core.
 
+/// The standard `eprintln!` panics when stderr is gone (a closed terminal or log pipe), and
+/// release builds abort on a panic. This one, used in the whole crate, drops the line instead.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod appsnap;
 mod backend;
 mod badge;
@@ -31,7 +40,7 @@ use crate::appsnap::{
     DesktopAudioInputDevice,
 };
 use crate::backend::{
-    SidecarRuntimeBridgeConfig, VoiceTranscriptionInput, VoiceTranscriptionResult,
+    RestartBackoff, SidecarRuntimeBridgeConfig, VoiceTranscriptionInput, VoiceTranscriptionResult,
     BACKEND_MAX_CONSECUTIVE_START_FAILURES,
 };
 use crate::browser::{
@@ -53,8 +62,8 @@ use crate::state::{
     APP_DISPLAY_NAME,
 };
 use crate::updater::{
-    is_update_version_allowed_for_stable, is_update_version_newer, now_iso8601,
-    DesktopUpdateActionResult, DesktopUpdateState,
+    choose_update_to_install, fetch_installer_then_stop, is_update_version_allowed_for_stable,
+    is_update_version_newer, now_iso8601, DesktopUpdateActionResult, DesktopUpdateState,
 };
 use crate::window_state::{
     acknowledge_saint_storage_snapshot, apply_window_material, build_context_menu_nodes,
@@ -322,6 +331,67 @@ fn cleanup_all_managed_resources(state: &DesktopSharedState) {
     state.remote_ssh.kill_all_tunnels();
     state.cua_host.kill_sync();
     state.browser.stop_rpc_pipe_server();
+}
+
+/// Starts the sidecar and tells the window its address. `false` when it did not become ready.
+async fn start_backend(
+    app: &tauri::AppHandle,
+    state: &DesktopSharedState,
+    bridge: &SidecarRuntimeBridgeConfig,
+) -> bool {
+    for attempt in 1..=BACKEND_MAX_CONSECUTIVE_START_FAILURES {
+        if state.backend.is_shutting_down() {
+            return false;
+        }
+        match state.backend.start_and_wait_ready(bridge.clone()).await {
+            Ok(ws_url) => {
+                if !state.backend.is_shutting_down() {
+                    state.set_ws_url(Some(ws_url.clone()));
+                    emit_app_event(app, "desktop:ws-url-changed", &ws_url);
+                }
+                return true;
+            }
+            Err(err) => {
+                if state.backend.is_shutting_down() || state.backend.is_child_running() {
+                    return false;
+                }
+                eprintln!(
+                    "[saint-desktop-rust] Failed to start saint-server sidecar (attempt {attempt}/{BACKEND_MAX_CONSECUTIVE_START_FAILURES}): {err}"
+                );
+                if attempt < BACKEND_MAX_CONSECUTIVE_START_FAILURES {
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt))).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Keeps the sidecar running while the app is open. Port and token stay the same for the life of
+/// the app, so an open page reconnects to a restarted server by itself.
+async fn supervise_backend(
+    app: tauri::AppHandle,
+    state: Arc<DesktopSharedState>,
+    bridge: SidecarRuntimeBridgeConfig,
+) {
+    let is_quitting =
+        || state.backend.is_shutting_down() || state.quit_allowed.load(Ordering::SeqCst);
+    let mut backoff = RestartBackoff::default();
+    while start_backend(&app, &state, &bridge).await {
+        let ready_at = std::time::Instant::now();
+        state.backend.wait_for_exit().await;
+        if is_quitting() {
+            return;
+        }
+        let delay = backoff.next_delay(ready_at.elapsed());
+        eprintln!(
+            "[saint-desktop-rust] saint-server ended unexpectedly; starting it again in {delay:?}"
+        );
+        tokio::time::sleep(delay).await;
+        if is_quitting() {
+            return;
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1269,7 +1339,14 @@ fn install_app_menu(app_handle: &tauri::AppHandle, accelerators: &DesktopMenuAcc
             let hide_others = PredefinedMenuItem::hide_others(app_handle, None)?;
             let show_all = PredefinedMenuItem::show_all(app_handle, None)?;
             let sep3 = PredefinedMenuItem::separator(app_handle)?;
-            let quit = PredefinedMenuItem::quit(app_handle, None)?;
+            // Not the predefined item: that one ends the app without the quit confirmation.
+            let quit = MenuItem::with_id(
+                app_handle,
+                QUIT_MENU_ID,
+                format!("Quit {APP_DISPLAY_NAME}"),
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?;
             let app_menu = Submenu::with_items(
                 app_handle,
                 APP_DISPLAY_NAME,
@@ -1338,6 +1415,28 @@ fn desktop_set_menu_shortcuts(
 /// the user explicitly quits with Cmd+Q / Dock Quit. Windows and Linux exit on close.
 fn should_hide_main_window_on_close(platform: &str, quit_allowed: bool) -> bool {
     platform == "macos" && !quit_allowed
+}
+
+const QUIT_MENU_ID: &str = "app:quit";
+
+fn focus_main_window(app: &tauri::AppHandle) -> bool {
+    let Some(window) = app.get_window("main") else {
+        return false;
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    true
+}
+
+/// Asks before quitting. The window may be hidden on macOS and must show the question.
+/// `false` when there is no window to ask in.
+fn request_quit(app: &tauri::AppHandle, state: &Arc<DesktopSharedState>) -> bool {
+    let can_ask = focus_main_window(app);
+    if can_ask {
+        initiate_quit_confirmation(app, state);
+    }
+    can_ask
 }
 
 fn initiate_quit_confirmation(app: &tauri::AppHandle, state: &Arc<DesktopSharedState>) {
@@ -1757,6 +1856,71 @@ async fn desktop_update_download(
     Ok(run_update_download(&app, state.inner()).await)
 }
 
+/// Downloads an update's installer and reports the progress. Gives up when no data arrives.
+async fn download_update_bytes(
+    app: &tauri::AppHandle,
+    state: &Arc<DesktopSharedState>,
+    update: &tauri_plugin_updater::Update,
+) -> Result<Vec<u8>, String> {
+    let state_progress = Arc::clone(state);
+    let app_progress = app.clone();
+    let mut transferred: u64 = 0;
+    let mut last_whole_pct: i64 = -1;
+    let started = std::time::Instant::now();
+    let last_progress_ms = Arc::new(AtomicU64::new(0));
+    let progress_ms = Arc::clone(&last_progress_ms);
+    let download = update.download(
+        move |chunk_len, total_len| {
+            progress_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            transferred += chunk_len as u64;
+            if let Some(total) = total_len.filter(|t| *t > 0) {
+                let pct = (transferred as f64 / total as f64) * 100.0;
+                // One event per whole percent instead of one per network chunk.
+                let whole = pct.floor() as i64;
+                if whole != last_whole_pct {
+                    last_whole_pct = whole;
+                    let next = state_progress.updater.update_download_progress(pct);
+                    emit_app_event(&app_progress, "desktop:update-state", &next);
+                }
+            }
+        },
+        || {},
+    );
+    let stall_ms = UPDATE_DOWNLOAD_STALL_TIMEOUT.as_millis() as u64;
+    let stalled = async {
+        loop {
+            tokio::time::sleep(UPDATE_DOWNLOAD_STALL_POLL).await;
+            let now = started.elapsed().as_millis() as u64;
+            if now.saturating_sub(last_progress_ms.load(Ordering::Relaxed)) > stall_ms {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        res = download => res.map_err(|err| err.to_string()),
+        () = stalled => Err(format!(
+            "Update download stalled: no data for {}s.",
+            UPDATE_DOWNLOAD_STALL_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+fn keep_downloaded_update(
+    app: &tauri::AppHandle,
+    state: &DesktopSharedState,
+    update: &tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
+) -> DesktopUpdateState {
+    let version = update.version.clone();
+    state
+        .updater
+        .store_downloaded_payload(version.clone(), bytes);
+    state.updater.store_downloaded_update(update.clone());
+    let done = state.updater.mark_downloaded(version);
+    emit_app_event(app, "desktop:update-state", &done);
+    done
+}
+
 async fn run_update_download(
     app: &tauri::AppHandle,
     state: &Arc<DesktopSharedState>,
@@ -1800,55 +1964,9 @@ async fn run_update_download(
                     state: up_to_date,
                 };
             }
-            let state_progress = Arc::clone(state);
-            let app_progress = app.clone();
-            let mut transferred: u64 = 0;
-            let mut last_whole_pct: i64 = -1;
-            let started = std::time::Instant::now();
-            let last_progress_ms = Arc::new(AtomicU64::new(0));
-            let progress_ms = Arc::clone(&last_progress_ms);
-            let download = update.download(
-                move |chunk_len, total_len| {
-                    progress_ms.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    transferred += chunk_len as u64;
-                    if let Some(total) = total_len.filter(|t| *t > 0) {
-                        let pct = (transferred as f64 / total as f64) * 100.0;
-                        // One event per whole percent instead of one per network chunk.
-                        let whole = pct.floor() as i64;
-                        if whole != last_whole_pct {
-                            last_whole_pct = whole;
-                            let next = state_progress.updater.update_download_progress(pct);
-                            emit_app_event(&app_progress, "desktop:update-state", &next);
-                        }
-                    }
-                },
-                || {},
-            );
-            let stall_ms = UPDATE_DOWNLOAD_STALL_TIMEOUT.as_millis() as u64;
-            let stalled = async {
-                loop {
-                    tokio::time::sleep(UPDATE_DOWNLOAD_STALL_POLL).await;
-                    let now = started.elapsed().as_millis() as u64;
-                    if now.saturating_sub(last_progress_ms.load(Ordering::Relaxed)) > stall_ms {
-                        break;
-                    }
-                }
-            };
-            let download_res: Result<Vec<u8>, String> = tokio::select! {
-                res = download => res.map_err(|err| err.to_string()),
-                () = stalled => Err(format!(
-                    "Update download stalled: no data for {}s.",
-                    UPDATE_DOWNLOAD_STALL_TIMEOUT.as_secs()
-                )),
-            };
-
-            match download_res {
+            match download_update_bytes(app, state, &update).await {
                 Ok(bytes) => {
-                    state
-                        .updater
-                        .store_downloaded_payload(version.clone(), bytes);
-                    let done = state.updater.mark_downloaded(version);
-                    emit_app_event(app, "desktop:update-state", &done);
+                    let done = keep_downloaded_update(app, state, &update, bytes);
                     DesktopUpdateActionResult {
                         accepted: true,
                         completed: true,
@@ -1905,46 +2023,62 @@ async fn desktop_update_install(
     }
     emit_window_event(&webview, "desktop:update-state", &installing);
 
-    if let Ok(updater) = app.updater() {
-        if let Ok(Some(update)) = check_for_update_with_timeout(&updater).await {
-            let candidate = update.version.clone();
-            let current = state.updater.get_state().current_version;
-            if is_update_version_allowed_for_stable(&candidate)
-                && is_update_version_newer(&current, &candidate)
+    let check = match app.updater() {
+        Ok(updater) => check_for_update_with_timeout(&updater).await,
+        Err(err) => Err(err.to_string()),
+    };
+    let current = state.updater.get_state().current_version;
+    let chosen = choose_update_to_install(check, state.updater.downloaded_update(), |update| {
+        is_update_version_allowed_for_stable(&update.version)
+            && is_update_version_newer(&current, &update.version)
+    });
+    if let Some(update) = chosen {
+        // The cached payload stays stored until a successful install restarts the app.
+        let installer = async {
+            match state.updater.take_downloaded_payload(&update.version) {
+                Some(bytes) => Ok(bytes),
+                // A newer release replaced the downloaded one.
+                None => {
+                    let bytes = download_update_bytes(&app, state.inner(), &update).await?;
+                    keep_downloaded_update(&app, &state, &update, bytes.clone());
+                    Ok(bytes)
+                }
+            }
+        };
+        // Windows hands off to the NSIS installer and exits inside install(), so
+        // the sidecar must stop first or the installer cannot replace it.
+        let stop_server = async {
+            #[cfg(windows)]
             {
-                // Windows hands off to the NSIS installer and exits inside install(), so
-                // the sidecar must stop first or the installer cannot replace it.
-                #[cfg(windows)]
-                {
-                    cleanup_all_managed_resources(&state);
-                    state.backend.stop_and_wait().await;
-                }
-                // The cached payload stays stored until a successful install restarts the app.
-                let install_res = if let Some(cached_bytes) =
-                    state.updater.take_downloaded_payload(&candidate)
-                {
-                    update.install(cached_bytes)
-                } else {
-                    update.download_and_install(|_, _| {}, || {}).await
-                };
-
-                if let Err(err) = install_res {
-                    // The sidecar is already down on Windows; relaunch to bring it back.
-                    #[cfg(windows)]
-                    app.request_restart();
-                    let err_state = state.updater.mark_error("install", err.to_string());
-                    emit_window_event(&webview, "desktop:update-state", &err_state);
-                    return Ok(DesktopUpdateActionResult {
-                        accepted: true,
-                        completed: false,
-                        state: err_state,
-                    });
-                }
                 cleanup_all_managed_resources(&state);
                 state.backend.stop_and_wait().await;
-                app.restart();
             }
+        };
+        let install_res = match fetch_installer_then_stop(installer, stop_server).await {
+            Ok(bytes) => {
+                let res = update.install(bytes).map_err(|err| err.to_string());
+                // The sidecar is already down on Windows; relaunch to bring it back.
+                #[cfg(windows)]
+                if res.is_err() {
+                    app.request_restart();
+                }
+                res
+            }
+            Err(err) => Err(err),
+        };
+
+        if let Err(err) = install_res {
+            let err_state = state.updater.mark_error("install", err);
+            emit_window_event(&webview, "desktop:update-state", &err_state);
+            return Ok(DesktopUpdateActionResult {
+                accepted: true,
+                completed: false,
+                state: err_state,
+            });
         }
+        cleanup_all_managed_resources(&state);
+        state.backend.stop_and_wait().await;
+        app.restart();
     }
 
     let err_state = state
@@ -2781,6 +2915,59 @@ fn build_initialization_script(state: &DesktopSharedState) -> String {
     format!("window.__SAINT_TAURI_BOOT__ = {boot_json};\n{compiled_bridge}")
 }
 
+/// Names this home for the single-instance guard. `None` lets the app run beside others: dev
+/// builds, and every home chosen with `SAINT_HOME`, which the Windows guard cannot tell apart.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn single_instance_id(
+    home: &std::path::Path,
+    default_home: &std::path::Path,
+    is_dev_build: bool,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if is_dev_build || home != default_home {
+        return None;
+    }
+    // `$HOME` may differ too, and D-Bus names are shared by the whole session.
+    let hash = Sha256::digest(home.as_os_str().as_encoded_bytes());
+    let hash: String = hash
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("{}.home{hash}", crate::state::APP_BUNDLE_ID))
+}
+
+/// Lets the next start of the app open instead of focusing this one, which is ending.
+fn release_single_instance(app: &tauri::AppHandle) {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    tauri_plugin_single_instance::destroy(app);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = app;
+}
+
+/// WebKitGTK refuses the microphone unless the app allows it. Only the main window asks here:
+/// pages in the browser panel have their own webviews, which keep refusing.
+#[cfg(target_os = "linux")]
+fn main_webview_permission(
+    kind: tauri::webview::PermissionKind,
+) -> tauri::webview::PermissionResponse {
+    match kind {
+        tauri::webview::PermissionKind::Microphone => tauri::webview::PermissionResponse::Allow,
+        _ => tauri::webview::PermissionResponse::Default,
+    }
+}
+
+/// Older WebKitGTK versions have `getUserMedia` off by default.
+#[cfg(target_os = "linux")]
+fn enable_linux_media_stream(window: &tauri::WebviewWindow) {
+    let _ = window.with_webview(|platform| {
+        use webkit2gtk::{SettingsExt as _, WebViewExt as _};
+        if let Some(settings) = platform.inner().settings() {
+            settings.set_enable_media_stream(true);
+        }
+    });
+}
+
 pub fn maybe_run_ssh_askpass_helper() -> Option<i32> {
     crate::remote_ssh_askpass::maybe_run_askpass_helper()
 }
@@ -2795,6 +2982,12 @@ pub fn run() {
     gtk::glib::set_prgname(Some("saint"));
     let paths = SaintPaths::resolve();
     let _ = paths.ensure_directories();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let instance_id = single_instance_id(
+        &paths.base_dir,
+        &SaintPaths::default_base_dir(),
+        cfg!(debug_assertions),
+    );
 
     let platform = std::env::consts::OS;
     let custom_title_bar_pref = read_custom_title_bar_preference(&paths.custom_title_bar_path);
@@ -2805,7 +2998,21 @@ pub fn run() {
 
     let state_for_menu = Arc::clone(&shared_state);
     let state_for_exit = Arc::clone(&shared_state);
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // First of all plugins: a second start must end before it does anything else.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let builder = match instance_id {
+        Some(id) => builder.plugin(
+            tauri_plugin_single_instance::Builder::new()
+                .dbus_id(id)
+                .callback(|app, _args, _cwd| {
+                    focus_main_window(app);
+                })
+                .build(),
+        ),
+        None => builder,
+    };
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -2813,6 +3020,12 @@ pub fn run() {
         .manage(Arc::clone(&shared_state))
         .on_menu_event(move |app_handle, event| {
             let id_str = event.id().as_ref();
+            if id_str == QUIT_MENU_ID {
+                if !request_quit(app_handle, &state_for_menu) {
+                    app_handle.exit(0);
+                }
+                return;
+            }
             if let Some(rest) = id_str.strip_prefix("ctx:") {
                 if let Some((request_id, item_id)) = rest.split_once(':') {
                     if let Ok(mut guard) = state_for_menu.active_context_menu.lock() {
@@ -2954,55 +3167,22 @@ pub fn run() {
                 .cua_host
                 .start_host_socket_server(state.browser.capability().to_string());
 
-            // Start the `saint-server` sidecar in the background and update the window
-            // once its HTTP/WS endpoint is ready.
-            let state_for_server = Arc::clone(&state);
-            let handle_for_server = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let bridge = SidecarRuntimeBridgeConfig {
-                    browser_pipe_path: Some(state_for_server.browser.pipe_path().to_string()),
-                    browser_capability: Some(state_for_server.browser.capability().to_string()),
-                    cua_host_socket: Some(state_for_server.cua_host.socket_path().to_string()),
-                    pty_bridge_port: Some(state_for_server.pty_host.bridge_port()),
-                    pty_bridge_token: Some(state_for_server.pty_host.bridge_token().to_string()),
-                    fast_tools_port: Some(state_for_server.fast_tools_host.bridge_port()),
-                    fast_tools_token: Some(state_for_server.fast_tools_host.bridge_token().to_string()),
-                };
-                for attempt in 1..=BACKEND_MAX_CONSECUTIVE_START_FAILURES {
-                    if state_for_server.backend.is_shutting_down() {
-                        break;
-                    }
-                    match state_for_server
-                        .backend
-                        .start_and_wait_ready(bridge.clone())
-                        .await
-                    {
-                        Ok(ws_url) => {
-                            if !state_for_server.backend.is_shutting_down() {
-                                state_for_server.set_ws_url(Some(ws_url.clone()));
-                                emit_app_event(&handle_for_server, "desktop:ws-url-changed", &ws_url);
-                            }
-                            break;
-                        }
-                        Err(err) => {
-                            if state_for_server.backend.is_shutting_down()
-                                || state_for_server.backend.is_child_running()
-                            {
-                                break;
-                            }
-                            eprintln!(
-                                "[saint-desktop-rust] Failed to start saint-server sidecar (attempt {attempt}/{BACKEND_MAX_CONSECUTIVE_START_FAILURES}): {err}"
-                            );
-                            if attempt < BACKEND_MAX_CONSECUTIVE_START_FAILURES {
-                                tokio::time::sleep(std::time::Duration::from_secs(u64::from(
-                                    attempt,
-                                )))
-                                .await;
-                            }
-                        }
-                    }
-                }
-            });
+            // Start the `saint-server` sidecar in the background, update the window
+            // once its HTTP/WS endpoint is ready, and start it again if it dies.
+            let bridge = SidecarRuntimeBridgeConfig {
+                browser_pipe_path: Some(state.browser.pipe_path().to_string()),
+                browser_capability: Some(state.browser.capability().to_string()),
+                cua_host_socket: Some(state.cua_host.socket_path().to_string()),
+                pty_bridge_port: Some(state.pty_host.bridge_port()),
+                pty_bridge_token: Some(state.pty_host.bridge_token().to_string()),
+                fast_tools_port: Some(state.fast_tools_host.bridge_port()),
+                fast_tools_token: Some(state.fast_tools_host.bridge_token().to_string()),
+            };
+            tauri::async_runtime::spawn(supervise_backend(
+                app_handle.clone(),
+                Arc::clone(&state),
+                bridge,
+            ));
 
             let saved_window = if state.paths.is_isolated_dev_instance {
                 None
@@ -3050,6 +3230,11 @@ pub fn run() {
             if resolve_window_translucency().is_some() {
                 win_builder = win_builder.transparent(true);
             }
+            #[cfg(target_os = "linux")]
+            {
+                win_builder = win_builder
+                    .on_permission_request(|_webview, kind| main_webview_permission(kind));
+            }
 
             if let Some(ref persisted) = saved_window {
                 let work_areas: Vec<DesktopWindowBounds> = app
@@ -3094,6 +3279,8 @@ pub fn run() {
             let _ = badge::apply_app_badge_count(&window.as_ref().window(), 0);
             #[cfg(target_os = "linux")]
             install_linux_web_process_recovery(&window, Arc::clone(&state));
+            #[cfg(target_os = "linux")]
+            enable_linux_media_stream(&window);
             let initial_accelerators = state
                 .menu_accelerators
                 .read()
@@ -3311,11 +3498,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
-            if let Some(window) = app_handle.get_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            focus_main_window(app_handle);
             return;
         }
 
@@ -3323,17 +3506,14 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 #[cfg(target_os = "macos")]
                 if code.is_none() && !state_for_exit.quit_allowed.load(Ordering::SeqCst) {
-                    if let Some(window) = app_handle.get_window("main") {
+                    if request_quit(app_handle, &state_for_exit) {
                         api.prevent_exit();
-                        let _ = window.unminimize();
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                        initiate_quit_confirmation(app_handle, &state_for_exit);
                         return;
                     }
                 }
                 let _ = (&api, code);
                 if !exit_teardown_ran.swap(true, Ordering::SeqCst) {
+                    release_single_instance(app_handle);
                     for window in app_handle.windows().values() {
                         let _ = badge::apply_app_badge_count(window, 0);
                         let _ = window.hide();
@@ -3344,6 +3524,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if !exit_teardown_ran.swap(true, Ordering::SeqCst) {
+                    release_single_instance(app_handle);
                     for window in app_handle.windows().values() {
                         let _ = badge::apply_app_badge_count(window, 0);
                         let _ = window.hide();
@@ -3623,6 +3804,48 @@ mod event_bridge_tests {
         assert!(!super::should_hide_main_window_on_close("macos", true));
         assert!(!super::should_hide_main_window_on_close("windows", false));
         assert!(!super::should_hide_main_window_on_close("linux", false));
+    }
+
+    #[test]
+    fn single_instance_guard_covers_only_the_default_home_of_a_release_build() {
+        use std::path::Path;
+        let home = Path::new("/home/an/.saint");
+        let id = super::single_instance_id(home, home, false).expect("installed app is guarded");
+        assert!(id.starts_with("com.locotine.saint.home"));
+        assert_eq!(
+            super::single_instance_id(home, home, false),
+            Some(id.clone())
+        );
+
+        // A test or developer instance beside the installed app.
+        let isolated = Path::new("/tmp/saint-test");
+        assert_eq!(super::single_instance_id(isolated, home, false), None);
+        assert_eq!(super::single_instance_id(home, home, true), None);
+        let other_user_home = Path::new("/tmp/home/.saint");
+        assert_ne!(
+            super::single_instance_id(other_user_home, other_user_home, false),
+            Some(id)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_microphone_is_allowed_in_the_main_webview() {
+        use tauri::webview::{PermissionKind, PermissionResponse};
+        assert!(matches!(
+            super::main_webview_permission(PermissionKind::Microphone),
+            PermissionResponse::Allow
+        ));
+        for kind in [
+            PermissionKind::Camera,
+            PermissionKind::DisplayCapture,
+            PermissionKind::Geolocation,
+        ] {
+            assert!(matches!(
+                super::main_webview_permission(kind),
+                PermissionResponse::Default
+            ));
+        }
     }
 
     #[test]

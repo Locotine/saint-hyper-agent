@@ -91,9 +91,9 @@ function useDiagramPinchZoom(
   const anchorRef = useRef<{ x: number; y: number; center: PinchZoomPoint } | null>(null);
   usePinchZoom(scroller, {
     zoom,
-    wheelZoom: (current, deltaY) => current + (deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP),
     onZoom: (requested, center, previousCenter) => {
-      const next = clampZoom(requested);
+      // Not rounded like the buttons: a slow pinch asks for less than 1% at a time.
+      const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, requested));
       const diagram = readDiagramRect(scroller);
       if (next === zoom) return;
       if (diagram && diagram.width > 0 && diagram.height > 0) {

@@ -31,6 +31,7 @@ import {
   InboxIcon,
   KanbanIcon,
   FlowsIcon,
+  LearnIcon,
   ShieldCodeIcon,
   UsageGaugeIcon,
   TasksIcon,
@@ -1681,6 +1682,7 @@ export default function Sidebar() {
   const isOnKanban = pathname.startsWith("/kanban");
   const isOnTasks = pathname.startsWith("/tasks");
   const isOnAutomations = pathname.startsWith("/automations");
+  const isOnLearn = pathname.startsWith("/learn");
   const isOnFlows = pathname.startsWith("/flows");
   const isOnCyberSecurity = pathname.startsWith("/cyber-security");
   const isOnHostEconomy = pathname.startsWith("/host-economy");
@@ -4677,6 +4679,15 @@ export default function Sidebar() {
           void navigate({ to: "/automations" });
         },
       },
+      learn: {
+        icon: LearnIcon,
+        label: "Learn",
+        active: isOnLearn,
+        badge: null,
+        onClick: () => {
+          void navigate({ to: "/learn" });
+        },
+      },
       flows: {
         icon: FlowsIcon,
         label: "Flows",
@@ -4708,6 +4719,7 @@ export default function Sidebar() {
     [
       flowsBadge,
       isOnFlows,
+      isOnLearn,
       isOnCyberSecurity,
       isOnHostEconomy,
       automationCountBadge,
@@ -6748,6 +6760,7 @@ export default function Sidebar() {
     !isOnPullRequests &&
     !isOnAutomations &&
     !isOnFlows &&
+    !isOnLearn &&
     !isOnInbox;
   const sidebarHelpMenuProps = {
     onOpenShortcuts: () => void navigate({ to: "/settings", search: { section: "shortcuts" } }),

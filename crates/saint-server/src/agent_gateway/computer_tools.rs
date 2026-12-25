@@ -435,8 +435,19 @@ fn invalid(what: &str) -> ActionError {
 }
 
 /// The picture's description and its MCP block.
+/// What works where one window cannot be captured.
+const WHOLE_SCREEN: &str = "Read a window's text with computer_get_state({window_id}), or capture the whole screen with computer_get_state({include_screenshot:true}).";
+const NONE_LISTED: &str = "The desktop reported no windows. On Linux under Wayland an app shows here only when it offers accessibility; computer_get_state({include_screenshot:true}) may still capture the whole screen.";
+
 fn image_of(result: &Value, window_id: Option<&str>) -> Result<(Value, Value), Failure> {
     let mut image = observation::screenshot(result, window_id).map_err(|_| {
+        let reason = &result["structuredContent"]["screenshot_error"]["code"];
+        if reason == "surface_identity_unproven" {
+            return ActionError::not_sent(
+                "window_capture_unsupported",
+                format!("This Wayland desktop does not tell which pixels belong to one window. {WHOLE_SCREEN}"),
+            );
+        }
         ActionError::not_sent(
             "capture_unavailable",
             "The desktop driver returned no picture.",
@@ -484,6 +495,11 @@ async fn desktop_call(
         "computer_list_windows" => {
             let app = args["app"].as_str().map(str::to_lowercase);
             let mut windows = desktop.windows().await?;
+            if windows.is_empty() {
+                return Ok(Done::new(text_result(
+                    &json!({ "windows": [], "note": NONE_LISTED }),
+                )));
+            }
             if let Some(app) = app {
                 let is =
                     |value: &Value| value.as_str().map(str::to_lowercase).as_ref() == Some(&app);
@@ -501,7 +517,7 @@ async fn desktop_call(
                     let focused = windows.iter().find(|w| w["keyboardFocused"] == true);
                     let id = focused.and_then(|window| window["id"].as_str());
                     let id = id.ok_or_else(|| {
-                        wrong("No window has the keyboard focus. Pass window_id from computer_list_windows.")
+                        wrong(format!("No window is known to have the keyboard focus. Pass window_id from computer_list_windows. {WHOLE_SCREEN}"))
                     })?;
                     desktop.target(id).await?
                 }

@@ -388,6 +388,28 @@ const SERVER_ALIVE_FUNCTION: &str = r#"server_alive() {
   return 1
 }"#;
 
+/// `command -v python3` also finds the macOS stub, which only offers to install the developer
+/// tools and fails. It is not started at all: each start opens a dialog on that Mac.
+const PYTHON3_WORKS_FUNCTION: &str = r#"python3_works() {
+  python3_path=$(command -v python3 2>/dev/null) || return 1
+  if [ "$python3_path" = /usr/bin/python3 ] && [ "$(uname -s)" = Darwin ]; then
+    xcode-select -p >/dev/null 2>&1 || return 1
+  fi
+  python3 -c 'import json, socket, urllib.request' </dev/null >/dev/null 2>&1
+}"#;
+
+/// Whether a server answers on this port, for hosts with curl or wget.
+const HEALTH_FUNCTIONS: &str = r#"has_http_client() {
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1
+}
+health_ok() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 3 "http://127.0.0.1:$1/health" >/dev/null 2>&1
+  else
+    wget -q -T 3 -t 1 -O /dev/null "http://127.0.0.1:$1/health" >/dev/null 2>&1
+  fi
+}"#;
+
 const STOP_SERVER_LINES: &str = r#"if server_alive; then
   kill "$pid" 2>/dev/null || true
   waited=0
@@ -486,6 +508,7 @@ pub fn probe_script(t: &Target) -> Result<String, String> {
             r#"{preamble}
 {SERVER_ALIVE_FUNCTION}
 {LIFECYCLE_LOCK_FUNCTIONS}
+{PYTHON3_WORKS_FUNCTION}
 pick_install_dir
 wait_lifecycle_lock
 tar_ok=false
@@ -498,7 +521,7 @@ case "$arch_name" in x86_64|amd64) arch_name=x64 ;; aarch64|arm64) arch_name=arm
 host_platform="${{os_name}}-${{arch_name}}"
 server=null
 if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
-  if command -v python3 >/dev/null 2>&1; then
+  if python3_works; then
     server=$(python3 - "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 <<'PY' 2>/dev/null || echo null
 import json, os, sys, time, urllib.error, urllib.request
 info_path, token_path, pid_path, neg_q, retry_raw = sys.argv[1:6]
@@ -946,6 +969,8 @@ pub fn start_script_with_policy(
         r#"{preamble}
 {SERVER_ALIVE_FUNCTION}
 {LIFECYCLE_LOCK_FUNCTIONS}
+{PYTHON3_WORKS_FUNCTION}
+{HEALTH_FUNCTIONS}
 pick_install_dir
 mkdir -p "$run_dir" "$root/home"
 chmod 700 "$root" "$run_dir"
@@ -956,7 +981,7 @@ if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; the
   if [ -x "$install_dir/bin/saint-server" ] && [ "$is_isolated_client" = true ]; then
     # Per-client isolated root: reuse ONLY if the exact target version is healthy;
     # otherwise fall through to stop the stale per-client server and start the upgraded binary.
-    if command -v python3 >/dev/null 2>&1; then
+    if python3_works; then
       guard_report=$(python3 - "$run_dir/server.json" "$run_dir/token" "$version" {negotiate_query} <<'PY' 2>/dev/null || true
 import json, sys, urllib.request
 try:
@@ -975,11 +1000,11 @@ except Exception:
     pass
 PY
 )
-    elif command -v curl >/dev/null 2>&1; then
+    elif has_http_client; then
       _p=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$run_dir/server.json" | head -n 1)
       _v=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$run_dir/server.json" | head -n 1)
       _t=$(tr -d '\r\n' <"$run_dir/token" 2>/dev/null || true)
-      if [ -n "$_p" ] && [ "$_v" = "$version" ] && [ -n "$_t" ] && curl -fsS --max-time 3 "http://127.0.0.1:$_p/health" >/dev/null 2>&1; then
+      if [ -n "$_p" ] && [ "$_v" = "$version" ] && [ -n "$_t" ] && health_ok "$_p"; then
         guard_report="{{\"kind\":\"started\",\"port\":$_p,\"token\":\"$_t\",\"version\":\"$_v\",\"reused\":true}}"
       else
         guard_report=""
@@ -990,7 +1015,7 @@ PY
   elif command -v node >/dev/null 2>&1; then
     existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
     guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
-  elif [ -x "$install_dir/bin/saint-server" ] && command -v python3 >/dev/null 2>&1; then
+  elif [ -x "$install_dir/bin/saint-server" ] && python3_works; then
     guard_report=$(python3 - "$run_dir/server.json" "$run_dir/token" "$version" <<'PY' 2>/dev/null || true
 import json, sys, urllib.request
 try:
@@ -1016,12 +1041,20 @@ PY
   fi
 fi
 {STOP_SERVER_LINES}
+port=""
+port_guessed=false
 if command -v node >/dev/null 2>&1; then
-  port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})')
-elif command -v python3 >/dev/null 2>&1; then
-  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-else
-  port=38421
+  port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})' </dev/null 2>/dev/null || true)
+fi
+if [ -z "$port" ] && python3_works; then
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' </dev/null 2>/dev/null || true)
+fi
+if [ -z "$port" ]; then
+  # Nothing here can ask the system for a free port, and a fixed one meets the servers of
+  # other accounts and desktops. Stay below the ports systems give to outgoing connections.
+  port_guessed=true
+  random=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -dc '0-9')
+  port=$((20000 + ${{random:-$$}} % 12000))
 fi
 umask 077
 printf '%s' {token} >"$run_dir/token"
@@ -1052,10 +1085,10 @@ else
   nohup sh "$run_dir/server.sh" </dev/null >/dev/null 2>&1 &
 fi
 ready=0
-if command -v curl >/dev/null 2>&1; then
+if has_http_client; then
   waited=0
   while [ "$waited" -lt 180 ]; do
-    if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then ready=1; break; fi
+    if health_ok "$port"; then ready=1; break; fi
     sleep 0.5
     waited=$((waited + 1))
   done
@@ -1067,7 +1100,7 @@ const poll = () => fetch(url).then((r) => {{ if (r.ok) process.exit(0); throw 0;
   .catch(() => Date.now() > deadline ? process.exit(1) : setTimeout(poll, 500));
 poll();
 ' "$port"; then ready=1; fi
-elif command -v python3 >/dev/null 2>&1; then
+elif python3_works; then
   if python3 -c '
 import sys, time, urllib.request
 url = f"http://127.0.0.1:{{sys.argv[1]}}/health"
@@ -1079,6 +1112,11 @@ while time.time() < end:
     time.sleep(0.5)
 sys.exit(1)
 ' "$port"; then ready=1; fi
+fi
+if [ "$ready" -eq 1 ]; then
+  # Another server may hold a guessed port. Ours ends then, and the answer was not its own.
+  if [ "$port_guessed" = true ]; then sleep 1; fi
+  server_alive || ready=0
 fi
 if [ "$ready" -ne 1 ]; then
   echo "The Saint server did not become ready on the remote host:" >&2
@@ -1953,6 +1991,210 @@ mod tests {
         assert!(parse_probe(&String::from_utf8_lossy(&out.stdout)).is_some());
         assert!(!lock_dir.exists(), "stale dead-PID lock must be cleaned by probe");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    fn find_program(name: &str) -> Option<std::path::PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    }
+
+    /// A host with only a few tools. It runs the start script with a stand-in server, whose
+    /// port this test answers.
+    #[cfg(unix)]
+    struct BareHost {
+        home: std::path::PathBuf,
+        id: InstallIdentity,
+    }
+
+    #[cfg(unix)]
+    impl BareHost {
+        const BASE_TOOLS: &'static str = "cat chmod find head id ls mkdir nohup od ps readlink \
+                                          rm rmdir sed sh sleep tail tr uname";
+
+        /// `None` when this machine lacks the HTTP client.
+        fn new(http_client: &str, server: &str) -> Option<Self> {
+            find_program(http_client)?;
+            let home = std::env::temp_dir()
+                .join(format!("saint-bare-host-{}", uuid::Uuid::new_v4().simple()));
+            let mut id = identity();
+            id.runtime = Some("rust".into());
+            id.scanners_version = None;
+            let host = Self { home, id };
+            std::fs::create_dir_all(host.tools()).unwrap();
+            for tool in Self::BASE_TOOLS.split_whitespace().chain([http_client]) {
+                let path = find_program(tool).unwrap_or_else(|| panic!("{tool} is missing"));
+                std::os::unix::fs::symlink(path, host.tools().join(tool)).unwrap();
+            }
+            let install = host
+                .home
+                .join(".saint-remote/versions")
+                .join(&host.id.version);
+            std::fs::create_dir_all(install.join("bin")).unwrap();
+            std::fs::write(install.join(".installed"), "").unwrap();
+            Self::write_program(&install.join("bin/saint-server"), server);
+            Some(host)
+        }
+
+        fn tools(&self) -> std::path::PathBuf {
+            self.home.join("test-tools")
+        }
+
+        fn run_dir(&self) -> std::path::PathBuf {
+            self.home.join(".saint-remote/run")
+        }
+
+        fn write_program(path: &std::path::Path, body: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn run(&self, shell: &[&str], script: &str) -> std::process::Output {
+            use std::process::{Command, Stdio};
+            // The preamble adds these folders of the real machine to PATH.
+            let real_dirs = "/opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /usr/sbin ";
+            assert!(script.contains(real_dirs));
+            let mut child = Command::new(find_program(shell[0]).unwrap())
+                .args(&shell[1..])
+                .arg("-s")
+                .env_clear()
+                .env("HOME", &self.home)
+                .env("PATH", self.tools())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            std::io::Write::write_all(&mut stdin, script.replace(real_dirs, "").as_bytes())
+                .unwrap();
+            drop(stdin);
+            child.wait_with_output().unwrap()
+        }
+
+        /// Runs the start script while this test answers `/health` on the port it picked.
+        fn start(&self, shell: &[&str]) -> std::process::Output {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let target = Target {
+                remote_root: ".saint-remote",
+                store_root: ".saint-remote",
+                identity: &self.id,
+            };
+            let script = start_script(&target, "tok123", None).unwrap();
+            let server_json = self.run_dir().join("server.json");
+            let listen = || {
+                let json: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&server_json).ok()?).ok()?;
+                let port = as_port(json.get("port"))?;
+                let listener = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+                listener.set_nonblocking(true).ok()?;
+                Some(listener)
+            };
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut listener = None;
+                    while !done.load(Ordering::Relaxed) {
+                        listener = listener.or_else(listen);
+                        if let Some(Ok((mut stream, _))) = listener.as_ref().map(|l| l.accept()) {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.read(&mut [0u8; 2048]);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            );
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                });
+                let out = self.run(shell, &script);
+                done.store(true, Ordering::Relaxed);
+                out
+            })
+        }
+
+        fn assert_starts(&self, shell: &[&str]) {
+            let out = self.start(shell);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{shell:?}: {stderr}");
+            let port = parse_started_port(&String::from_utf8_lossy(&out.stdout));
+            assert!(
+                port.is_some_and(|port| (20000..32000).contains(&port)),
+                "{shell:?} reported {port:?}: {stderr}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for BareHost {
+        fn drop(&mut self) {
+            let pid = std::fs::read_to_string(self.run_dir().join("server.pid"));
+            if let Some(pid) = pid.ok().and_then(|pid| pid.trim().parse().ok()) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[cfg(unix)]
+    const RUNNING_SERVER: &str = "while :; do sleep 1; done";
+
+    #[cfg(unix)]
+    #[test]
+    fn start_script_works_with_a_python3_stub_that_only_fails() {
+        let Some(host) = BareHost::new("curl", RUNNING_SERVER) else {
+            return;
+        };
+        let stub = "echo 'xcode-select: note: No developer tools were found' >&2; exit 1";
+        BareHost::write_program(&host.tools().join("python3"), stub);
+        host.assert_starts(&["sh"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_script_works_with_only_curl_in_every_shell() {
+        for shell in [
+            &["sh"][..],
+            &["bash"],
+            &["bash", "--posix"],
+            &["zsh", "--emulate", "sh"],
+        ] {
+            if find_program(shell[0]).is_none() {
+                continue;
+            }
+            let Some(host) = BareHost::new("curl", RUNNING_SERVER) else {
+                return;
+            };
+            host.assert_starts(shell);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_script_works_with_only_wget() {
+        let Some(host) = BareHost::new("wget", RUNNING_SERVER) else {
+            return;
+        };
+        host.assert_starts(&["sh"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_script_does_not_take_another_server_on_the_port_for_its_own() {
+        let bind_error = "echo 'bind tcp listener: Address already in use'; exit 1";
+        let Some(host) = BareHost::new("curl", bind_error) else {
+            return;
+        };
+        let out = host.start(&["sh"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert_eq!(
+            parse_started_port(&String::from_utf8_lossy(&out.stdout)),
+            None
+        );
+        assert!(stderr.contains("Address already in use"), "{stderr}");
     }
 
     /// Runs probe → upload → install → start → stop against this machine with a scratch `$HOME`

@@ -30,15 +30,10 @@ export function usePinchZoom(
     readonly zoom: number;
     /** `previousCenter` is where the fingers were before, so the content can follow them. */
     readonly onZoom: (zoom: number, center: PinchZoomPoint, previousCenter: PinchZoomPoint) => void;
-    /** The zoom one wheel or trackpad event leads to; a smooth one by default. */
-    readonly wheelZoom?: (zoom: number, deltaY: number) => number;
   },
 ): void {
   const readZoom = useEffectEvent(() => options.zoom);
   const onZoom = useEffectEvent(options.onZoom);
-  const wheelZoom = useEffectEvent((zoom: number, deltaY: number) =>
-    options.wheelZoom ? options.wheelZoom(zoom, deltaY) : zoom * Math.exp(-deltaY * 0.004),
-  );
 
   useEffect(() => {
     if (!element) return;
@@ -89,7 +84,9 @@ export function usePinchZoom(
     const wheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      onZoom(wheelZoom(readZoom(), event.deltaY), event, event);
+      // A sideways swipe with Ctrl held asks for no zoom.
+      if (event.deltaY === 0) return;
+      onZoom(readZoom() * Math.exp(-event.deltaY * 0.004), event, event);
     };
 
     const active = { passive: false };

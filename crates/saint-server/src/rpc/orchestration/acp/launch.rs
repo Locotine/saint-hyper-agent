@@ -20,7 +20,7 @@ impl Env {
 }
 
 /// Nothing may open a browser, or replace the CLI, during a turn.
-pub(super) const OWN_ENV: [(&str, &str); 2] =
+pub(crate) const OWN_ENV: [(&str, &str); 2] =
     [("NO_BROWSER", "true"), ("AGY_CLI_DISABLE_AUTO_UPDATE", "1")];
 
 pub(super) fn capabilities(multi_folder: bool) -> Value {

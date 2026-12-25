@@ -70,7 +70,7 @@ import { hasExplicitClipboardImageSignal } from "~/hooks/useComposerDropzone";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
 import type { ProviderMentionReference } from "@saint/contracts";
-import { useStore } from "~/store";
+import { useHostStore, useStore, type HostStore } from "~/store";
 import { createComposerThreadMentionSourcesSelector } from "~/storeSelectors";
 import { resolveThreadDisplayProvider } from "~/lib/threadDisplayProvider";
 import { cn } from "~/lib/utils";
@@ -457,7 +457,8 @@ function $appendTextWithLineBreaks(parent: ElementNode, text: string): void {
 function $setComposerEditorPrompt(
   prompt: string,
   terminalContexts: ReadonlyArray<TerminalContextDraft>,
-  mentionReferences: ReadonlyArray<ProviderMentionReference> = [],
+  mentionReferences: ReadonlyArray<ProviderMentionReference>,
+  hostStore: HostStore,
 ): void {
   const root = $getRoot();
   root.clear();
@@ -468,7 +469,7 @@ function $setComposerEditorPrompt(
   for (const segment of segments) {
     if (segment.type === "mention") {
       const thread = segment.threadId
-        ? useStore.getState().sidebarThreadSummaryById[segment.threadId]
+        ? hostStore.getState().sidebarThreadSummaryById[segment.threadId]
         : undefined;
       const provider = thread ? resolveThreadDisplayProvider(thread) : undefined;
       paragraph.append(
@@ -1162,6 +1163,7 @@ function ComposerPromptEditorInner({
 }: ComposerPromptEditorInnerProps) {
   const mentionReferences = mentionReferencesProp ?? [];
   const [editor] = useLexicalComposerContext();
+  const hostStore = useHostStore();
   const isEditable = useLexicalEditable();
   const onChangeRef = useRef(onChange);
   const initialCursor = clampCollapsedComposerCursor(value, cursor);
@@ -1308,7 +1310,12 @@ function ComposerPromptEditorInner({
         () => {
           $addUpdateTag(CONTROLLED_UPDATE_TAG);
           if (shouldRewriteEditorState) {
-            $setComposerEditorPrompt(props.value, props.terminalContexts, props.mentionReferences);
+            $setComposerEditorPrompt(
+              props.value,
+              props.terminalContexts,
+              props.mentionReferences,
+              hostStore,
+            );
           }
           if (shouldRewriteEditorState || isFocused) {
             $setSelectionAtComposerOffset(normalizedCursor);
@@ -1318,7 +1325,7 @@ function ComposerPromptEditorInner({
         isFocused ? undefined : { tag: SKIP_DOM_SELECTION_TAG },
       );
     },
-    [editor],
+    [editor, hostStore],
   );
 
   const readSnapshot = useCallback((): {
@@ -1795,6 +1802,7 @@ export const ComposerPromptEditor = memo(
     // Normalize once at the wrapper boundary so the inner editor can treat mention refs as concrete.
     const normalizedMentionReferences = mentionReferences ?? [];
     const initialMentionReferencesRef = useRef(normalizedMentionReferences);
+    const initialHostStoreRef = useRef(useHostStore());
     const initialConfig = useMemo<InitialConfigType>(
       () => ({
         namespace: "saint-composer-editor",
@@ -1805,6 +1813,7 @@ export const ComposerPromptEditor = memo(
             initialValueRef.current,
             initialTerminalContextsRef.current,
             initialMentionReferencesRef.current,
+            initialHostStoreRef.current,
           );
         },
         onError: (error) => {

@@ -95,7 +95,7 @@ export function toggleRailUsageAccount(
 ): ReadonlyArray<ProviderInstanceId> {
   const current =
     selected === null
-      ? available.map((account) => account.instance.instanceId)
+      ? [...new Set(available.map((account) => account.instance.instanceId))]
       : [...new Set(selected)];
   if (!enabled) {
     return current.filter((entry) => entry !== instanceId);

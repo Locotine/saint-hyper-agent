@@ -2706,6 +2706,8 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           projectId: "missing-project",
           modelSelection: MODEL_SELECTION,
         });
+        // The folder lands in the isolated HOME.
+        await probe("learning.prepare", {});
         await probe("server.refreshProviders", {});
         const sessionId = "missing-debug-session";
         await probe("editor.debug.action", { sessionId, action: "continue" });

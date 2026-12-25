@@ -52,6 +52,7 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -65,6 +66,7 @@ fn is_pid_alive(pid: u32) -> bool {
             .map(|out| tasklist_csv_contains_pid(&String::from_utf8_lossy(&out.stdout), pid))
             .unwrap_or(false)
     }
+
     #[cfg(unix)]
     {
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
@@ -80,6 +82,7 @@ fn is_pid_alive(pid: u32) -> bool {
             std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
         }
     }
+
     #[cfg(not(any(target_os = "windows", unix)))]
     {
         false
@@ -144,6 +147,13 @@ fn seed_isolated_dev_userdata(source_base: &Path, target_base: &Path) {
 }
 
 impl SaintPaths {
+    /// `~/.saint`, the home used when `SAINT_HOME` is not set.
+    pub fn default_base_dir() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(DEFAULT_HOME_DIR_NAME)
+    }
+
     /// Resolves `~/.saint` (or `SAINT_HOME` when set), preserving 100% compatibility
     /// with existing Electron user data, SQLite databases, and window state files.
     /// In debug builds only, if another Saint instance holds the SQLite lifecycle lock on
@@ -155,9 +165,7 @@ impl SaintPaths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
 
-        let default_home = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(DEFAULT_HOME_DIR_NAME);
+        let default_home = Self::default_base_dir();
 
         let primary_dir = explicit_home.clone().unwrap_or_else(|| default_home.clone());
 
@@ -312,6 +320,13 @@ pub fn is_trusted_external_url(raw: &str) -> bool {
     }
 }
 
+/// Explorer reads its own command line: it needs quotes after the comma, not around the whole
+/// argument, and opens the default folder for a path with forward slashes.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn explorer_select_arg(target: &str) -> String {
+    format!("/select,\"{}\"", target.replace('/', "\\"))
+}
+
 pub fn reveal_path_in_file_manager(target: &Path) -> Result<(), String> {
     if target.as_os_str().is_empty() {
         return Err("Target path is empty".to_string());
@@ -319,14 +334,17 @@ pub fn reveal_path_in_file_manager(target: &Path) -> Result<(), String> {
     if !target.exists() {
         return Err(format!("Path does not exist: {}", target.display()));
     }
+
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", target.display()))
+            .raw_arg(explorer_select_arg(&target.to_string_lossy()))
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -336,6 +354,7 @@ pub fn reveal_path_in_file_manager(target: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
     #[cfg(target_os = "linux")]
     {
         let open_target = if target.is_dir() {
@@ -353,6 +372,14 @@ pub fn reveal_path_in_file_manager(target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_select_argument_keeps_spaces_and_uses_backslashes() {
+        assert_eq!(
+            explorer_select_arg("C:/Users/An Nguyen/My Project/a b.txt"),
+            r#"/select,"C:\Users\An Nguyen\My Project\a b.txt""#
+        );
+    }
 
     #[test]
     fn matches_windows_tasklist_csv_pid_without_substring_false_positives() {

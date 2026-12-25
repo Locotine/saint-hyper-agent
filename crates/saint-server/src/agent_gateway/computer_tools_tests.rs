@@ -597,3 +597,33 @@ async fn the_chat_watches_the_window_its_agent_works_in() {
     assert_eq!(ended["state"]["agentActive"], false);
     assert!(ended["state"]["version"].as_u64() > state["version"].as_u64());
 }
+
+/// KDE and GNOME under Wayland: windows by accessibility, pictures of the whole screen only.
+#[tokio::test]
+async fn a_desktop_without_window_pictures_says_what_works_instead() {
+    let listed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let lists = listed.clone();
+    let host = host(move |request| match request["name"].as_str() {
+        Some("list_windows") if lists.load(std::sync::atomic::Ordering::SeqCst) => {
+            done(one_window())
+        }
+        Some("list_windows") => done(json!({ "windows": [] })),
+        Some("get_window_state") => done(json!({
+            "pid": 9, "window_id": 3,
+            "screenshot_error": { "code": "surface_identity_unproven" },
+        })),
+        _ => json!({ "ok": false, "error": "unexpected", "effect": "not-dispatched" }),
+    })
+    .await;
+    let args = json!({ "window_id": "cua:9:3" });
+    let refused = host
+        .call(FULL, "computer_screenshot", args)
+        .await
+        .to_string();
+    assert!(refused.contains("window_capture_unsupported"), "{refused}");
+    assert!(refused.contains("include_screenshot:true"), "{refused}");
+    listed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let none = body(&host.call(FULL, "computer_list_windows", json!({})).await);
+    assert_eq!(none["windows"], json!([]));
+    assert!(none["note"].as_str().unwrap().contains("Wayland"));
+}

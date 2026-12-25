@@ -172,6 +172,7 @@ const NOW_ISO = "2026-03-04T12:00:00.000Z";
 const BASE_TIME_MS = Date.parse(NOW_ISO);
 const ATTACHMENT_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='300'></svg>";
 let attachmentResponseDelayMs = 0;
+let promptSuggestionAnswer: string | null = null;
 let attachmentUploadSequence = 0;
 let attachmentUploadBarrier: Promise<void> | null = null;
 let attachmentCancelBarrier: Promise<void> | null = null;
@@ -1276,6 +1277,9 @@ function resolveWsRpc(body: WsRequestEnvelope["body"]): unknown {
   }
   if (tag === WS_METHODS.serverGetConfig) {
     return fixture.serverConfig;
+  }
+  if (tag === WS_METHODS.serverGeneratePromptSuggestion) {
+    return { suggestion: promptSuggestionAnswer };
   }
   if (tag === WS_METHODS.providerListModels) {
     // Keep the full-app fixture contract-valid and neutral. Returning the
@@ -9163,6 +9167,67 @@ describe("ChatView transcript geometry (full app)", () => {
       await vi.waitFor(() => expect(shell().dataset.composerLayout).toBe("row"));
       expect(document.activeElement).toBe(editor);
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("shows the suggested next message and lets Tab write it without sending", async () => {
+    const suggestion = "Run the tests too";
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.makeUnsafe("msg-prompt-suggestion"),
+      targetText: "Prompt suggestion",
+    });
+    const endedAt = new Date().toISOString();
+    promptSuggestionAnswer = suggestion;
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) => ({
+          ...thread,
+          latestTurn: {
+            turnId: TurnId.makeUnsafe("turn-prompt-suggestion"),
+            state: "completed" as const,
+            requestedAt: endedAt,
+            startedAt: endedAt,
+            completedAt: endedAt,
+            assistantMessageId: null,
+          },
+        })),
+      },
+    });
+    const asked = () =>
+      wsRequests.filter((request) => request._tag === WS_METHODS.serverGeneratePromptSuggestion);
+    try {
+      const editor = await waitForComposerEditor();
+      await expect
+        .element(page.getByText(`${suggestion} (Tab)`), { timeout: 10_000 })
+        .toBeVisible();
+      expect(asked()).toHaveLength(1);
+
+      await userEvent.click(editor);
+      await userEvent.keyboard("{Tab}");
+      await vi.waitFor(() =>
+        expect(
+          useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(THREAD_ID)]?.prompt,
+        ).toBe(suggestion),
+      );
+      expect(editor.textContent).toBe(suggestion);
+      expect(document.activeElement).toBe(editor);
+
+      // Clearing the text brings the suggestion back without asking for another.
+      await userEvent.clear(editor);
+      await expect.element(page.getByText(`${suggestion} (Tab)`)).toBeVisible();
+      expect(asked()).toHaveLength(1);
+      expect(
+        wsRequests.some(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            (request.command as { type?: string } | undefined)?.type === "thread.turn.start",
+        ),
+      ).toBe(false);
+    } finally {
+      promptSuggestionAnswer = null;
       await mounted.cleanup();
     }
   });

@@ -417,7 +417,7 @@ async fn prepare(
 
 /// Tokens before and after, when Claude compacted. A `/compact` that did nothing also ends in
 /// success, so only the boundary tells.
-fn confirmed(output: &str, copy_id: &str) -> Option<(f64, f64)> {
+pub(super) fn confirmed(output: &str, copy_id: &str) -> Option<(f64, f64)> {
     let mut counts = None;
     for line in output.lines() {
         let Ok(line) = serde_json::from_str::<Value>(line) else {

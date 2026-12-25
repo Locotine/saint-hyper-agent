@@ -12,6 +12,7 @@
 import { type MouseEvent, type ReactNode } from "react";
 import type { ProviderMentionReference } from "@saint/contracts";
 import { basenameOfPath, pathLooksLikeKnownFile } from "~/file-icons";
+import { useHostId } from "~/hosts/hostScope";
 import { openWorkspaceFileReference, useWorkspaceFileOpener } from "~/lib/workspaceFileOpener";
 import {
   COMPOSER_INLINE_MENTION_CHIP_CLASS_NAME,
@@ -38,6 +39,7 @@ interface InlineMentionChipProps {
 
 export function InlineMentionChip(props: InlineMentionChipProps) {
   const opener = useWorkspaceFileOpener();
+  const hostId = useHostId();
   const resolvedKind = resolveMentionChipKind(props.path, {
     ...(props.kind ? { kind: props.kind } : {}),
     ...(props.mentionReferences ? { mentionReferences: props.mentionReferences } : {}),
@@ -79,7 +81,7 @@ export function InlineMentionChip(props: InlineMentionChipProps) {
         ? (event: MouseEvent<HTMLAnchorElement>) => {
             event.preventDefault();
             event.stopPropagation();
-            openWorkspaceFileReference(opener, props.path);
+            openWorkspaceFileReference(opener, props.path, hostId);
           }
         : undefined);
     const handleHoverPrefetch =

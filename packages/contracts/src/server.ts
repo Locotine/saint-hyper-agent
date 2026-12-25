@@ -483,6 +483,16 @@ export const ServerGenerateThreadRecapResult = Schema.Struct({
 });
 export type ServerGenerateThreadRecapResult = typeof ServerGenerateThreadRecapResult.Type;
 
+// What the user will likely write next. The server reads the chat itself; null says that nothing
+// is likely enough, or that the chat is busy.
+export const ServerGeneratePromptSuggestionInput = Schema.Struct({ threadId: ThreadId });
+export type ServerGeneratePromptSuggestionInput = typeof ServerGeneratePromptSuggestionInput.Type;
+
+export const ServerGeneratePromptSuggestionResult = Schema.Struct({
+  suggestion: Schema.NullOr(TrimmedNonEmptyString),
+});
+export type ServerGeneratePromptSuggestionResult = typeof ServerGeneratePromptSuggestionResult.Type;
+
 // Schema-validated automation intent extraction for composer-triggered creation.
 // The UI still owns confirmation/error copy; this result only describes what the model understood.
 export const ServerAutomationIntentMissingField = Schema.Literals([

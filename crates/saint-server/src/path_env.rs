@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const START_MARKER: &str = "__SAINT_PATH_START__";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const END_MARKER: &str = "__SAINT_PATH_END__";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const PROBE_LIMIT: Duration = Duration::from_millis(1800);
 
 pub fn hydrate_process_path() {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -50,6 +52,15 @@ pub fn hydrate_process_path() {
         }
         std::env::set_var("SAINT_SHELL_ENV_HYDRATED", "1");
     }
+    // An app opened from the Dock has no locale, and a shell without one mangles what is not
+    // ASCII. Terminal.app sets it too.
+    #[cfg(target_os = "macos")]
+    {
+        let unset = |name| std::env::var_os(name).map_or(true, |value| value.is_empty());
+        if ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().all(unset) {
+            std::env::set_var("LANG", "en_US.UTF-8");
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -79,6 +90,35 @@ fn login_shell_candidates() -> Vec<String> {
     out
 }
 
+/// What a probe prints up to its end marker. A daemon that an rc file starts keeps the pipe open
+/// after the shell is gone, so the end of the output says nothing.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn read_probe(mut out: std::process::ChildStdout, limit: Duration) -> String {
+    use std::io::Read;
+    let (send, printed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            if send.send(buf[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + limit;
+    let mut bytes = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(part) = printed.recv_timeout(left) else {
+            return String::from_utf8_lossy(&bytes).into_owned();
+        };
+        bytes.extend(part);
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains(END_MARKER) {
+            return text.into_owned();
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn probe_login_shell_path(shell: &str) -> Option<String> {
     let script = format!("printf '{START_MARKER}%s{END_MARKER}' \"$PATH\"");
@@ -103,33 +143,13 @@ fn probe_login_shell_path(shell: &str) -> Option<String> {
             continue;
         };
 
-        let deadline = Instant::now() + Duration::from_millis(1800);
-        let exited = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => break None,
-            }
-        };
-
-        let Some(status) = exited else {
-            continue;
-        };
-        if !status.success() {
-            continue;
-        }
-        let mut stdout = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            use std::io::Read;
-            let _ = out.read_to_string(&mut stdout);
-        }
+        let stdout = child
+            .stdout
+            .take()
+            .map(|out| read_probe(out, PROBE_LIMIT))
+            .unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
         if let Some(start) = stdout.find(START_MARKER) {
             let rest = &stdout[start + START_MARKER.len()..];
             if let Some(end) = rest.find(END_MARKER) {
@@ -239,4 +259,24 @@ fn merge_paths(shell_path: Option<&str>, current_path: &str, fallbacks: &[PathBu
         .ok()
         .map(|os| os.to_string_lossy().into_owned())
         .unwrap_or_else(|| current_path.to_string())
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_of_the_rc_file_does_not_hold_the_probe() {
+        let script = format!("sleep 30 & printf '{START_MARKER}/x{END_MARKER}'");
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let printed = read_probe(child.stdout.take().unwrap(), Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_secs(9));
+        assert!(printed.contains(END_MARKER));
+        let _ = child.wait();
+    }
 }

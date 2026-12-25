@@ -39,6 +39,7 @@ import {
   CyberSecurityStatus,
   CyberSecurityStatusInput,
 } from "./cyberSecurity";
+import { LearningInput, LearningStatus } from "./learning";
 import {
   EconomyAgentInput,
   EconomyStatus,
@@ -401,6 +402,8 @@ import {
   ServerReadThreadDiagnosticsResult,
   ServerGenerateAutomationIntentInput,
   ServerGenerateAutomationIntentResult,
+  ServerGeneratePromptSuggestionInput,
+  ServerGeneratePromptSuggestionResult,
   ServerGenerateThreadRecapInput,
   ServerGenerateThreadRecapResult,
   ServerGetEnvironmentResult,
@@ -1479,6 +1482,17 @@ export const WsCyberSecuritySetFindingStatusRpc = Rpc.make(
   },
 );
 
+export const WsLearningStatusRpc = Rpc.make(WS_METHODS.learningStatus, {
+  payload: LearningInput,
+  success: LearningStatus,
+  error: WsRpcError,
+});
+export const WsLearningPrepareRpc = Rpc.make(WS_METHODS.learningPrepare, {
+  payload: LearningInput,
+  success: LearningStatus,
+  error: WsRpcError,
+});
+
 export const WsEconomyStatusRpc = Rpc.make(WS_METHODS.economyStatus, {
   payload: EconomyStatusInput,
   success: EconomyStatus,
@@ -1837,6 +1851,15 @@ export const WsServerGenerateThreadRecapRpc = Rpc.make(WS_METHODS.serverGenerate
   success: ServerGenerateThreadRecapResult,
   error: WsRpcError,
 });
+
+export const WsServerGeneratePromptSuggestionRpc = Rpc.make(
+  WS_METHODS.serverGeneratePromptSuggestion,
+  {
+    payload: ServerGeneratePromptSuggestionInput,
+    success: ServerGeneratePromptSuggestionResult,
+    error: WsRpcError,
+  },
+);
 
 export const WsServerGenerateAutomationIntentRpc = Rpc.make(
   WS_METHODS.serverGenerateAutomationIntent,
@@ -2431,6 +2454,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsServerPrewarmVoiceRpc,
   WsServerTranscribeVoiceRpc,
   WsServerGenerateThreadRecapRpc,
+  WsServerGeneratePromptSuggestionRpc,
   WsServerGenerateAutomationIntentRpc,
   WsServerUpsertKeybindingRpc,
   WsServerEditKeybindingsRpc,
@@ -2540,6 +2564,8 @@ export const WsHyperAgentRpcGroup = RpcGroup.make(
   WsLedgerExportRpc,
   WsLedgerHandleRpc,
   WsSapListRpc,
+  WsLearningStatusRpc,
+  WsLearningPrepareRpc,
   WsCyberSecurityStatusRpc,
   WsCyberSecurityStartRpc,
   WsCyberSecuritySetFindingStatusRpc,

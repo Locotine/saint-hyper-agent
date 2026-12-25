@@ -313,6 +313,14 @@ pub(crate) async fn update(state: &Arc<AppState>, payload: &Value) -> Result<Val
     let started = now();
     let running = progress("running", Some(&started), None, "Updating provider.");
     publish(state, &target, running).await;
+    if kind == ProviderKind::ClaudeAgent {
+        // They keep the old version, and on Windows its files cannot be replaced meanwhile.
+        for (thread, _) in state.claude_processes.idle() {
+            if !state.turn_runtime.works_in_background(&thread) {
+                state.claude_processes.retire_and_wait(&thread).await;
+            }
+        }
+    }
     let (status, message, output) = run(state, &target, &settings, &requested, found, update).await;
     let mut done = progress(status, Some(&started), Some(&now()), &message);
     done["output"] = json!(output);

@@ -333,6 +333,7 @@ describe("wsNativeApi", () => {
     const payload = {
       settings: {
         backgroundCompactionEnabled: false,
+        idleCompactionEnabled: false,
         enableAssistantStreaming: true,
         enableProviderUpdateChecks: true,
         keepAwakeMode: "off",

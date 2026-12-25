@@ -34,7 +34,7 @@ decoration pauses while its chat is hidden.
 ## The main surfaces
 
 - **Sidebar** — projects, spaces, tasks, and activity requiring attention. The rail
-  is a fixed column of icon tabs for Home, Spaces, Tasks, Code review, Automations, Hubs, and
+  is a fixed column of icon tabs for Home, Spaces, Tasks, Code review, Automations, Learn, Hubs, and
   Settings, with the thread panel beside it and the route shown as a card inset from the window.
   The Activity view (the bell, `mod+alt+u`) leads with **Priority**: every chat waiting on an
   answer, then unseen finished or failed work, then running chats, with no cap. Rows keep their
@@ -82,6 +82,15 @@ decoration pauses while its chat is hidden.
   requests, and the day’s agent recap, starting at 4am. Inbox also shows today’s due and overdue
   to-dos: add one due today, or select it to edit and delegate through the same card as Tasks.
   **All tasks** opens the complete backlog.
+- **Learn** — lessons with a private tutor. Type a topic or paste a text, pick a teaching method
+  or leave it on Auto, and **Start** opens a chat that teaches it. **Continue** lists the topics
+  the tutor keeps progress files for, with the current step. **Scheduled lessons** are ordinary
+  automations: **Schedule** drafts one for weekday mornings, and **Add existing** shows an
+  automation you already study with here without changing it. The page has its own model choice,
+  which starts on the one in Settings. The tutor's guide (`TUTOR.md`, with six teaching methods)
+  and the progress files live in `Documents/Saint/Learning`; edit the guide to change how it
+  teaches. Other tutor skills on the computer are left alone. Lessons work with every provider.
+  They run on this computer, not on a connected host.
 - **Conversation** — user messages, agent responses, plans, tools, approvals, and subagent activity.
   The standalone Rust server keeps approvals and questions tied to the turn that requested
   them. Reconnecting shows outstanding requests. Restarting closes requests whose provider

@@ -13,17 +13,23 @@ export function FilterPillGroup<T extends string>({
   onChange,
   onIntent,
   ariaLabel,
+  className,
 }: {
   value: T;
   options: ReadonlyArray<{ value: T; label: string }>;
   onChange: (value: T) => void;
   onIntent?: (value: T) => void;
   ariaLabel?: string;
+  className?: string;
 }) {
   return (
     // Sized off the shared UI font var so the pills track the user's font-size setting like
     // every Button-based control.
-    <div role="group" aria-label={ariaLabel} className="flex items-center gap-1 text-ui">
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className={cn("flex items-center gap-1 text-ui", className)}
+    >
       {options.map((option) => (
         <button
           key={option.value}

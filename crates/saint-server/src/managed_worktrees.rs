@@ -325,10 +325,11 @@ fn copy_preserving(source: &Path, target: &Path) -> std::io::Result<()> {
     }
     std::fs::copy(source, target)?;
     if let Ok(modified) = meta.modified() {
-        std::fs::File::options()
+        // A read-only file cannot be opened for this, and its content matters more than its time.
+        let _ = std::fs::File::options()
             .write(true)
-            .open(target)?
-            .set_modified(modified)?;
+            .open(target)
+            .and_then(|copy| copy.set_modified(modified));
     }
     Ok(())
 }

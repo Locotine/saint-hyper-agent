@@ -22,6 +22,7 @@ import {
   KeepAwakeMode,
   TrimmedNonEmptyString,
   PersistedProviderKind,
+  ModelSelection,
   ProviderKind,
   SidechatExpiry,
   SourceControlWritingStyle,
@@ -535,6 +536,13 @@ export const AppSettingsSchema = Schema.Struct({
   railShortcuts: Schema.Array(Schema.String.check(Schema.isMaxLength(512))).pipe(
     withDefaults(() => []),
   ),
+  // Automations shown under Learn's scheduled lessons, besides those of the learning folder's
+  // own project.
+  learnAutomationIds: Schema.Array(Schema.String.check(Schema.isMaxLength(512))).pipe(
+    withDefaults(() => []),
+  ),
+  // The model picked on the Learn page; null follows the default chosen above.
+  learnModelSelection: Schema.NullOr(ModelSelection).pipe(withDefaults(() => null)),
   // The rail's Customize state: the order of the rail's top items and the ones the user hid. Home never hides, and an
   // active hidden item stays visible (see appRail.logic).
   railItemOrder: RailOrderableItemIdList.pipe(withDefaults(() => [...RAIL_ORDERABLE_ITEM_IDS])),
@@ -583,7 +591,10 @@ export const AppSettingsSchema = Schema.Struct({
   showHeaderActions: Schema.Boolean.pipe(withDefaults(() => true)),
   followUpBehavior: FollowUpBehavior.pipe(withDefaults(() => DEFAULT_FOLLOW_UP_BEHAVIOR)),
   voiceEnterBehavior: VoiceEnterBehavior.pipe(withDefaults(() => DEFAULT_VOICE_ENTER_BEHAVIOR)),
+  // Client only: the composer asks the chat's host for a suggestion when this is on.
+  enablePromptSuggestions: Schema.Boolean.pipe(withDefaults(() => true)),
   backgroundCompactionEnabled: Schema.Boolean.pipe(withDefaults(() => false)),
+  idleCompactionEnabled: Schema.Boolean.pipe(withDefaults(() => false)),
   enableAssistantStreaming: Schema.Boolean.pipe(withDefaults(() => true)),
   // Fold each finished turn's tool calls and intermediate messages behind one
   // "Worked for…" line. Off keeps every step of finished turns visible.
@@ -1555,6 +1566,7 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     githubInboxIncludeUpstreams: settings.githubInboxIncludeUpstreams,
     sidechatExpiry: settings.sidechatExpiry,
     backgroundCompactionEnabled: settings.backgroundCompactionEnabled ?? false,
+    idleCompactionEnabled: settings.idleCompactionEnabled ?? false,
     enableAssistantStreaming: settings.enableAssistantStreaming,
     enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
     keepAwakeMode: settings.keepAwakeMode,
@@ -1693,6 +1705,9 @@ export function appSettingsPatchToServerSettingsPatch(
 
   if (typeof patch.backgroundCompactionEnabled === "boolean") {
     serverPatch.backgroundCompactionEnabled = patch.backgroundCompactionEnabled;
+  }
+  if (typeof patch.idleCompactionEnabled === "boolean") {
+    serverPatch.idleCompactionEnabled = patch.idleCompactionEnabled;
   }
   if (hasOwn(patch, "enableAssistantStreaming")) {
     serverPatch.enableAssistantStreaming = Boolean(patch.enableAssistantStreaming);
@@ -1885,6 +1900,7 @@ export function buildInitialServerSettingsMigrationPatch(
     "selectedCodexAccountId",
     "defaultThreadEnvMode",
     "backgroundCompactionEnabled",
+    "idleCompactionEnabled",
     "enableAssistantStreaming",
     "enableProviderUpdateChecks",
     "keepAwakeMode",

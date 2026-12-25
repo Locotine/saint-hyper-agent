@@ -322,6 +322,8 @@ import type {
   ServerReadThreadDiagnosticsResult,
   ServerGenerateAutomationIntentInput,
   ServerGenerateAutomationIntentResult,
+  ServerGeneratePromptSuggestionInput,
+  ServerGeneratePromptSuggestionResult,
   ServerGenerateThreadRecapInput,
   ServerGenerateThreadRecapResult,
   ServerGetEnvironmentResult,
@@ -433,6 +435,7 @@ import type { BrowserAnnotationMethods } from "./browserAnnotations";
 import type * as FlowContracts from "./flow";
 import type * as SapContracts from "./sap";
 import type * as CyberSecurityContracts from "./cyberSecurity";
+import type * as LearningContracts from "./learning";
 import type * as EconomyContracts from "./hostEconomy";
 
 /** Request/response pair of a schema-backed RPC. */
@@ -1505,6 +1508,17 @@ export interface NativeApi {
       typeof CyberSecurityContracts.CyberFinding
     >;
   };
+  learning: {
+    status: SchemaRpc<
+      typeof LearningContracts.LearningInput,
+      typeof LearningContracts.LearningStatus
+    >;
+    /** Makes the learning folder and the guide when they are missing. */
+    prepare: SchemaRpc<
+      typeof LearningContracts.LearningInput,
+      typeof LearningContracts.LearningStatus
+    >;
+  };
   economy: {
     status: SchemaRpc<
       typeof EconomyContracts.EconomyStatusInput,
@@ -1594,6 +1608,9 @@ export interface NativeApi {
     generateThreadRecap: (
       input: ServerGenerateThreadRecapInput,
     ) => Promise<ServerGenerateThreadRecapResult>;
+    generatePromptSuggestion: (
+      input: ServerGeneratePromptSuggestionInput,
+    ) => Promise<ServerGeneratePromptSuggestionResult>;
     generateAutomationIntent: (
       input: ServerGenerateAutomationIntentInput,
     ) => Promise<ServerGenerateAutomationIntentResult>;

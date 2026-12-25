@@ -443,6 +443,10 @@ impl ThreadTurnRuntime {
         free
     }
 
+    pub(crate) fn has_occupied_threads(&self) -> bool {
+        !self.occupants().is_empty()
+    }
+
     pub(crate) fn is_occupied(&self, thread_id: &str) -> bool {
         self.occupants().contains_key(thread_id)
     }

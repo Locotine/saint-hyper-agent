@@ -308,6 +308,13 @@ existing endpoint. Standalone Linux has no global Escape adapter and stays
 observation-only even with the patched artifact. Missing capabilities must not
 trigger a visible-launch or personal-profile workaround.
 
+In a Wayland session the desktop app starts the driver with
+`CUA_DRIVER_RS_ENABLE_WAYLAND=1`, unless the variable is already set. Without it
+the driver asks XWayland only: it lists no windows and capture fails with an X11
+`GetImage` error. On KDE Plasma, windows and their text then come from AT-SPI and
+the whole screen is captured through `xdg-desktop-portal`. A picture of a single
+window is refused with `window_capture_unsupported`. This does not open any input.
+
 Native pointer/keyboard input, semantic writes, app launch, menus, activation
 and window-frame changes are refused on Linux, including with foreground
 consent. Clipboard, process-control and the agent overlay retain their existing

@@ -5,12 +5,13 @@
 // Depends on: the shared provider-usage menu model and panel content, so the rail reads the
 //             same numbers as the chat header chip, the Environment panel, and Settings.
 
-import { DEFAULT_SERVER_SETTINGS_VIEW, type ServerProviderUsageSnapshot } from "@saint/contracts";
-import { deriveProviderInstances } from "@saint/shared/providerInstances";
+import type { ServerProviderUsageSnapshot } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState, type MouseEvent } from "react";
 
 import { useAppSettings, type RailUsageWindow } from "~/appSettings";
+import { useUsageProviderInstances } from "~/hooks/useUsageProviderInstances";
 import { useViewedHostId } from "~/hosts/viewedHost";
 import { CustomizeIcon } from "~/lib/icons";
 import { isHostUsageHidden } from "~/lib/providerUsageSnapshot";
@@ -226,25 +227,28 @@ export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () 
   const { settings, updateSettings } = useAppSettings();
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const settingsQuery = useQuery(serverSettingsQueryOptions());
-  const providerInstances = useMemo(
-    () =>
-      new Map(
-        deriveProviderInstances(settingsQuery.data ?? DEFAULT_SERVER_SETTINGS_VIEW).map(
-          (instance) => [instance.instanceId, instance],
-        ),
-      ),
-    [settingsQuery.data],
+  const hostId = useViewedHostId();
+  const isRemoteHost = hostId !== LOCAL_HOST_ID;
+  const localInstances = useUsageProviderInstances(LOCAL_HOST_ID);
+  const hostInstances = useUsageProviderInstances(hostId);
+  const localAccounts = useMemo(
+    () => getRailUsageAccounts(localInstances, settings.disabledProviders),
+    [localInstances, settings.disabledProviders],
   );
+  // Providers switched off in Settings are this computer's; a host reports its own.
   const availableAccounts = useMemo(
-    () => getRailUsageAccounts([...providerInstances.values()], settings.disabledProviders),
-    [providerInstances, settings.disabledProviders],
+    () => (isRemoteHost ? getRailUsageAccounts(hostInstances) : localAccounts),
+    [isRemoteHost, hostInstances, localAccounts],
   );
   const effectiveSelection = settings.railUsageInstanceIds ?? settings.railUsageProviders ?? null;
-  // Preserve saved disabled-account ids while dropping removed accounts.
+  // Preserve saved disabled-account ids while dropping removed accounts. One list serves every
+  // machine, so while a host is viewed nothing in it can be told to be removed.
   const savedSelection =
-    effectiveSelection === null
-      ? null
-      : effectiveSelection.filter((instanceId) => providerInstances.has(instanceId));
+    effectiveSelection === null || isRemoteHost
+      ? effectiveSelection
+      : effectiveSelection.filter((instanceId) =>
+          localInstances.some((instance) => instance.instanceId === instanceId),
+        );
   const accounts = useMemo(
     () => resolveRailUsageAccounts(effectiveSelection, availableAccounts),
     [effectiveSelection, availableAccounts],
@@ -254,7 +258,6 @@ export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () 
     [accounts],
   );
   const allSelected = areAllRailUsageAccountsSelected(effectiveSelection, availableAccounts);
-  const hostId = useViewedHostId();
   const usageQuery = useQuery(
     serverAllProviderUsageQueryOptions({ enabled: availableAccounts.length > 0, hostId }),
   );
@@ -435,7 +438,10 @@ export function AppRailUsage({ onOpenUsageSettings }: { onOpenUsageSettings: () 
                               savedSelection,
                               account.instance.instanceId,
                               Boolean(next),
-                              availableAccounts,
+                              // Hiding a host's ring must not hide this computer's others.
+                              isRemoteHost
+                                ? [...localAccounts, ...availableAccounts]
+                                : availableAccounts,
                             ),
                             railUsageProviders: null,
                           })

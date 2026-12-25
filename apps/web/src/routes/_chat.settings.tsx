@@ -553,6 +553,12 @@ function SettingsRouteView() {
     ...(settings.backgroundCompactionEnabled !== defaults.backgroundCompactionEnabled
       ? ["Background compaction"]
       : []),
+    ...(settings.idleCompactionEnabled !== defaults.idleCompactionEnabled
+      ? ["Compact when idle"]
+      : []),
+    ...(settings.enablePromptSuggestions !== defaults.enablePromptSuggestions
+      ? ["Prompt suggestions"]
+      : []),
     ...(settings.voiceEnterBehavior !== defaults.voiceEnterBehavior
       ? ["Enter while dictating"]
       : []),
@@ -1542,6 +1548,24 @@ function SettingsRouteView() {
             "Let Codex and Claude Code prepare a summary while they work to reduce pauses in long chats. Applies on the next turn when supported. May use extra tokens.",
           resetLabel: "background compaction",
           ariaLabel: "Background compaction",
+        })}
+
+        {renderBooleanSettingRow({
+          settingKey: "idleCompactionEnabled",
+          title: "Compact when idle",
+          description:
+            "Summarize a chat whose context is at least half full once it has rested for 15 minutes, so the next message costs less. Works for every provider, here and on remote hosts. Uses extra tokens, and a summary leaves out detail.",
+          resetLabel: "compact when idle",
+          ariaLabel: "Compact when idle",
+        })}
+
+        {renderBooleanSettingRow({
+          settingKey: "enablePromptSuggestions",
+          title: "Prompt suggestions",
+          description:
+            "After each answer, suggest your next message in the empty composer. Press Tab to use it. Uses a few extra tokens of the chat's own provider.",
+          resetLabel: "prompt suggestions",
+          ariaLabel: "Prompt suggestions",
         })}
 
         {renderBooleanSettingRow({

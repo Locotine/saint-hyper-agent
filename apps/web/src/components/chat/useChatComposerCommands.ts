@@ -125,6 +125,8 @@ interface ChatComposerCommandsInput {
   isComposerApprovalState: boolean;
   pendingUserInputs: ReturnType<typeof useChatPendingInteractions>["pendingUserInputs"];
   composerDraft: ReturnType<typeof useChatComposerDraft>["composerDraft"];
+  /** Shown in the empty composer; Tab writes it there. */
+  promptSuggestion: string | null;
 }
 
 export function useChatComposerCommands({
@@ -178,6 +180,7 @@ export function useChatComposerCommands({
   isComposerApprovalState,
   pendingUserInputs,
   composerDraft,
+  promptSuggestion,
 }: ChatComposerCommandsInput) {
   const chatHost = useHostHandle();
   const onSelectComposerItem = useCallback(
@@ -484,6 +487,11 @@ export function useChatComposerCommands({
           useOppositeBehavior: event.metaKey || event.ctrlKey,
         }),
       );
+      return true;
+    }
+
+    if (key === "Tab" && promptSuggestion && !menuIsActive && snapshot.value === "") {
+      onPromptChange(promptSuggestion, promptSuggestion.length, promptSuggestion.length, false, []);
       return true;
     }
 

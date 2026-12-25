@@ -40,6 +40,7 @@ use crate::{
     AppState,
 };
 use launch::Env;
+pub(crate) use launch::OWN_ENV;
 use options::Modes;
 
 const INITIALIZE_LIMIT: Duration = Duration::from_secs(20);
@@ -874,7 +875,7 @@ pub(crate) async fn run_turn(
         .arg("acp")
         .envs(turn.state.gitlab_auth.child_env_for_scope(None).await)
         .envs(env.0.iter().map(|(key, value)| (key, value)))
-        .envs(launch::OWN_ENV)
+        .envs(OWN_ENV)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

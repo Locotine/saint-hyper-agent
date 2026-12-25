@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { useEffect, useRef, useState } from "react";
 
+import { useHostId } from "~/hosts/hostScope";
 import {
   gitPreparePullRequestThreadMutationOptions,
   gitResolvePullRequestQueryOptions,
@@ -76,6 +77,7 @@ function PullRequestThreadDialogContent({
   onBusyChange: (busy: boolean) => void;
 }) {
   const queryClient = useQueryClient();
+  const hostId = useHostId();
   const referenceInputRef = useRef<HTMLInputElement>(null);
   const [reference, setReference] = useState(initialReference ?? "");
   const [referenceDirty, setReferenceDirty] = useState(false);
@@ -102,19 +104,17 @@ function PullRequestThreadDialogContent({
     gitResolvePullRequestQueryOptions({
       cwd,
       reference: parsedDebouncedReference,
+      hostId,
     }),
   );
   const cachedPullRequest =
     cwd && parsedReference
-      ? (queryClient.getQueryData<GitResolvePullRequestResult>([
-          "git",
-          "pull-request",
-          cwd,
-          parsedReference,
-        ])?.pullRequest ?? null)
+      ? (queryClient.getQueryData(
+          gitResolvePullRequestQueryOptions({ cwd, reference: parsedReference, hostId }).queryKey,
+        )?.pullRequest ?? null)
       : null;
   const preparePullRequestThreadMutation = useMutation(
-    gitPreparePullRequestThreadMutationOptions({ cwd, queryClient }),
+    gitPreparePullRequestThreadMutationOptions({ cwd, queryClient, hostId }),
   );
 
   const liveResolvedPullRequest =

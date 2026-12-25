@@ -18,6 +18,7 @@ import {
   CyberSecurityStartInput,
   CyberSecurityStatusInput,
 } from "./cyberSecurity";
+import { LearningInput } from "./learning";
 import { EconomyAgentInput, EconomyStatusInput, EconomyUpdateInput } from "./hostEconomy";
 import { EditorDebugStartInput, EditorDebugActionInput, EditorDebugPollInput } from "./editorDebug";
 import { Schema, Struct } from "effect";
@@ -207,6 +208,7 @@ import {
   ServerEditKeybindingsInput,
   ServerReadThreadDiagnosticsInput,
   ServerGenerateAutomationIntentInput,
+  ServerGeneratePromptSuggestionInput,
   ServerGenerateThreadRecapInput,
   ServerKeepAwakeUpdatedPayload,
   ServerLifecycleStreamEvent,
@@ -370,6 +372,8 @@ export const WS_METHODS = {
   cyberSecurityStatus: "cyberSecurity.status",
   cyberSecurityStart: "cyberSecurity.start",
   cyberSecuritySetFindingStatus: "cyberSecurity.setFindingStatus",
+  learningStatus: "learning.status",
+  learningPrepare: "learning.prepare",
   economyStatus: "economy.status",
   economyAgent: "economy.agent",
   economyUpdate: "economy.update",
@@ -414,6 +418,7 @@ export const WS_METHODS = {
   serverPrewarmVoice: "server.prewarmVoice",
   serverTranscribeVoice: "server.transcribeVoice",
   serverGenerateThreadRecap: "server.generateThreadRecap",
+  serverGeneratePromptSuggestion: "server.generatePromptSuggestion",
   serverGenerateAutomationIntent: "server.generateAutomationIntent",
   serverUpsertKeybinding: "server.upsertKeybinding",
   serverEditKeybindings: "server.editKeybindings",
@@ -699,6 +704,8 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.cyberSecurityStatus, CyberSecurityStatusInput),
   tagRequestBody(WS_METHODS.cyberSecurityStart, CyberSecurityStartInput),
   tagRequestBody(WS_METHODS.cyberSecuritySetFindingStatus, CyberSecuritySetFindingStatusInput),
+  tagRequestBody(WS_METHODS.learningStatus, LearningInput),
+  tagRequestBody(WS_METHODS.learningPrepare, LearningInput),
   tagRequestBody(WS_METHODS.economyStatus, EconomyStatusInput),
   tagRequestBody(WS_METHODS.economyAgent, EconomyAgentInput),
   tagRequestBody(WS_METHODS.economyUpdate, EconomyUpdateInput),
@@ -748,6 +755,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.serverPrewarmVoice, ServerVoicePrewarmInput),
   tagRequestBody(WS_METHODS.serverTranscribeVoice, ServerVoiceTranscriptionInput),
   tagRequestBody(WS_METHODS.serverGenerateThreadRecap, ServerGenerateThreadRecapInput),
+  tagRequestBody(WS_METHODS.serverGeneratePromptSuggestion, ServerGeneratePromptSuggestionInput),
   tagRequestBody(WS_METHODS.serverGenerateAutomationIntent, ServerGenerateAutomationIntentInput),
   tagRequestBody(WS_METHODS.serverUpsertKeybinding, ServerUpsertKeybindingInput),
   tagRequestBody(WS_METHODS.serverEditKeybindings, ServerEditKeybindingsInput),

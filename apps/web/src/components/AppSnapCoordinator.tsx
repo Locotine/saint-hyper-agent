@@ -3,12 +3,11 @@
 // Layer: Root web coordinator
 // Depends on: Desktop bridge, focused chat context, and existing composer attachment intake.
 
-import { scopeLocalThread, type ScopedThreadId } from "@saint/shared/hostId";
+import { scopeLocalThread, unscopeThread, type ScopedThreadId } from "@saint/shared/hostId";
 import {
   type DesktopAppSnapCapture,
   type DesktopAppSnapShortcut,
   type DesktopBridge,
-  type ThreadId,
 } from "@saint/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef } from "react";
@@ -24,7 +23,7 @@ import {
   resolveAppSnapTarget,
 } from "../appSnap.logic";
 import { attachAppSnapCapture } from "../appSnapAttach";
-import { sourceWithCachedIcon } from "../appSnapIntake";
+import { isAppSnapThreadAvailable, sourceWithCachedIcon } from "../appSnapIntake";
 import {
   type ComposerImageAttachment,
   type PersistedComposerImageAttachment,
@@ -42,7 +41,6 @@ import { playAppSnapCaptureSound } from "../lib/appSnapSound";
 import { isComposerAppSnapCaptureSource } from "../lib/composerImageSource";
 import { resolveRecentThreadSplitActivation } from "../recentViewActivation.logic";
 import { useSplitViewStore } from "../splitViewStore";
-import { useStore } from "../store";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { toastManager } from "./ui/toast";
 
@@ -59,17 +57,6 @@ interface PersistedAppSnapHydrationTarget {
 function captureTimestampMs(capture: DesktopAppSnapCapture): number {
   const parsed = Date.parse(capture.capturedAt);
   return Number.isFinite(parsed) ? parsed : Date.now();
-}
-
-function isThreadAvailable(threadId: ThreadId): boolean {
-  const state = useStore.getState();
-  if (state.sidebarThreadSummaryById[threadId]) return true;
-  if (state.threadShellById?.[threadId]) return true;
-  const draftState = useComposerDraftStore.getState();
-  return Boolean(
-    draftState.draftsByThreadId[scopeLocalThread(threadId)] ||
-    draftState.draftThreadsByThreadId[scopeLocalThread(threadId)],
-  );
 }
 
 function rememberCaptureId(captureIds: Map<string, true>, captureId: string): boolean {
@@ -355,12 +342,12 @@ export function AppSnapCoordinator() {
         captureAtMs,
         lastInteraction: lastInteractionRef.current,
         lastAppSnap: lastAppSnapRef.current,
-        isThreadAvailable,
+        isThreadAvailable: isAppSnapThreadAvailable,
       });
 
       let target: AppSnapThreadTarget;
       if (explicitTarget) {
-        if (!isThreadAvailable(explicitTarget.threadId))
+        if (!isAppSnapThreadAvailable(explicitTarget.threadId))
           throw new Error("The destination task is no longer available.");
         target = explicitTarget;
       } else if (resolvedTarget.kind === "existing") {
@@ -387,7 +374,9 @@ export function AppSnapCoordinator() {
         bridge.acknowledgeCapture(capture.id),
       );
       lastAppSnapRef.current = { ...target, atMs: captureAtMs };
-      if (!explicitTarget) requestComposerFocus(target.threadId);
+      // Composers listen for their own machine's thread id, without the host.
+      if (!explicitTarget)
+        requestComposerFocus(unscopeThread(scopeLocalThread(target.threadId)).threadId);
       if (explicitTarget)
         toastManager.add({
           type: persistenceResult === "unverified" ? "warning" : "success",

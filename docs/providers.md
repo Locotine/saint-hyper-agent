@@ -24,6 +24,40 @@ Saint excludes the previous summary when measuring the available space. It start
 as early as 65% if another turn like the last one would hit the threshold. A long sequence of tool
 calls can still fill the window within a single turn and pause for native compaction.
 
+## Compact when idle
+
+Turn on **Settings → General → Compact when idle** to summarize a large chat while you are away, so
+your next message neither waits for a summary nor sends the whole history again. It is off by
+default because a summary costs tokens and drops detail from the model's view.
+
+Saint compacts a chat once, 15 to 60 minutes after its last turn, when the context is at least half
+full or holds 200,000 tokens. It skips archived and settled chats, subagents, and chats that wait
+for an approval, an answer, or a plan decision. If you send a message meanwhile, Claude Code, Codex,
+and Antigravity stop and your message goes ahead; with OpenCode it waits for the summary.
+
+| Provider    | How it compacts                           |
+| ----------- | ----------------------------------------- |
+| Claude Code | `/compact` in the chat's own session      |
+| Codex       | The app server's native thread compaction |
+| OpenCode    | The server's native session summary       |
+| Antigravity | `/compact` in the chat's own conversation |
+
+## Prompt suggestions
+
+After a turn finishes, the empty composer shows what you might write next. Press **Tab** to insert
+it; nothing is sent until you send it. The request goes to the chat's own provider and account, on
+the machine where the chat runs, and costs a few tokens per turn (about 30,000 input tokens with
+Antigravity, whose CLI always sends its own instructions). Saint asks once per turn, only for turns
+that finished in the last five minutes, not on touch-only devices, and not in a Learn lesson, where
+it would give the answer away. Turn it off in
+**Settings → General → Prompt suggestions**.
+
+## Settings on connected hosts
+
+Background compaction and Compact when idle run on the machine that holds the chat. Saint sends both
+settings to each connected host when it connects and when you change them. The host needs a Saint
+version that knows the setting.
+
 ## Supported providers
 
 | Provider    | What Saint connects to                                       |

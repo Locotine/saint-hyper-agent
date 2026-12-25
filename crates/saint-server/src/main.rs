@@ -107,6 +107,7 @@ async fn main() {
         state.warm_config_caches();
         saint_server::attachment_cleanup::spawn(state.clone());
         saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
+        saint_server::rpc::orchestration::idle_compaction::spawn(state.clone());
         saint_server::rpc::features::spawn_automation_scheduler(state.clone());
         saint_server::rpc::orchestration::startup_recovery::spawn_stuck_thread_watcher(
             state.clone(),
@@ -172,6 +173,13 @@ const OLD_SERVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(15)
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn shutdown_signal(state: AppState) {
+    #[cfg(unix)]
+    let hangup_ignored = {
+        // SAFETY: it only reads the current action into a zeroed one of its own.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        let read = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) };
+        read != 0 || current.sa_sigaction == libc::SIG_IGN
+    };
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -188,6 +196,20 @@ async fn shutdown_signal(state: AppState) {
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+
+    // Closing the terminal the server runs in. `nohup` ignores the signal, and must keep doing so.
+    #[cfg(unix)]
+    let hang_up = async {
+        let kind = tokio::signal::unix::SignalKind::hangup();
+        match tokio::signal::unix::signal(kind).ok().filter(|_| !hangup_ignored) {
+            Some(mut signal) => {
+                signal.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let hang_up = std::future::pending::<()>();
 
     let parent_stdin_eof = async {
         let watch = std::env::var("SAINT_DESKTOP_PARENT_STDIN")
@@ -213,6 +235,7 @@ async fn shutdown_signal(state: AppState) {
 
     tokio::select! {
         _ = ctrl_c => tracing::info!("saint-server received SIGINT"),
+        _ = hang_up => tracing::info!("saint-server received SIGHUP"),
         _ = terminate => tracing::info!("saint-server received SIGTERM"),
         _ = parent_stdin_eof => tracing::info!("saint-server parent stdin closed; shutting down"),
         () = quit.notified() => tracing::info!("the desktop app asked saint-server to quit"),

@@ -9,6 +9,7 @@ import {
   type ServerProviderStatus,
   type ThreadId,
 } from "@saint/contracts";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { Project } from "../../types";
@@ -17,7 +18,7 @@ import {
   isVoiceRecordingCancelledError,
   useVoiceRecorder,
 } from "../../lib/voiceRecorder";
-import { readLocalNativeApi } from "../../nativeApi";
+import { apiFor } from "../../hosts/hostApi";
 import type { RefreshProviderStatusesNow } from "../../hooks/useProviderStatusRefresh";
 import { toastManager } from "../ui/toast";
 import {
@@ -45,6 +46,8 @@ export interface UseComposerVoiceControllerOptions {
   threadId: ThreadId;
   selectedProvider: ProviderKind;
   selectedProviderInstanceId: ProviderInstanceId;
+  /** The machine `voiceProviderInstanceId` is an account on; this computer by default. */
+  voiceHostId?: HostId;
   voiceProviderInstanceId: ProviderInstanceId;
   activeProviderStatus: ServerProviderStatus | null;
   pendingUserInputCount: number;
@@ -90,6 +93,7 @@ export function useComposerVoiceController(
     threadId,
     selectedProvider,
     selectedProviderInstanceId,
+    voiceHostId: voiceHostIdOption,
     voiceProviderInstanceId,
     activeProviderStatus,
     pendingUserInputCount,
@@ -100,6 +104,7 @@ export function useComposerVoiceController(
     onGuardWarning,
   } = options;
   const actionArmDelayMs = actionArmDelayMsProp ?? 0;
+  const voiceHostId = voiceHostIdOption ?? LOCAL_HOST_ID;
   const {
     isRecording: isVoiceRecording,
     isStarting: isVoiceStarting,
@@ -116,6 +121,7 @@ export function useComposerVoiceController(
   const voiceProviderRef = useRef<ProviderKind>(selectedProvider);
   const composerProviderInstanceRef = useRef<ProviderInstanceId>(selectedProviderInstanceId);
   const voiceProviderInstanceRef = useRef<ProviderInstanceId>(voiceProviderInstanceId);
+  const voiceHostRef = useRef<HostId>(voiceHostId);
   const voiceRecordingStartedAtRef = useRef<number | null>(null);
   const failureCopy = {
     ...DEFAULT_FAILURE_COPY,
@@ -128,7 +134,14 @@ export function useComposerVoiceController(
     voiceProviderRef.current = selectedProvider;
     composerProviderInstanceRef.current = selectedProviderInstanceId;
     voiceProviderInstanceRef.current = voiceProviderInstanceId;
-  }, [threadId, selectedProvider, selectedProviderInstanceId, voiceProviderInstanceId]);
+    voiceHostRef.current = voiceHostId;
+  }, [
+    threadId,
+    selectedProvider,
+    selectedProviderInstanceId,
+    voiceProviderInstanceId,
+    voiceHostId,
+  ]);
 
   const voiceRecordingDurationLabel = formatVoiceRecordingDuration(voiceRecordingDurationMs);
   const { canStartVoiceNotes, showVoiceNotesControl } = deriveComposerVoiceState({
@@ -156,6 +169,7 @@ export function useComposerVoiceController(
     selectedProvider,
     selectedProviderInstanceId,
     threadId,
+    voiceHostId,
     voiceProviderInstanceId,
   ]);
 
@@ -236,7 +250,7 @@ export function useComposerVoiceController(
     try {
       await startVoiceRecording();
       voiceRecordingStartedAtRef.current = performance.now();
-      const api = readLocalNativeApi();
+      const api = apiFor(voiceHostId);
       void api?.server
         .prewarmVoice?.({
           provider: "codex",
@@ -265,7 +279,7 @@ export function useComposerVoiceController(
       return Promise.resolve(false);
     }
 
-    const api = readLocalNativeApi();
+    const api = apiFor(voiceHostId);
     if (!api) {
       toastManager.add({
         type: "error",
@@ -282,12 +296,14 @@ export function useComposerVoiceController(
     const requestProvider = selectedProvider;
     const requestProviderInstanceId = selectedProviderInstanceId;
     const requestVoiceProviderInstanceId = voiceProviderInstanceId;
+    const requestVoiceHostId = voiceHostId;
     const isCurrentVoiceRequest = () =>
       voiceTranscriptionRequestIdRef.current === requestId &&
       voiceThreadIdRef.current === requestThreadId &&
       voiceProviderRef.current === requestProvider &&
       composerProviderInstanceRef.current === requestProviderInstanceId &&
-      voiceProviderInstanceRef.current === requestVoiceProviderInstanceId;
+      voiceProviderInstanceRef.current === requestVoiceProviderInstanceId &&
+      voiceHostRef.current === requestVoiceHostId;
 
     // Promise chain instead of async/try-catch-finally: React Compiler does
     // not yet support try/finally, and it would skip optimizing this hook.

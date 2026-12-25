@@ -179,6 +179,7 @@ fn default_server_settings_json() -> Value {
         "enableAssistantStreaming": true,
         "enableProviderUpdateChecks": true,
         "backgroundCompactionEnabled": false,
+        "idleCompactionEnabled": false,
         "keepAwakeMode": "off",
         "lowerProviderProcessPriority": true,
         "defaultThreadEnvMode": "local",
@@ -1136,6 +1137,9 @@ pub async fn handle(
                 ))),
             }
         }
+        "server.generatePromptSuggestion" => {
+            RpcOutcome::Unary(super::prompt_suggestion::generate(&state, &payload).await)
+        }
         "server.generateAutomationIntent" | "server.generateThreadRecap" => {
             RpcOutcome::Unary(super::text_generation::generate(&state, method, &payload).await)
         }
@@ -1323,7 +1327,7 @@ pub async fn handle(
             }))
         }
         "provider.compactThread" => RpcOutcome::Unary(
-            super::project_import::compact_thread(
+            super::orchestration::idle_compaction::by_hand(
                 &state,
                 payload["threadId"].as_str().unwrap_or_default(),
             )

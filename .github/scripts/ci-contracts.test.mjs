@@ -129,6 +129,20 @@ test("native Windows runtime and recovery tests are not replaced with Linux chec
     assert.ok(windows.includes(token), token);
 });
 
+test("Linux remote servers stay on the glibc baseline of the desktop packages", () => {
+  const release = read("../workflows/release-tauri.yml");
+  const servers = release.split("  build_remote_servers:\n")[1].split("  build_tauri:\n")[0];
+  for (const [id, runner] of [
+    ["linux-x64", "ubuntu-22.04"],
+    ["linux-arm64", "ubuntu-22.04-arm"],
+  ])
+    assert.ok(servers.includes(`- id: ${id}\n            runner: ${runner}\n`), id);
+  // Both jobs run the same check, the servers before their upload.
+  assert.equal(release.split("scripts/check-max-glibc.sh").length - 1, 2);
+  assert.ok(servers.indexOf("check-max-glibc.sh") < servers.indexOf("upload-artifact"));
+  assert.ok(servers.includes("if: startsWith(matrix.id, 'linux-')"));
+});
+
 test("measured critical-path distribution stays three-way and skips redundant apt provisioning", () => {
   for (const shard of ["1/3", "2/3", "3/3"])
     assert.ok(workflow.includes(`shard: ${shard}`), `browser ${shard}`);

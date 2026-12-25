@@ -4,19 +4,25 @@
 // Layer: Desktop Remote SSH subsystem.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const ASKPASS_PORT_ENV: &str = "SAINT_SSH_ASKPASS_PORT";
 pub const ASKPASS_TOKEN_ENV: &str = "SAINT_SSH_ASKPASS_TOKEN";
 pub const PASSPHRASES_FILE_NAME: &str = "remote-ssh-passphrases.json";
+/// How long a prompt stays on screen without an answer.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+/// How often a waiting prompt checks whether it is on screen now.
+const PROMPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// The coordinator always answers, but only after the prompts of other hosts before this one.
+const HELPER_READ_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,7 +96,7 @@ pub(crate) fn request_passphrase_from_coordinator(
     prompt: &str,
 ) -> std::io::Result<Option<String>> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(200)));
+    let _ = stream.set_read_timeout(Some(HELPER_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let sanitized_prompt = prompt.replace(['\r', '\n'], " ");
     write!(stream, "{token}\n{sanitized_prompt}\n")?;
@@ -124,7 +130,9 @@ pub struct SshPassphraseCoordinator {
     store_path: PathBuf,
     remembered: Mutex<HashMap<String, String>>,
     session_cache: Mutex<HashMap<String, String>>,
-    pending: Mutex<Option<PendingPassphraseRequest>>,
+    /// The first one is on screen; the others follow in turn.
+    pending: Mutex<VecDeque<PendingPassphraseRequest>>,
+    prompt_timeout: Duration,
 }
 
 impl SshPassphraseCoordinator {
@@ -135,7 +143,8 @@ impl SshPassphraseCoordinator {
             store_path,
             remembered: Mutex::new(remembered),
             session_cache: Mutex::new(HashMap::new()),
-            pending: Mutex::new(None),
+            pending: Mutex::new(VecDeque::new()),
+            prompt_timeout: PROMPT_TIMEOUT,
         }
     }
 
@@ -176,15 +185,15 @@ impl SshPassphraseCoordinator {
         self.pending
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|req| req.prompt.clone()))
+            .and_then(|queue| queue.front().map(|req| req.prompt.clone()))
     }
 
+    /// Also true while the prompt waits behind one of another host: `ssh` waits either way.
     pub fn has_pending_prompt_for(&self, host: &str) -> bool {
         self.pending
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|req| req.prompt.host == host))
-            .unwrap_or(false)
+            .is_some_and(|queue| queue.iter().any(|req| req.prompt.host == host))
     }
 
     pub fn has_remembered_passphrase(&self, host: &str) -> bool {
@@ -249,42 +258,32 @@ impl SshPassphraseCoordinator {
     }
 
     pub fn cancel_for_host(&self, host: &str) -> bool {
-        let removed = self.pending.lock().ok().and_then(|mut guard| {
-            if guard.as_ref().is_some_and(|req| req.prompt.host == host) {
-                guard.take()
-            } else {
-                None
+        let Ok(mut queue) = self.pending.lock() else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|req| {
+            let keep = req.prompt.host != host;
+            if !keep {
+                let _ = req.tx.send(PassphraseReply::Cancel);
             }
+            keep
         });
-        if let Some(req) = removed {
-            let _ = req.tx.send(PassphraseReply::Cancel);
-            true
-        } else {
-            false
-        }
+        queue.len() != before
     }
 
-    pub fn submit(
-        &self,
-        submission: DesktopRemoteSshPassphraseSubmission,
-    ) -> Result<bool, String> {
-        let removed = self
+    pub fn submit(&self, submission: DesktopRemoteSshPassphraseSubmission) -> Result<bool, String> {
+        let mut queue = self
             .pending
             .lock()
-            .map_err(|_| "Passphrase prompt lock poisoned".to_string())?
-            .take();
-        let Some(req) = removed else {
+            .map_err(|_| "Passphrase prompt lock poisoned".to_string())?;
+        let Some(answered) = queue
+            .iter()
+            .find(|req| req.prompt.request_id == submission.request_id)
+            .map(|req| req.prompt.clone())
+        else {
             return Ok(false);
         };
-        if req.prompt.request_id != submission.request_id {
-            // Put it back if the request_id did not match.
-            if let Ok(mut guard) = self.pending.lock() {
-                if guard.is_none() {
-                    *guard = Some(req);
-                }
-            }
-            return Ok(false);
-        }
         let reply = if submission.canceled {
             PassphraseReply::Cancel
         } else if let Some(passphrase) = submission.passphrase {
@@ -295,8 +294,48 @@ impl SshPassphraseCoordinator {
         } else {
             PassphraseReply::Cancel
         };
-        let _ = req.tx.send(reply);
+        // Two connections to one host ask for the same key: one answer serves both.
+        queue.retain(|req| {
+            let same_question =
+                req.prompt.host == answered.host && req.prompt.prompt == answered.prompt;
+            if same_question {
+                let _ = req.tx.send(reply.clone());
+            }
+            !same_question
+        });
         Ok(true)
+    }
+
+    /// Waits for the answer to a queued prompt. Its time starts when it is on screen. A prompt
+    /// still behind others is given up when `stop` says that its `ssh` has ended.
+    fn wait_for_reply(
+        &self,
+        request_id: &str,
+        rx: &mpsc::Receiver<PassphraseReply>,
+        stop: &AtomicBool,
+    ) -> PassphraseReply {
+        let mut shown_at: Option<Instant> = None;
+        loop {
+            match rx.recv_timeout(PROMPT_POLL_INTERVAL) {
+                Ok(reply) => return reply,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return PassphraseReply::Cancel,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if shown_at.is_none()
+                && self
+                    .pending_prompt()
+                    .is_some_and(|prompt| prompt.request_id == request_id)
+            {
+                shown_at = Some(Instant::now());
+            }
+            let give_up = match shown_at {
+                Some(at) => at.elapsed() >= self.prompt_timeout,
+                None => stop.load(Ordering::Relaxed),
+            };
+            if give_up {
+                return PassphraseReply::Cancel;
+            }
+        }
     }
 
     /// Starts an ephemeral loopback askpass listener for one SSH command invocation.
@@ -334,6 +373,7 @@ impl SshPassphraseCoordinator {
                             &used_cached_thread,
                             &prompted_user_thread,
                             &on_state_change,
+                            &stop_thread,
                         );
                         if let Ok(stream) = closing {
                             close_after_answer(stream);
@@ -367,6 +407,7 @@ impl SshPassphraseCoordinator {
         used_cached: &AtomicBool,
         prompted_user: &AtomicBool,
         on_state_change: &Arc<dyn Fn() + Send + Sync>,
+        stop: &AtomicBool,
     ) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -426,27 +467,24 @@ impl SshPassphraseCoordinator {
             },
             error,
         };
-        if let Ok(mut guard) = coordinator.pending.lock() {
-            if let Some(prev) = guard.take() {
-                let _ = prev.tx.send(PassphraseReply::Cancel);
-            }
-            *guard = Some(PendingPassphraseRequest { prompt, tx });
+        if let Ok(mut queue) = coordinator.pending.lock() {
+            queue.push_back(PendingPassphraseRequest { prompt, tx });
         }
         on_state_change();
 
-        let reply = rx
-            .recv_timeout(Duration::from_secs(180))
-            .unwrap_or(PassphraseReply::Cancel);
+        let mut reply = coordinator.wait_for_reply(&request_id, &rx, stop);
 
-        // Ensure pending slot is cleared if it timed out.
-        if let Ok(mut guard) = coordinator.pending.lock() {
-            if guard
-                .as_ref()
-                .is_some_and(|req| req.prompt.request_id == request_id)
-            {
-                guard.take();
-                on_state_change();
-            }
+        // Without an answer the prompt is still queued: remove it, so the next one shows.
+        let expired = coordinator.pending.lock().is_ok_and(|mut queue| {
+            let before = queue.len();
+            queue.retain(|req| req.prompt.request_id != request_id);
+            queue.len() != before
+        });
+        if expired {
+            on_state_change();
+        } else if let Ok(late) = rx.try_recv() {
+            // Answered in the moment it timed out.
+            reply = late;
         }
 
         match reply {
@@ -643,5 +681,138 @@ mod tests {
 
         drop(session2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const KEY_PROMPT: &str = "Enter passphrase for key '/home/u/.ssh/id_ed25519':";
+
+    /// A coordinator in a scratch folder, removed with the returned guard.
+    fn scratch_coordinator(
+        prompt_timeout: Duration,
+    ) -> (ScratchDir, Arc<SshPassphraseCoordinator>) {
+        let dir = std::env::temp_dir().join(format!("saint-askpass-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut coord = SshPassphraseCoordinator::new(&dir);
+        coord.prompt_timeout = prompt_timeout;
+        (ScratchDir(dir), Arc::new(coord))
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ask(session: &AskpassSession) -> std::thread::JoinHandle<Option<String>> {
+        let (port, token) = (session.port(), session.token().to_string());
+        std::thread::spawn(move || {
+            request_passphrase_from_coordinator(port, &token, KEY_PROMPT).expect("askpass client")
+        })
+    }
+
+    fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn shown_host(coord: &SshPassphraseCoordinator) -> Option<String> {
+        coord.pending_prompt().map(|prompt| prompt.host)
+    }
+
+    fn answer(coord: &SshPassphraseCoordinator, passphrase: Option<&str>) {
+        let prompt = coord.pending_prompt().expect("a prompt on screen");
+        let submitted = coord.submit(DesktopRemoteSshPassphraseSubmission {
+            request_id: prompt.request_id,
+            passphrase: passphrase.map(str::to_string),
+            remember: false,
+            canceled: passphrase.is_none(),
+        });
+        assert_eq!(submitted, Ok(true));
+    }
+
+    #[test]
+    fn prompts_of_several_hosts_wait_for_each_other() {
+        let (_dir, coord) = scratch_coordinator(PROMPT_TIMEOUT);
+        let start = |host| coord.start_session(host, Arc::new(|| {})).unwrap();
+        let (one, two, three) = (start("one"), start("two"), start("three"));
+
+        let asked_one = ask(&one);
+        wait_until("one shows", || shown_host(&coord).as_deref() == Some("one"));
+        let asked_two = ask(&two);
+        wait_until("two waits", || coord.has_pending_prompt_for("two"));
+        let asked_three = ask(&three);
+        wait_until("three waits", || coord.has_pending_prompt_for("three"));
+        assert_eq!(shown_host(&coord).as_deref(), Some("one"));
+
+        answer(&coord, Some("pass-one"));
+        assert_eq!(asked_one.join().unwrap().as_deref(), Some("pass-one"));
+        assert_eq!(shown_host(&coord).as_deref(), Some("two"));
+        // Cancelling one host must not touch the next.
+        answer(&coord, None);
+        assert_eq!(asked_two.join().unwrap(), None);
+        assert_eq!(shown_host(&coord).as_deref(), Some("three"));
+        answer(&coord, Some("pass-three"));
+        assert_eq!(asked_three.join().unwrap().as_deref(), Some("pass-three"));
+        assert!(coord.pending_prompt().is_none());
+    }
+
+    #[test]
+    fn a_waiting_prompt_gets_its_full_time_after_the_one_before_expires() {
+        let (_dir, coord) = scratch_coordinator(Duration::from_millis(600));
+        let notified = Arc::new(AtomicBool::new(false));
+        let on_change = Arc::clone(&notified);
+        let one = coord
+            .start_session(
+                "one",
+                Arc::new(move || on_change.store(true, Ordering::SeqCst)),
+            )
+            .unwrap();
+        let two = coord.start_session("two", Arc::new(|| {})).unwrap();
+
+        let asked_one = ask(&one);
+        wait_until("one shows", || shown_host(&coord).as_deref() == Some("one"));
+        let asked_two = ask(&two);
+        wait_until("two waits", || coord.has_pending_prompt_for("two"));
+        notified.store(false, Ordering::SeqCst);
+
+        assert_eq!(asked_one.join().unwrap(), None);
+        assert!(
+            notified.load(Ordering::SeqCst),
+            "the window must show the next"
+        );
+        // Longer than the time already spent waiting would leave of its own 600 ms.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(shown_host(&coord).as_deref(), Some("two"));
+        answer(&coord, Some("pass-two"));
+        assert_eq!(asked_two.join().unwrap().as_deref(), Some("pass-two"));
+    }
+
+    #[test]
+    fn one_answer_serves_both_connections_to_a_host_and_ended_ssh_leaves_the_queue() {
+        let (_dir, coord) = scratch_coordinator(PROMPT_TIMEOUT);
+        let start = |host| coord.start_session(host, Arc::new(|| {})).unwrap();
+        let (first, second, other) = (start("box"), start("box"), start("other"));
+        let queued = || coord.pending.lock().unwrap().len();
+
+        let asked_first = ask(&first);
+        wait_until("first shows", || queued() == 1);
+        let asked_other = ask(&other);
+        wait_until("other waits", || queued() == 2);
+        let asked_second = ask(&second);
+        wait_until("second waits", || queued() == 3);
+
+        // The `ssh` of the waiting host ends: its session must not wait for the shown prompt.
+        drop(other);
+        assert_eq!(asked_other.join().unwrap(), None);
+        assert_eq!(queued(), 2);
+
+        answer(&coord, Some("shared"));
+        assert_eq!(asked_first.join().unwrap().as_deref(), Some("shared"));
+        assert_eq!(asked_second.join().unwrap().as_deref(), Some("shared"));
+        assert_eq!(queued(), 0);
     }
 }

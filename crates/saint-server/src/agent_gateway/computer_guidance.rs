@@ -11,7 +11,7 @@ pub(super) const CHAPTERS: &[(&str, &str, &str)] = &[
     (
         "linux",
         "what works on Linux, and how the user stops an agent",
-        "Looking at the desktop depends on the display server and accessibility support. Clicking and typing in desktop apps, menus, launching apps and moving windows are not available. Browser changes need a plain X11 session, where Saint listens for Escape: Escape stops the agent at once. Under Wayland or XWayland, or without the desktop app, browser changes refuse with input_monitor_unavailable; reading a browser still works. A missing driver capability returns linux_browser_cleanup_unavailable. Visible browser windows and the user's own profile are unavailable, even with consent; do not retry through a shell.",
+        "Looking at the desktop depends on the display server and accessibility support. Under Wayland, windows come from the accessibility service: an app that offers none is not listed, positions may be unknown, and most desktops capture only the whole screen (computer_get_state({include_screenshot:true})), not one window. Clicking and typing in desktop apps, menus, launching apps and moving windows are not available. Browser changes need a plain X11 session, where Saint listens for Escape: Escape stops the agent at once. Under Wayland or XWayland, or without the desktop app, browser changes refuse with input_monitor_unavailable; reading a browser still works. A missing driver capability returns linux_browser_cleanup_unavailable. Visible browser windows and the user's own profile are unavailable, even with consent; do not retry through a shell.",
     ),
     (
         "recovery",

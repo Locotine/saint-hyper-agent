@@ -96,18 +96,8 @@ fn accepts_encoding(header_val: &str, token: &str) -> bool {
 }
 
 pub fn resolve_contained_path(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
-    if relative.is_empty() || relative.contains('\0') {
-        return Err("Invalid path.");
-    }
+    refuse_uncontained(relative)?;
     let rel_path = Path::new(relative);
-    if rel_path.is_absolute() {
-        return Err("Absolute path is not allowed.");
-    }
-    for comp in rel_path.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return Err("Path traversal is not allowed.");
-        }
-    }
     let canonical_root =
         std::fs::canonicalize(root).map_err(|_| "Workspace root does not exist.")?;
     let candidate = canonical_root.join(rel_path);
@@ -132,6 +122,35 @@ pub fn resolve_contained_path(root: &Path, relative: &str) -> Result<PathBuf, &'
         }
         Ok(candidate)
     }
+}
+
+/// The entry `relative` itself, as [`resolve_contained_path`] finds the folder it is in. A link is
+/// not followed, so an action on it does not reach what it points to.
+pub fn resolve_contained_entry(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
+    refuse_uncontained(relative)?;
+    let path = Path::new(relative);
+    let name = path.file_name().ok_or("Invalid path.")?;
+    let folder = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => resolve_contained_path(root, &parent.to_string_lossy())?,
+        None => std::fs::canonicalize(root).map_err(|_| "Workspace root does not exist.")?,
+    };
+    Ok(folder.join(name))
+}
+
+/// Refuses a path that is empty, absolute or goes up.
+fn refuse_uncontained(relative: &str) -> Result<(), &'static str> {
+    if relative.is_empty() || relative.contains('\0') {
+        return Err("Invalid path.");
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        return Err("Absolute path is not allowed.");
+    }
+    let goes_up = |part| matches!(part, std::path::Component::ParentDir);
+    if path.components().any(goes_up) {
+        return Err("Path traversal is not allowed.");
+    }
+    Ok(())
 }
 
 pub fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {

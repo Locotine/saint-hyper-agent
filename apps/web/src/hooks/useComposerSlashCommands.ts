@@ -418,6 +418,8 @@ export function useComposerSlashCommands(input: {
           threadId: activeThread.id,
           newTitle: args,
           unchangedTitles: [],
+          hostApi: chatHost.api(),
+          hostId: chatHost.hostId,
           createIfMissing: isLocalDraftThread
             ? buildDraftThreadRenameCreateInput(activeThread)
             : undefined,

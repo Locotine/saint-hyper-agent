@@ -35,6 +35,7 @@ pub mod http_native;
 pub mod keybindings;
 pub mod idle_exit;
 mod keep_awake;
+mod learning;
 pub mod orchestration_routes;
 pub mod path_env;
 pub mod pr_auto_fix;

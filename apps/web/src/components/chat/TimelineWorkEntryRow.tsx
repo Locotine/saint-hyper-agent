@@ -18,6 +18,7 @@ import {
 } from "react";
 
 import { basenameOfPath } from "~/file-icons";
+import { useHostId } from "~/hosts/hostScope";
 import type { TimestampFormat } from "../../appSettings";
 import { formatTimestamp } from "../../timestampFormat";
 import {
@@ -699,6 +700,7 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
   // File-read rows open the referenced file in the in-app viewer when the
   // hosting surface provides an opener (right-dock file pane / editor pane).
   const opener = useWorkspaceFileOpener();
+  const hostId = useHostId();
   // Per-file +N/-M parsed from this tool call's own patch, used as a fallback when
   // the turn-diff summary isn't in scope (e.g. standalone work rows) so every
   // "Edited <file>" row can still show diff stats.
@@ -817,7 +819,7 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
       (workEntry.liveActivity && !canOpenReadFile),
     );
   const openReadFile = readFilePath
-    ? () => openWorkspaceFileReference(opener, readFilePath)
+    ? () => openWorkspaceFileReference(opener, readFilePath, hostId)
     : undefined;
   const prefetchReadFile =
     readFilePath && opener?.prefetchFile ? () => opener.prefetchFile?.(readFilePath) : undefined;

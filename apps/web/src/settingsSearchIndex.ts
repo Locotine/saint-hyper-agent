@@ -407,6 +407,24 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
       "Choose what Enter does while a voice note is recording: stop and transcribe into the composer, or stop and send the message. voice dictation microphone transcribe",
   },
   {
+    id: "behavior:background-compaction",
+    section: "behavior",
+    title: "Background compaction",
+    keywords: "Prepare a summary while the agent works. context window compact tokens",
+  },
+  {
+    id: "behavior:idle-compaction",
+    section: "behavior",
+    title: "Compact when idle",
+    keywords: "Summarize a large chat that rested for 15 minutes. context window compaction tokens",
+  },
+  {
+    id: "behavior:prompt-suggestions",
+    section: "behavior",
+    title: "Prompt suggestions",
+    keywords: "Suggest the next message in the composer, accepted with Tab. autocomplete predict",
+  },
+  {
     id: "behavior:assistant-output",
     section: "behavior",
     title: "Assistant output",

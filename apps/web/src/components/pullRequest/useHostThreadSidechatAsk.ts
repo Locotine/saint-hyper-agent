@@ -6,24 +6,26 @@
 // Exports: useHostThreadSidechatAsk
 
 import type { ThreadId } from "@saint/contracts";
+import type { HostId } from "@saint/shared/hostId";
 import { useState } from "react";
 
 import { createGitHubItemContextDraft } from "~/components/chat/environment/environmentPullRequest.logic";
 import { scheduleDeferredChatMount } from "~/components/chat/deferredChatMount";
 import { toastManager } from "~/components/ui/toast";
 import { requestComposerFocus } from "~/composerFocusRequestStore";
+import { useHostHandle } from "~/hosts/hostScope";
 import { addChatPullRequestContext } from "~/lib/chatReferences";
 import { waitForSidechatCreator } from "~/lib/sidechatCreatorRegistry";
 import { selectRightDockState, useRightDockStore } from "~/rightDockStore";
 import { resolveActivePane } from "~/rightDockStore.logic";
-import { useStore } from "~/store";
 import { createSidechatSummariesForSourceSelector } from "~/storeSelectors";
 import type { GitHubItemAgentTarget } from "./githubItemAgentContext";
 
-function seedAndFocus(threadId: ThreadId, target: GitHubItemAgentTarget): void {
+function seedAndFocus(threadId: ThreadId, target: GitHubItemAgentTarget, hostId: HostId): void {
   addChatPullRequestContext(
     threadId,
     createGitHubItemContextDraft(target.source, { checkedOut: false }),
+    hostId,
   );
   // The pane's composer mounts after the dock switches tabs; focus it then.
   scheduleDeferredChatMount(window, () => requestComposerFocus(threadId));
@@ -31,16 +33,17 @@ function seedAndFocus(threadId: ThreadId, target: GitHubItemAgentTarget): void {
 
 export function useHostThreadSidechatAsk(hostThreadId: ThreadId | null) {
   const [pending, setPending] = useState(false);
+  const chatHost = useHostHandle();
   if (hostThreadId === null) return { ask: undefined, pending: false };
 
   const ask = (target: GitHubItemAgentTarget) => {
     if (pending) return;
-    const live = createSidechatSummariesForSourceSelector(hostThreadId)(useStore.getState()).find(
-      (thread) => !thread.sidechatExpiredAt,
-    );
+    const live = createSidechatSummariesForSourceSelector(hostThreadId)(
+      chatHost.store.getState(),
+    ).find((thread) => !thread.sidechatExpiredAt);
     if (live) {
       useRightDockStore.getState().openPane(hostThreadId, { kind: "sidechat", threadId: live.id });
-      seedAndFocus(live.id, target);
+      seedAndFocus(live.id, target, chatHost.hostId);
       return;
     }
     setPending(true);
@@ -59,7 +62,9 @@ export function useHostThreadSidechatAsk(hostThreadId: ThreadId | null) {
           const pane = resolveActivePane(
             selectRightDockState(hostThreadId)(useRightDockStore.getState()),
           );
-          if (pane?.kind === "sidechat" && pane.threadId) seedAndFocus(pane.threadId, target);
+          if (pane?.kind === "sidechat" && pane.threadId) {
+            seedAndFocus(pane.threadId, target, chatHost.hostId);
+          }
         });
       })
       .catch((error: unknown) => {

@@ -1,4 +1,5 @@
 import type { GitStatusResult } from "@saint/contracts";
+import { LOCAL_HOST_ID, sshHostId } from "@saint/shared/hostId";
 import { assert, describe, it } from "vitest";
 import {
   buildGitActionProgressStages,
@@ -15,6 +16,7 @@ import {
   resolveCreatePrExecution,
   resolveCommitDialogActions,
   resolveDefaultCreateBranchName,
+  resolveGitTextGeneration,
   resolveLiveThreadBranchUpdate,
   resolvePromotedPullPresentation,
   resolvePullActionAvailability,
@@ -1494,5 +1496,23 @@ describe("shouldOfferCreateBranchPrompt", () => {
         createBranchFlowCompleted: false,
       }),
     );
+  });
+});
+
+describe("resolveGitTextGeneration", () => {
+  const settings = {
+    codexHomePath: "/home/me/.codex",
+    textGenerationModel: "gpt-5",
+    textGenerationProvider: "codex" as const,
+    textGenerationProviderInstanceId: "codex_work",
+  };
+
+  it("sends this computer's writer settings to this computer only", () => {
+    assert.deepEqual(resolveGitTextGeneration(LOCAL_HOST_ID, settings), {
+      codexHomePath: "/home/me/.codex",
+      model: "gpt-5",
+      modelSelection: { provider: "codex", instanceId: "codex_work", model: "gpt-5" },
+    });
+    assert.deepEqual(resolveGitTextGeneration(sshHostId("a1b2c3d4"), settings), {});
   });
 });

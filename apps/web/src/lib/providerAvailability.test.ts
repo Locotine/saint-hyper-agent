@@ -13,6 +13,7 @@ import {
   resolveProviderSendAvailability,
   resolveProviderSendAvailabilityWithRefresh,
   resolveUnsentComposerProvider,
+  resolveVoiceTranscriptionHost,
   resolveVoiceTranscriptionTarget,
 } from "./providerAvailability";
 import { resolveAvailableHandoffTargets } from "./threadHandoff";
@@ -773,5 +774,30 @@ describe("resolveProviderInstancesForHost", () => {
         hiddenProviders: [],
       }),
     ).toBe("claudeAgent");
+  });
+});
+
+describe("resolveVoiceTranscriptionHost", () => {
+  const host = sshHostId("a1b2c3d4");
+  const target = (instanceId: string, voiceTranscriptionAvailable: boolean) => ({
+    instanceId,
+    status: { ...READY_STATUS, provider: "codex", instanceId, voiceTranscriptionAvailable },
+  });
+
+  it("takes the account and the machine together", () => {
+    const local = target("codex", true);
+    const remote = target("codex_server", true);
+    expect(
+      resolveVoiceTranscriptionHost({
+        chatHostId: host,
+        localTarget: local,
+        chatHostTarget: remote,
+      }),
+    ).toEqual({ hostId: LOCAL_HOST_ID, target: local });
+    for (const localTarget of [null, target("codex", false)]) {
+      expect(
+        resolveVoiceTranscriptionHost({ chatHostId: host, localTarget, chatHostTarget: remote }),
+      ).toEqual({ hostId: host, target: remote });
+    }
   });
 });

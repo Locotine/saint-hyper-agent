@@ -58,7 +58,9 @@ import {
   useDesktopTopBarWindowControlsGutterClassName,
 } from "~/hooks/useDesktopTopBarGutter";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
-import { useIsMobile } from "~/hooks/useMediaQuery";
+import { useHostAutomationsByThread } from "~/hooks/useHostAutomations";
+import { useIsMobile, useMediaQuery } from "~/hooks/useMediaQuery";
+import { usePromptSuggestion } from "~/hooks/usePromptSuggestion";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
 import { useRepoDiffTotals } from "~/hooks/useRepoDiffTotals";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -83,7 +85,7 @@ import {
   FolderIcon,
 } from "~/lib/icons";
 import { getLocalFolderBrowseRootPath } from "~/lib/localFolderMentions";
-import { findProviderStatus, resolveVoiceTranscriptionTarget } from "~/lib/providerAvailability";
+import { findProviderStatus } from "~/lib/providerAvailability";
 import { resolveProviderInstanceLabel } from "~/lib/providerInstancePresentation";
 import { holdQueuedComposerTurnsForStop } from "~/lib/queuedComposerDrain";
 import { resolveAuxiliaryTextGenerationSelection } from "~/lib/textGenerationCapabilities";
@@ -491,6 +493,7 @@ import { useComposerDiscovery } from "./chat/useComposerDiscovery";
 import { useComposerReferences } from "./chat/useComposerReferences";
 import { useComposerSingleRow } from "./chat/useComposerSingleRow";
 import { useComposerVoiceController } from "./chat/useComposerVoiceController";
+import { useVoiceTranscriptionHost } from "./chat/useVoiceTranscriptionHost";
 import { useThreadErrorToast } from "./chat/useThreadErrorToast";
 import { useTranscriptAssistantSelectionAction } from "./chat/useTranscriptAssistantSelectionAction";
 import {
@@ -2809,18 +2812,15 @@ export default function ChatView({
     dismissedProviderHealthBannerKeys.includes(activeProviderHealthBannerDismissalKey)
       ? null
       : activeProviderStatus;
-  const voiceProviderTarget = useMemo(
-    () =>
-      resolveVoiceTranscriptionTarget({
-        statuses: providerStatuses,
-        providerInstances,
-        selectedProvider,
-        selectedProviderInstanceId,
-      }),
-    [providerInstances, providerStatuses, selectedProvider, selectedProviderInstanceId],
-  );
-  const voiceProviderStatus = voiceProviderTarget?.status ?? null;
+  const voice = useVoiceTranscriptionHost({
+    chatHostId: chatHost.hostId,
+    providerStatuses,
+    providerInstances,
+    selectedProvider,
+    selectedProviderInstanceId,
+  });
   const refreshProviderStatuses = useRefreshProviderStatusesNow(chatHost.hostId);
+  const hostAutomationsByThread = useHostAutomationsByThread(chatHost.hostId);
   const activeProjectCwd = activeProject?.cwd ?? null;
   const activeThreadWorktreePath = isGroupContainer ? null : (activeThread?.worktreePath ?? null);
   const hasNativeUserMessages = useMemo(
@@ -3268,11 +3268,12 @@ export default function ChatView({
     threadId,
     selectedProvider,
     selectedProviderInstanceId,
-    voiceProviderInstanceId: voiceProviderTarget?.instanceId ?? "codex",
-    activeProviderStatus: voiceProviderStatus,
+    voiceHostId: voice.hostId,
+    voiceProviderInstanceId: voice.target?.instanceId ?? "codex",
+    activeProviderStatus: voice.target?.status ?? null,
     pendingUserInputCount: pendingUserInputs.length,
     onTranscriptReady: appendVoiceTranscriptToComposer,
-    refreshVoiceStatus: refreshProviderStatuses,
+    refreshVoiceStatus: voice.refreshStatus,
     actionArmDelayMs: VOICE_RECORDER_ACTION_ARM_DELAY_MS,
     failureCopy: {
       transcriptionFailedTitle: "Couldn't transcribe voice note",
@@ -3495,7 +3496,8 @@ export default function ChatView({
     cwd: threadWorkspaceCwd,
     enabled: environmentPanelVisible,
     latestTurnSettled,
-    codexHomePath: settings.codexHomePath || null,
+    // This computer's Codex home means nothing on another host, which rejects it.
+    codexHomePath: isRemoteHost ? null : settings.codexHomePath || null,
     providerOptions: providerOptionsForDispatch ?? null,
     textGenerationModelSelection: resolveAuxiliaryTextGenerationSelection({
       provider: selectedProvider,
@@ -5539,6 +5541,24 @@ export default function ChatView({
     void lateComposerSendHandlersRef.current?.send();
   }, [composerAutoSendRequest]);
 
+  // Tab accepts it, so a device without one is not asked for.
+  const hasTouchOnly = useMediaQuery({ pointer: "coarse" });
+  const promptSuggestion = usePromptSuggestion({
+    threadId,
+    turn: activeLatestTurn,
+    enabled:
+      settings.enablePromptSuggestions &&
+      !hasTouchOnly &&
+      latestTurnSettled &&
+      !hasLiveTurn &&
+      !isComposerApprovalState &&
+      pendingUserInputs.length === 0 &&
+      !showPlanFollowUpPrompt &&
+      !activeThread?.parentThreadId &&
+      !standaloneSidechatContext &&
+      queuedComposerTurns.length === 0 &&
+      !composerSendState.hasSendableContent,
+  });
   const {
     onSelectComposerItem,
     onComposerMenuItemHighlighted,
@@ -5595,6 +5615,7 @@ export default function ChatView({
     isComposerApprovalState,
     pendingUserInputs,
     composerDraft,
+    promptSuggestion,
   });
   const onExpandTimelineImage = useCallback(
     (preview: ExpandedImagePreview) => {
@@ -6347,9 +6368,10 @@ export default function ChatView({
     </div>
   ) : null;
 
-  const threadAutomationItems = automationsForThread(
-    automationData.definitions,
-    activeThread.id,
+  const threadAutomationItems = (
+    isRemoteHost
+      ? (hostAutomationsByThread?.get(activeThread.id) ?? [])
+      : automationsForThread(automationData.definitions, activeThread.id)
   ).map((definition) => ({ definition }));
 
   // Read from the two inputs it uses, not from the thread object, so the list keeps its
@@ -6932,7 +6954,9 @@ export default function ChatView({
                               ? "Ask for follow-up changes"
                               : standaloneSidechatContext
                                 ? `Ask about this ${standaloneSidechatItemNoun}`
-                                : "Do anything in Saint"
+                                : promptSuggestion
+                                  ? `${promptSuggestion} (Tab)`
+                                  : "Do anything in Saint"
                   }
                   disabled={isComposerEditorDisabled}
                   singleLine={composerSingleRow}

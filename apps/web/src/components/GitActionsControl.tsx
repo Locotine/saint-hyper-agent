@@ -5,14 +5,12 @@
 
 import { apiFor, useHostId } from "~/hosts/hostScope";
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
-import { DEFAULT_GIT_TEXT_GENERATION_MODEL } from "@saint/contracts";
 import type {
   GitActionProgressEvent,
   GitActionProgressPhase,
   GitRunStackedActionResult,
   GitStackedAction,
   GitStatusResult,
-  ModelSelection,
   ThreadId,
 } from "@saint/contracts";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -38,6 +36,7 @@ import {
   resolveCreatePrBaseBranch,
   resolveCreatePrDialogRuntimeStatus,
   resolveCreatePrExecution,
+  resolveGitTextGeneration,
   resolveQuickAction,
   resolvePullActionAvailability,
   resolvePromotedPullPresentation,
@@ -278,18 +277,9 @@ export default function GitActionsControl({
         : undefined,
     [hostId, settings],
   );
-  const gitTextGenerationModelSelection = useMemo(
-    (): ModelSelection => ({
-      provider: settings.textGenerationProvider ?? "codex",
-      instanceId:
-        settings.textGenerationProviderInstanceId ?? settings.textGenerationProvider ?? "codex",
-      model: settings.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL,
-    }),
-    [
-      settings.textGenerationModel,
-      settings.textGenerationProvider,
-      settings.textGenerationProviderInstanceId,
-    ],
+  const gitTextGeneration = useMemo(
+    () => resolveGitTextGeneration(hostId, settings),
+    [hostId, settings],
   );
   // Shell-only slice: the full derived Thread gets a new reference on every
   // streamed delta, which re-rendered this always-mounted control per token.
@@ -371,9 +361,7 @@ export default function GitActionsControl({
       hostId,
       cwd: gitCwd,
       queryClient,
-      codexHomePath: settings.codexHomePath || null,
-      model: settings.textGenerationModel ?? null,
-      modelSelection: gitTextGenerationModelSelection,
+      ...gitTextGeneration,
       ...(providerOptions ? { providerOptions } : {}),
     }),
   );
@@ -406,7 +394,7 @@ export default function GitActionsControl({
         lastKnownPr: pr,
       });
     },
-    [activeThreadId],
+    [activeThreadId, hostId],
   );
 
   const isRunStackedActionRunning =
@@ -557,7 +545,7 @@ export default function GitActionsControl({
     };
 
     return api.git.onActionProgress(applyProgressEvent);
-  }, [gitCwd, updateActiveProgressToast]);
+  }, [gitCwd, hostId, updateActiveProgressToast]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -599,7 +587,7 @@ export default function GitActionsControl({
         data: threadToastData,
       });
     });
-  }, [gitStatusForActions, threadToastData]);
+  }, [gitStatusForActions, hostId, threadToastData]);
 
   // Single entry point for every "Create PR" surface: opens the PR dialog when a
   // PR can be created, opens the existing PR when one is already open, and
@@ -682,7 +670,7 @@ export default function GitActionsControl({
         });
       }
     },
-    [gitCwd, threadToastData],
+    [gitCwd, hostId, threadToastData],
   );
 
   const runSyncWithRemote = useCallback(() => {
@@ -1288,6 +1276,7 @@ export default function GitActionsControl({
       }
     },
     [
+      hostId,
       activeThread?.worktreePath,
       activeThreadId,
       gitCwd,

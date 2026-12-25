@@ -3,9 +3,14 @@ import type {
   GitRunStackedActionResult,
   GitStackedAction,
   GitStatusResult,
+  ModelSelection,
   ThreadId,
 } from "@saint/contracts";
+import { DEFAULT_GIT_TEXT_GENERATION_MODEL } from "@saint/contracts";
 import { isTemporaryWorktreeBranch, resolveUniqueSaintBranchName } from "@saint/shared/git";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
+
+import type { AppSettings } from "~/appSettings";
 
 export type GitActionIconName = "commit" | "push" | "pr";
 
@@ -28,6 +33,33 @@ export function buildGitActionFailureToast(input: {
     data: {
       ...(input.threadId ? { threadId: input.threadId } : {}),
       copyText: input.message,
+    },
+  };
+}
+
+/**
+ * Who writes commit and PR text. These settings name this computer's accounts and Codex home,
+ * so another host gets none of them and uses its own.
+ */
+export function resolveGitTextGeneration(
+  hostId: HostId,
+  settings: Pick<
+    AppSettings,
+    | "codexHomePath"
+    | "textGenerationModel"
+    | "textGenerationProvider"
+    | "textGenerationProviderInstanceId"
+  >,
+): { codexHomePath?: string | null; model?: string | null; modelSelection?: ModelSelection } {
+  if (hostId !== LOCAL_HOST_ID) return {};
+  const provider = settings.textGenerationProvider ?? "codex";
+  return {
+    codexHomePath: settings.codexHomePath || null,
+    model: settings.textGenerationModel ?? null,
+    modelSelection: {
+      provider,
+      instanceId: settings.textGenerationProviderInstanceId ?? provider,
+      model: settings.textGenerationModel ?? DEFAULT_GIT_TEXT_GENERATION_MODEL,
     },
   };
 }

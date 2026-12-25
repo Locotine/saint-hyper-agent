@@ -805,15 +805,21 @@ async fn an_idle_conversation_is_compacted_and_an_existing_one_imported() {
     import_thread(&f.state, &wanted).await.unwrap();
     assert_eq!(said(&f), ["answer"]);
 
-    compact_thread(&f.state, THREAD).await.unwrap();
+    compact_thread(&f.state, THREAD, true).await.unwrap();
     let model = json!({ "providerID": "p", "modelID": "m" });
     assert_eq!(fake.got("POST /session/ses_1/summarize"), [model]);
     assert_eq!(f.payloads("context-compaction").len(), 1);
+    super::super::idle_compaction::compact(&f.state, THREAD)
+        .await
+        .unwrap();
+    assert_eq!(fake.got("POST /session/ses_1/summarize").len(), 2);
+    assert_eq!(f.payloads("context-compaction").len(), 2);
+    assert!(!f.state.turn_runtime.is_occupied(THREAD));
     let failed = json!([{ "info": { "error": { "data": { "message": "too long" } } } }]);
     fake.answer("GET /session/ses_1/message", 200, failed);
-    let refused = compact_thread(&f.state, THREAD).await.unwrap_err();
+    let refused = compact_thread(&f.state, THREAD, true).await.unwrap_err();
     assert!(refused.message.contains("too long"), "{refused:?}");
-    assert_eq!(f.payloads("context-compaction").len(), 1);
+    assert_eq!(f.payloads("context-compaction").len(), 2);
 }
 
 /// Titles, recaps and commit texts may come from an OpenCode model.
@@ -846,6 +852,24 @@ async fn a_model_writes_texts_without_tools_or_a_session_left() {
     assert_eq!(prompt["variant"], "high");
     assert_eq!(prompt["model"]["providerID"], "p");
     assert_eq!(fake.got("DELETE /session/ses_1").len(), 1);
+
+    {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let now = now_iso();
+        for (id, role) in [("u", "user"), ("a", "assistant")] {
+            db.upsert_thread_message_full(
+                THREAD, id, None, role, "Tests?", false, None, None, None, "native", None, None,
+                &now, &now,
+            )
+            .unwrap();
+        }
+    }
+    answer(r#"{"suggestion": "Run the tests"}"#);
+    let chat = json!({ "threadId": THREAD });
+    let suggested = crate::rpc::prompt_suggestion::generate(&f.state, &chat).await;
+    assert_eq!(suggested.unwrap()["suggestion"], "Run the tests");
+    let asked = fake.got("POST /session/ses_1/message").pop().unwrap();
+    assert_eq!(asked["model"]["modelID"], "m");
 
     answer("I cannot do that.");
     let refused = ask().await.unwrap_err().message;

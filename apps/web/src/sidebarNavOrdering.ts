@@ -10,6 +10,7 @@ export const SIDEBAR_NAV_ITEM_IDS = [
   "tasks",
   "pullRequests",
   "automations",
+  "learn",
   "flows",
   "cyberSecurity",
   "hostEconomy",

@@ -874,6 +874,10 @@ function buildNativeApi(
     sap: {
       list: (input) => transport.request(WS_METHODS.sapList, input),
     },
+    learning: {
+      status: (input) => transport.request(WS_METHODS.learningStatus, input),
+      prepare: (input) => transport.request(WS_METHODS.learningPrepare, input),
+    },
     cyberSecurity: {
       status: (input) => transport.request(WS_METHODS.cyberSecurityStatus, input),
       start: (input) => transport.request(WS_METHODS.cyberSecurityStart, input),
@@ -998,6 +1002,8 @@ function buildNativeApi(
         transport.request(WS_METHODS.serverGenerateThreadRecap, input, {
           timeoutMs: null,
         }),
+      generatePromptSuggestion: (input) =>
+        transport.request(WS_METHODS.serverGeneratePromptSuggestion, input, { timeoutMs: null }),
       generateAutomationIntent: (input) =>
         transport.request(WS_METHODS.serverGenerateAutomationIntent, input, {
           timeoutMs: null,

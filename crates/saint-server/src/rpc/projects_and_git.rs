@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
 use crate::{
-    http_native::resolve_contained_path,
+    http_native::{resolve_contained_entry, resolve_contained_path},
     rpc_ws::{encode_chunk, encode_exit_err, encode_exit_ok, RpcError, RpcOutcome},
     AppState,
 };
@@ -26,6 +26,20 @@ pub(crate) fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::proc
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     cmd
+}
+
+/// Whether something else has the name `dst`. Where case does not count, `src` itself answers to
+/// a name that differs only in case.
+fn is_taken(src: &Path, dst: &Path) -> bool {
+    let Ok(there) = std::fs::symlink_metadata(dst) else {
+        return false;
+    };
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    let itself = src != dst
+        && !there.file_type().is_symlink()
+        && folded(src) == folded(dst)
+        && matches!((std::fs::canonicalize(src), std::fs::canonicalize(dst)), (Ok(a), Ok(b)) if a == b);
+    !itself
 }
 
 impl crate::DevServerProcess {
@@ -913,7 +927,7 @@ pub async fn handle_with_scope(
                 return Err(RpcError::new("Invalid newName."));
             }
             let root = Path::new(cwd);
-            let src = resolve_contained_path(root, rel).map_err(RpcError::new)?;
+            let src = resolve_contained_entry(root, rel).map_err(RpcError::new)?;
             let kind = if std::fs::symlink_metadata(&src)
                 .map(|m| m.is_dir())
                 .unwrap_or(false)
@@ -923,7 +937,7 @@ pub async fn handle_with_scope(
                 "file"
             };
             let dst = src.parent().unwrap_or(root).join(new_name);
-            if dst.exists() {
+            if is_taken(&src, &dst) {
                 return Err(RpcError::with_code(
                     "Destination already exists.",
                     "CONFLICT",
@@ -942,7 +956,7 @@ pub async fn handle_with_scope(
             let src_rel =
                 req_str(&payload, "relativePath").or_else(|_| req_str(&payload, "sourcePath"))?;
             let root = Path::new(cwd);
-            let src = resolve_contained_path(root, src_rel).map_err(RpcError::new)?;
+            let src = resolve_contained_entry(root, src_rel).map_err(RpcError::new)?;
             let kind = if std::fs::symlink_metadata(&src)
                 .map(|m| m.is_dir())
                 .unwrap_or(false)
@@ -969,8 +983,8 @@ pub async fn handle_with_scope(
                     .or_else(|_| req_str(&payload, "targetPath"))?
                     .to_string()
             };
-            let dst = resolve_contained_path(root, &dst_rel).map_err(RpcError::new)?;
-            if dst.exists() {
+            let dst = resolve_contained_entry(root, &dst_rel).map_err(RpcError::new)?;
+            if is_taken(&src, &dst) {
                 return Err(RpcError::with_code(
                     "Destination already exists.",
                     "CONFLICT",
@@ -985,7 +999,7 @@ pub async fn handle_with_scope(
         "projects.deleteEntry" => {
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
-            let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            let target = resolve_contained_entry(Path::new(cwd), rel).map_err(RpcError::new)?;
             let meta = std::fs::symlink_metadata(&target)
                 .map_err(|_| RpcError::with_code(format!("Entry not found: {rel}"), "NOT_FOUND"))?;
             let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
@@ -993,7 +1007,14 @@ pub async fn handle_with_scope(
             if is_dir {
                 std::fs::remove_dir_all(&target).map_err(|e| RpcError::new(e.to_string()))?;
             } else {
-                std::fs::remove_file(&target).map_err(|e| RpcError::new(e.to_string()))?;
+                let removed = std::fs::remove_file(&target);
+                // Windows removes a link to a folder as a folder, which leaves the folder alone.
+                #[cfg(windows)]
+                let removed = match removed {
+                    Err(_) if meta.file_type().is_symlink() => std::fs::remove_dir(&target),
+                    removed => removed,
+                };
+                removed.map_err(|e| RpcError::new(e.to_string()))?;
             }
             Ok(json!({ "relativePath": rel, "kind": kind }))
         }
@@ -1031,11 +1052,10 @@ pub async fn handle_with_scope(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("dev-server")
                 .to_string();
-            let mut cmd = if cfg!(windows) {
-                let mut c = no_window_cmd("cmd");
-                c.args(["/C", &command]);
-                c
-            } else {
+            #[cfg(windows)]
+            let mut cmd = super::features::flow_gate::gate_command(&command);
+            #[cfg(not(windows))]
+            let mut cmd = {
                 // Not a login shell: `/etc/profile` may reset the PATH the server already read from
                 // the user's own shell, and with it lose npm, bun or node.
                 let mut c = no_window_cmd("sh");

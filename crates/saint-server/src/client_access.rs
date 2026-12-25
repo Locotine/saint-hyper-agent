@@ -983,6 +983,7 @@ fn item_checks(method: &str) -> &'static [ItemCheck] {
         | "pullRequests.setAutoFix"
         | "economy.agent"
         | "provider.compactThread"
+        | "server.generatePromptSuggestion"
         | "provider.getContextUsage"
         | "provider.getMcpStatus"
         | "computer.getThreadState"
@@ -1004,7 +1005,8 @@ fn item_checks(method: &str) -> &'static [ItemCheck] {
         | "todo.create" => PROJECT,
         "todo.update" => &[Project("projectId"), Thread("threadId")],
         "flow.get" | "flow.action" | "ledger.list" | "sap.list" => &[Flow],
-        "flow.killAll" | "ledger.verify" | "ledger.export" => &[OwnerOnly],
+        "flow.killAll" | "ledger.verify" | "ledger.export" | "learning.status"
+        | "learning.prepare" => &[OwnerOnly],
         "automation.getMemory" | "automation.delete" => {
             &[Automation("id"), Automation("automationId")]
         }

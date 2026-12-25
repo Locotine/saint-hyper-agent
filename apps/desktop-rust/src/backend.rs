@@ -19,6 +19,29 @@ use crate::state::SaintPaths;
 pub const BACKEND_MAX_CONSECUTIVE_START_FAILURES: u32 = 3;
 pub const READINESS_SOFT_LOG_INTERVAL: Duration = Duration::from_secs(25);
 pub const READINESS_MAX_CEILING: Duration = Duration::from_secs(10 * 60);
+/// How often a running sidecar is checked for having ended on its own.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// A sidecar that ran this long was healthy, so its end is not part of a crash loop.
+const RESTART_STABLE_UPTIME: Duration = Duration::from_secs(60);
+const RESTART_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// The wait before a sidecar that ended on its own is started again. It doubles with each short
+/// run, so a server that keeps crashing starts at most about once a minute.
+#[derive(Debug, Default)]
+pub struct RestartBackoff {
+    short_runs: u32,
+}
+
+impl RestartBackoff {
+    pub fn next_delay(&mut self, uptime: Duration) -> Duration {
+        if uptime >= RESTART_STABLE_UPTIME {
+            self.short_runs = 0;
+        }
+        let delay = Duration::from_secs(1 << self.short_runs.min(6)).min(RESTART_MAX_DELAY);
+        self.short_runs = self.short_runs.saturating_add(1);
+        delay
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +191,17 @@ impl BackendSupervisor {
 
     pub fn is_child_running(&self) -> bool {
         self.check_child_exited().is_none()
+    }
+
+    /// Returns once the sidecar is no longer running, and ends what it left behind.
+    pub async fn wait_for_exit(&self) {
+        while self.is_child_running() {
+            tokio::time::sleep(EXIT_POLL_INTERVAL).await;
+        }
+        self.ready.store(false, Ordering::SeqCst);
+        if let Some((mut ended, pid)) = self.take_child_with_pid() {
+            Self::force_kill_child(&mut ended, pid).await;
+        }
     }
 
     fn allocate_ephemeral_port() -> u16 {
@@ -683,6 +717,7 @@ impl BackendSupervisor {
 
         let endpoint = format!("{base_url}/api/voice/transcribe");
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
@@ -723,6 +758,7 @@ impl BackendSupervisor {
         let shutdown_token = self.shutdown_token.clone();
         tokio::spawn(async move {
             if let Ok(client) = reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_millis(500))
                 .build()
             {
@@ -1018,6 +1054,61 @@ mod tests {
         assert_eq!(supervisor.child_pid.load(Ordering::SeqCst), 0);
         assert!(supervisor.child.lock().unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_delay_grows_with_short_runs_and_resets_after_a_healthy_one() {
+        let mut backoff = RestartBackoff::default();
+        let short = Duration::from_secs(2);
+        let delays: Vec<u64> = (0..8)
+            .map(|_| backoff.next_delay(short).as_secs())
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(
+            backoff.next_delay(RESTART_STABLE_UPTIME),
+            Duration::from_secs(1)
+        );
+        assert_eq!(backoff.next_delay(short), Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_exit_notices_a_killed_sidecar_and_ends_its_descendants() {
+        let root = std::env::temp_dir().join(format!(
+            "saint-backend-exit-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let supervisor = BackendSupervisor::new(SaintPaths::from_base_dir(root.clone()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        configure_unix_sidecar_session(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        supervisor.child_pid.store(pid, Ordering::SeqCst);
+        supervisor.ready.store(true, Ordering::SeqCst);
+        *supervisor.child.lock().unwrap() = Some(child);
+
+        let still_running =
+            tokio::time::timeout(Duration::from_millis(200), supervisor.wait_for_exit()).await;
+        assert!(
+            still_running.is_err(),
+            "a live sidecar must not be reported"
+        );
+        assert!(supervisor.is_ready());
+
+        // Only the server itself dies, as with a crash or the out-of-memory killer.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        tokio::time::timeout(Duration::from_secs(10), supervisor.wait_for_exit())
+            .await
+            .expect("must notice the dead sidecar");
+        assert!(!supervisor.is_ready());
+        assert!(
+            !supervisor.is_shutting_down(),
+            "a crash is not a shutdown, so the sidecar may start again"
+        );
+        assert!(supervisor.child.lock().unwrap().is_none());
+        assert_ne!(unsafe { libc::killpg(pid as libc::pid_t, 0) }, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

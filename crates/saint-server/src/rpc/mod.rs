@@ -14,6 +14,7 @@ pub(crate) mod project_scripts;
 pub mod projects_and_git;
 pub mod server_and_provider;
 mod settings_patch;
+mod prompt_suggestion;
 pub(crate) mod text_generation;
 mod text_prompts;
 
@@ -264,6 +265,7 @@ pub async fn dispatch_with_scope(
         || method.starts_with("ledger.")
         || method.starts_with("sap.")
         || method.starts_with("cyberSecurity.")
+        || method.starts_with("learning.")
         || method.starts_with("projectAgent.")
     {
         return features::handle_with_scope(

@@ -3,7 +3,7 @@
 // Layer: Web composer domain
 // Depends on: composer draft store, composer image intake, and AppSnap icon cache.
 
-import { scopeLocalThread } from "@saint/shared/hostId";
+import { scopeLocalThread, unscopeThread } from "@saint/shared/hostId";
 import type { DesktopAppSnapCapture, ThreadId } from "@saint/contracts";
 
 import { persistAppSnapIcon, readAppSnapIcon } from "./lib/appSnapIconStore";
@@ -14,6 +14,21 @@ import {
   prepareComposerImageAttachmentsFromFiles,
 } from "./lib/composerSend";
 import { useComposerDraftStore } from "./composerDraftStore";
+import { hostStores } from "./hosts/hostStores";
+
+/** `threadId` is the focused chat's route id: a connected host's thread carries its host. */
+export function isAppSnapThreadAvailable(threadId: ThreadId): boolean {
+  const scopedThreadId = scopeLocalThread(threadId);
+  const target = unscopeThread(scopedThreadId);
+  const state = hostStores.peek(target.hostId)?.getState();
+  if (state?.sidebarThreadSummaryById[target.threadId]) return true;
+  if (state?.threadShellById?.[target.threadId]) return true;
+  const draftState = useComposerDraftStore.getState();
+  return Boolean(
+    draftState.draftsByThreadId[scopedThreadId] ||
+    draftState.draftThreadsByThreadId[scopedThreadId],
+  );
+}
 
 export async function sourceWithCachedIcon(
   source: ComposerAppSnapSource,

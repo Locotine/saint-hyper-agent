@@ -347,9 +347,10 @@ fn in_terminal(command: &str, folder: &str) -> Launch {
 fn with_mac_app(editor: &Editor, app: &str, target: &str) -> Launch {
     match (editor.style, position(target)) {
         (Terminal, _) => launch("open", &["-a", app, &folder_of(target)]),
-        (LineColumn, _) => {
+        (LineColumn, Some(_)) => {
             let editor_args = with_command(editor, "", target).args;
-            let mut args = vec!["-a", app, "--args"];
+            // Without `-n`, an app that is already running gets no arguments.
+            let mut args = vec!["-na", app, "--args"];
             args.extend(editor_args.iter().map(String::as_str));
             launch("open", &args)
         }
@@ -490,6 +491,15 @@ mod tests {
                 assert!(contract.contains(&format!("\"{name}\"")), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_running_mac_app_gets_the_file_too() {
+        let args = |target: &str| with_mac_app(of("idea"), "IntelliJ IDEA", target).args;
+        assert_eq!(args("/a/b.rs"), ["-a", "IntelliJ IDEA", "/a/b.rs"]);
+        let at = args("/a/b.rs:3:7");
+        assert_eq!(at[..3], ["-na", "IntelliJ IDEA", "--args"]);
+        assert_eq!(at.last().unwrap(), "/a/b.rs");
     }
 
     #[test]

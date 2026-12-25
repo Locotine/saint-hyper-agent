@@ -1,5 +1,5 @@
 //! Native RPC handlers for `terminal.*`, `todo.*`, `automation.*`, `flow.*`,
-//! `ledger.*`, `sap.*`, `cyberSecurity.*`, and `projectAgent.*`.
+//! `ledger.*`, `sap.*`, `cyberSecurity.*`, `learning.*`, and `projectAgent.*`.
 
 use std::{
     path::{Path, PathBuf},
@@ -1105,6 +1105,11 @@ pub async fn handle_with_scope(
         // --- Cyber Security ---
         m if m.starts_with("cyberSecurity.") => {
             RpcOutcome::Unary(crate::cyber_security::handle(&state, m, &payload).await)
+        }
+
+        // --- Learn ---
+        m if m.starts_with("learning.") => {
+            RpcOutcome::Unary(crate::learning::handle(&state, m).await)
         }
 
         // --- Project Agents / Hubs (+ Library) ---

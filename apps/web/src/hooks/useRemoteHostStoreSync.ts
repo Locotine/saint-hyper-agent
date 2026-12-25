@@ -6,9 +6,15 @@
 
 import { WS_CHANNELS, type DesktopRemoteSshState } from "@saint/contracts";
 import { sshHostId, type HostId } from "@saint/shared/hostId";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
+import { apiFor } from "../hosts/hostApi";
+import {
+  hostBehaviorSettings,
+  pushHostBehaviorSettings,
+  type HostBehaviorSettings,
+} from "../hosts/hostBehaviorSettings";
 import { hostConnections } from "../hosts/hostConnectionRegistry";
 import { createHostShellPump } from "../hosts/hostShellPump";
 import { forgetHostClientState } from "../hosts/forgetHostClientState";
@@ -30,15 +36,38 @@ import {
   markRemoteHostProviderStatusesStale,
   reconcileRemoteHostProviderStatuses,
   refreshRemoteHostProviderStatuses,
+  serverSettingsQueryOptions,
 } from "../lib/serverReactQuery";
 
 const AUTO_RECONNECT_TICK_MS = 5_000;
+
+function tellHost(hostId: HostId, wanted: HostBehaviorSettings | null): void {
+  const api = wanted ? apiFor(hostId) : undefined;
+  if (!api || !wanted) return;
+  // The next connection tries again.
+  void pushHostBehaviorSettings(api, wanted).catch((error: unknown) => {
+    console.warn("Could not send settings to the host", error);
+  });
+}
 
 export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
   const queryClient = useQueryClient();
   const syncRef = useRef<ReturnType<typeof createHostStoreSync> | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const settingsQuery = useQuery(serverSettingsQueryOptions());
+  const behavior = settingsQuery.data ? hostBehaviorSettings(settingsQuery.data) : null;
+  const behaviorRef = useRef(behavior);
+  behaviorRef.current = behavior;
+  const behaviorKey = behavior ? JSON.stringify(behavior) : null;
+  useEffect(() => {
+    if (!behaviorKey) return;
+    for (const { hostKey } of stateRef.current.hosts) {
+      if (!hostKey) continue;
+      const hostId = sshHostId(hostKey);
+      if (hostStores.status(hostId).status === "live") tellHost(hostId, behaviorRef.current);
+    }
+  }, [behaviorKey]);
   const lanRelayAvailable = useSyncExternalStore(
     subscribeLanRelayRemoteSshAvailability,
     isLanRelayRemoteSshAvailable,
@@ -107,6 +136,7 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
       setStatus: (hostId, status, message) => {
         hostStores.setStatus(hostId, status, message);
         if (status === "live") {
+          tellHost(hostId, behaviorRef.current);
           // Subscribe to remote provider health updates and kick off a live
           // provider refresh immediately once the socket is live: remote SSH
           // servers start with an empty status cache, so without an explicit

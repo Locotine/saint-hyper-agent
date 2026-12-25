@@ -165,6 +165,7 @@ export function useChatProjectScripts({
         if (baseTerminalId !== undefined) {
           await disposeAndCloseTerminalSession({
             api,
+            hostId: chatHost.hostId,
             threadId: terminalThreadId,
             terminalId: baseTerminalId,
             onlyIfIdle: true,

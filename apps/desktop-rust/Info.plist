@@ -11,5 +11,7 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Saint uses the microphone to record voice notes.</string>
 </dict>
 </plist>

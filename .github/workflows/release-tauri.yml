@@ -135,7 +135,7 @@ jobs:
             runner: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
           - id: linux-arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             rust_target: aarch64-unknown-linux-gnu
           - id: darwin-arm64
             runner: macos-15
@@ -155,7 +155,8 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: remote-server-${{ matrix.id }}
+          # The runner is part of the key: build scripts cached on a newer glibc do not start here.
+          key: remote-server-${{ matrix.id }}-${{ matrix.runner }}
 
       - name: Build saint-server (${{ matrix.id }})
         shell: bash
@@ -174,6 +175,10 @@ jobs:
           fi
           ls -lh remote-bin remote-release
 
+      # The remote host may be as old as the desktop baseline.
+      - name: Check glibc baseline
+        if: startsWith(matrix.id, 'linux-')
+        run: bash apps/desktop-rust/scripts/check-max-glibc.sh "remote-bin/saint-server-${{ matrix.id }}"
       - name: Upload remote server binary for desktop bundling
         uses: actions/upload-artifact@v7
         with:
@@ -350,21 +355,11 @@ jobs:
           test -f "$root/usr/lib/Saint Hyper Agent/client/index.html"
           test -f "$root/usr/lib/Saint Hyper Agent/remote-install/identity.json"
           test -x "$root/usr/lib/Saint Hyper Agent/resources/cua-driver/cua-driver"
-          # Ensure all Linux binaries stay within Ubuntu 22.04 (glibc 2.35) / Debian 12 (glibc 2.36)
-          # baseline by rejecting non-weak GLIBC symbol requirements newer than 2.35.
-          for elf in \
+          # Every Linux binary stays within the Ubuntu 22.04 / Debian 12 glibc baseline.
+          bash scripts/check-max-glibc.sh \
             "$root/usr/bin/saint-desktop" \
             "$root/usr/bin/saint-server" \
-            "$root/usr/lib/Saint Hyper Agent/resources/cua-driver/cua-driver"; do
-            max_glibc="$(readelf -V "$elf" \
-              | awk '/Name: GLIBC_/ && !/Flags: WEAK/ { for (i = 1; i <= NF; i++) if ($i ~ /^GLIBC_/) print $i }' \
-              | sed 's/^GLIBC_//' | sort -uV | tail -n1)"
-            echo "$elf max non-weak GLIBC: ${max_glibc:-none}"
-            if [ -n "$max_glibc" ] && ! dpkg --compare-versions "$max_glibc" le "2.35"; then
-              echo "$elf requires GLIBC_$max_glibc (> 2.35), breaking Ubuntu 22.04 / Debian 12." >&2
-              exit 1
-            fi
-          done
+            "$root/usr/lib/Saint Hyper Agent/resources/cua-driver/cua-driver"
           # Desktop environments only look up icon sizes the hicolor theme lists.
           test -f "$root/usr/share/icons/hicolor/256x256/apps/saint-desktop.png"
           desktop="$(find "$root/usr/share/applications" -name '*.desktop' | head -n1)"

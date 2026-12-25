@@ -1,10 +1,11 @@
-import { scopeLocalThread } from "@saint/shared/hostId";
+import { scopeLocalThread, scopeThread, sshHostId } from "@saint/shared/hostId";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { DesktopAppSnapCapture } from "@saint/contracts";
 
-import { insertAppSnapCaptureIntoDraft } from "./appSnapIntake";
+import { insertAppSnapCaptureIntoDraft, isAppSnapThreadAvailable } from "./appSnapIntake";
 import { useComposerDraftStore } from "./composerDraftStore";
+import { hostStores } from "./hosts/hostStores";
 
 const prepareComposerImageAttachmentsFromFiles = vi.fn();
 const effectiveComposerAttachmentCount = vi.fn(() => 0);
@@ -130,5 +131,28 @@ describe("insertAppSnapCaptureIntoDraft", () => {
     } finally {
       URL.revokeObjectURL = originalRevoke;
     }
+  });
+});
+
+describe("isAppSnapThreadAvailable", () => {
+  const hostId = sshHostId("a1b2c3d4");
+  const remoteRouteId = scopeThread(hostId, threadId) as never;
+
+  beforeEach(() => {
+    vi.spyOn(useComposerDraftStore, "getState").mockReturnValue({
+      draftsByThreadId: {},
+      draftThreadsByThreadId: {},
+    } as never);
+  });
+
+  it("finds a connected host's thread in that host's store only", () => {
+    expect(isAppSnapThreadAvailable(remoteRouteId)).toBe(false);
+
+    hostStores
+      .get(hostId)
+      .setState({ sidebarThreadSummaryById: { [threadId]: { id: threadId } } as never });
+
+    expect(isAppSnapThreadAvailable(remoteRouteId)).toBe(true);
+    expect(isAppSnapThreadAvailable(threadId)).toBe(false);
   });
 });

@@ -44,6 +44,17 @@ pub fn pack_computer_preview_frame_binary(window_id: u64, seq: u64, jpeg: &[u8])
     out.extend_from_slice(jpeg);
     out
 }
+#[cfg(target_os = "linux")]
+const WAYLAND_BACKEND_ENV: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
+
+/// Without its Wayland backend the driver asks XWayland alone, which lists no Wayland window and
+/// refuses to capture the screen. A choice the user made in the environment stays.
+#[cfg(target_os = "linux")]
+fn wants_wayland_backend(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    env("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+        && env(WAYLAND_BACKEND_ENV).is_none()
+}
+
 const DRIVER_CONNECT_MAX_WAIT: Duration = Duration::from_secs(5);
 const DRIVER_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const DRIVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -527,6 +538,10 @@ impl CuaDriverHost {
         }
 
         crate::clear_injected_linux_webkit_env(cmd.as_std_mut());
+        #[cfg(target_os = "linux")]
+        if wants_wayland_backend(|name| std::env::var_os(name)) {
+            cmd.env(WAYLAND_BACKEND_ENV, "1");
+        }
 
         let mut child = cmd
             .spawn()
@@ -1165,6 +1180,24 @@ fn extract_jpeg_from_driver_result(result: &Value) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_driver_gets_its_wayland_backend_only_in_a_wayland_session() {
+        let wants = |vars: &[(&str, &str)]| {
+            wants_wayland_backend(|name| {
+                let found = vars.iter().find(|(key, _)| *key == name);
+                found.map(|(_, value)| value.into())
+            })
+        };
+        assert!(wants(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]));
+        assert!(!wants(&[("DISPLAY", ":0")]));
+        assert!(!wants(&[("WAYLAND_DISPLAY", "")]));
+        assert!(!wants(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            (WAYLAND_BACKEND_ENV, "0")
+        ]));
+    }
 
     const CAP: &str = "0123456789abcdef0123456789abcdef";
 

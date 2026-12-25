@@ -232,11 +232,14 @@ export function AutomationCreateDialog({
   onOpenChange,
   createAutomation,
   busy,
+  preset,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly createAutomation: (input: AutomationCreateInput, onCreated: () => void) => void;
   readonly busy: boolean;
+  /** What the draft starts with each time the dialog opens; the rest keeps its default. */
+  readonly preset?: Partial<AutomationFormState> | undefined;
 }) {
   const { settings } = useAppSettings();
   const storedProjects = useStore((state) => state.projects);
@@ -265,11 +268,11 @@ export function AutomationCreateDialog({
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) {
-      const nextForm = formFromDefinition(
-        null,
-        fallbackProjectId,
-        projectModelSelection(projects, fallbackProjectId),
-      );
+      const projectId = preset?.projectId ?? fallbackProjectId;
+      const nextForm = {
+        ...formFromDefinition(null, projectId, projectModelSelection(projects, projectId)),
+        ...preset,
+      };
       setForm(nextForm);
       setWarnings(buildAutomationFormWarnings(nextForm));
       setAcknowledgedWarningIds(new Set());

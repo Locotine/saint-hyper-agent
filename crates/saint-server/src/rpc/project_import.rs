@@ -3663,7 +3663,12 @@ fn read_binding(state: &AppState, thread_id: &str) -> Result<Option<ExistingBind
     })
 }
 
-pub(super) async fn compact_thread(state: &AppState, id: &str) -> Result<Value, RpcError> {
+/// `free` says that no turn has the thread, which the caller made sure of by taking it.
+pub(super) async fn compact_thread(
+    state: &AppState,
+    id: &str,
+    free: bool,
+) -> Result<Value, RpcError> {
     if id.is_empty() {
         return Err(RpcError::with_code(
             "Missing required field: threadId",
@@ -3676,7 +3681,23 @@ pub(super) async fn compact_thread(state: &AppState, id: &str) -> Result<Value, 
         ))
     })?;
     let (_, cwd) = crate::pr_auto_fix::resolve_thread_cwd(state, id)?;
-    compact_bound_thread(state, id, Path::new(&cwd), binding).await
+    compact_bound_thread(state, id, Path::new(&cwd), binding, free).await
+}
+
+/// Compacts a Codex or OpenCode conversation until `until` ends, which stops Codex. OpenCode
+/// finishes: a server of the user's own would go on without Saint.
+pub(super) async fn compact_idle(
+    state: &AppState,
+    id: &str,
+    until: impl std::future::Future<Output = ()>,
+) -> Result<(), RpcError> {
+    let binding = read_binding(state, id)?
+        .ok_or_else(|| import_error("The provider has no saved conversation."))?;
+    let (_, cwd) = crate::pr_auto_fix::resolve_thread_cwd(state, id)?;
+    if compact_natively(state, id, Path::new(&cwd), &binding, until).await? {
+        show_compaction(state, id);
+    }
+    Ok(())
 }
 
 async fn compact_bound_thread(
@@ -3684,6 +3705,7 @@ async fn compact_bound_thread(
     id: &str,
     cwd: &Path,
     binding: ExistingBinding,
+    free: bool,
 ) -> Result<Value, RpcError> {
     if !matches!(binding.provider.as_str(), CODEX | OPENCODE) {
         return Err(RpcError::with_code(
@@ -3694,16 +3716,30 @@ async fn compact_bound_thread(
             "UNSUPPORTED",
         ));
     }
-    if state.turn_runtime.has_active_turn(id).await || state.turn_runtime.has_queued_turns(id).await
+    if !free
+        || state.turn_runtime.has_active_turn(id).await
+        || state.turn_runtime.has_queued_turns(id).await
     {
         return Err(import_error(
             "Wait for the conversation to become idle before compacting.",
         ));
     }
+    compact_natively(state, id, cwd, &binding, std::future::pending()).await?;
+    show_compaction(state, id);
+    Ok(Value::Null)
+}
+
+/// Whether it was done, and not stopped by `until`.
+async fn compact_natively(
+    state: &AppState,
+    id: &str,
+    cwd: &Path,
+    binding: &ExistingBinding,
+    until: impl std::future::Future<Output = ()>,
+) -> Result<bool, RpcError> {
     if binding.provider == OPENCODE {
-        compact_opencode_thread(state, id, cwd, &binding).await?;
-        show_compaction(state, id);
-        return Ok(Value::Null);
+        compact_opencode_thread(state, id, cwd, binding).await?;
+        return Ok(true);
     }
     let native = native_import_id(CODEX, &binding.cursor)
         .ok_or_else(|| import_error("Missing Codex resume thread ID."))?;
@@ -3712,7 +3748,7 @@ async fn compact_bound_thread(
     let mut server = CodexAppServer::start(state, instance, home.as_deref(), cwd.to_str())
         .await
         .map_err(import_error)?;
-    let result = async {
+    let compacted = async {
         let resumed = server.request("thread/resume",json!({
             "threadId":native, "cwd":cwd, "approvalPolicy":"untrusted", "sandbox":"read-only",
         })).await?;
@@ -3722,17 +3758,18 @@ async fn compact_bound_thread(
         server
             .request("thread/compact/start", json!({"threadId":native}))
             .await?;
-        Ok(Value::Null)
-    }
-    .await;
+        Ok(true)
+    };
+    let result = tokio::select! {
+        result = compacted => result,
+        () = until => Ok(false),
+    };
     server.shutdown().await;
-    let result = result.map_err(import_error)?;
-    show_compaction(state, id);
-    Ok(result)
+    result.map_err(import_error)
 }
 
 /// The row that a compaction during a turn leaves too.
-fn show_compaction(state: &AppState, id: &str) {
+pub(super) fn show_compaction(state: &AppState, id: &str) {
     let (tone, kind, summary, payload) = crate::codex_notices::compaction(true);
     super::orchestration::emit_activity(state, id, "", tone, kind, &summary, payload);
 }
@@ -3822,10 +3859,10 @@ async fn compact_waits_for_the_bound_thread_and_preserves_resume_id() {
             },
         )
         .unwrap();
-        let missing = compact_thread(&state, "missing").await.unwrap_err();
+        let missing = compact_thread(&state, "missing", true).await.unwrap_err();
         assert!(missing.message.contains("no persisted provider binding"));
         let binding = read_binding(&state, "local").unwrap().unwrap();
-        let result = compact_bound_thread(&state, "local", &root, binding).await;
+        let result = compact_bound_thread(&state, "local", &root, binding, true).await;
         let refused = ["wrong", "failed"].contains(&native_id);
         assert_eq!(result.is_ok(), !refused, "{result:?}");
         if native_id == "failed" {

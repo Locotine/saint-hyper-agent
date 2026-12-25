@@ -391,6 +391,21 @@ export function resolveVoiceTranscriptionTarget(input: {
   return status ? { instanceId: fallbackInstanceId, status } : null;
 }
 
+/**
+ * The one machine that takes a chat's voice notes: this computer, whose microphone it is, when an
+ * account here has voice; otherwise the chat's host. The account and the call must not be split
+ * between the two.
+ */
+export function resolveVoiceTranscriptionHost(input: {
+  readonly chatHostId: HostId;
+  readonly localTarget: VoiceTranscriptionTarget | null;
+  readonly chatHostTarget: VoiceTranscriptionTarget | null;
+}): { readonly hostId: HostId; readonly target: VoiceTranscriptionTarget | null } {
+  return input.localTarget?.status.voiceTranscriptionAvailable === true
+    ? { hostId: LOCAL_HOST_ID, target: input.localTarget }
+    : { hostId: input.chatHostId, target: input.chatHostTarget };
+}
+
 // Shared send gate used by chat, Kanban, shortcuts, and handoff flows.
 export function resolveProviderSendAvailability(input: {
   readonly provider: ProviderKind;
