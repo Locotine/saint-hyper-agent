@@ -3717,7 +3717,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saint-desktop"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -3764,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "saint-fast-tools"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "globset",
  "grep-matcher",
@@ -3782,7 +3782,7 @@ dependencies = [
 
 [[package]]
 name = "saint-script"
-version = "2.0.2"
+version = "2.0.3"
 dependencies = [
  "futures-util",
  "rquickjs",

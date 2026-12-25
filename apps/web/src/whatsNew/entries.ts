@@ -22,6 +22,35 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.0.3",
+    date: "Dec 25",
+    features: [
+      {
+        id: "zoom-images-and-diagrams",
+        title: "Zoom Images and Diagrams",
+        description:
+          "Pinch an opened image or a Mermaid diagram to zoom just that, also in the phone app, then drag to look around.",
+      },
+      {
+        id: "running-agent-capsule",
+        title: "Find the Running Agent",
+        description:
+          "A subagent that was continued after it finished shows as running, and the running-agents capsule leads to it.",
+      },
+      {
+        id: "quoted-replies",
+        title: "See What You Replied To",
+        description: "A message that answers selected text shows that text above it.",
+      },
+      {
+        id: "claude-cli-updates",
+        title: "Claude CLI Updates",
+        description:
+          "Provider updates offers a newer Claude CLI installed with Claude's own installer, on the channel Claude follows.",
+      },
+    ],
+  },
+  {
     version: "2.0.2",
     date: "Dec 24",
     features: [

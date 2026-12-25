@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.3 — 2026-12-25
+
+**Images and Mermaid diagrams zoom on their own on phones, the running-agents capsule leads to the agent that is still working, a quoted reply shows the quoted text, and Saint offers Claude CLI updates.**
+
+### Added
+
+- Pinching or Ctrl/⌘-scrolling an opened image zooms the image, and it can be dragged and double-tapped. Mermaid diagrams zoom the same way, inline and full screen. In the phone app this used to zoom all of Saint instead.
+- **Provider updates** offers an update of a Claude CLI installed with Claude's own installer, following the release channel set in Claude's settings.
+
+### Fixed
+
+- A subagent that finished and was then continued shows as running on its card, and **1 agent running** leads to it, or to its chat when it has no card. It used to lead to cards that all said Done.
+- A message that answers selected text shows that text above it instead of "1 selection". A long quote opens on click.
+- `gitlab-login run git pull` and other commands that hand over to git in the same process no longer stop with "git: recursive Saint shim".
+
+### Not verified
+
+- Zooming was tried in automated browser checks only, not on a real phone. The GitLab login flow and a Claude CLI update from the desktop app were not tried end to end.
+
 ## 2.0.2 — 2026-12-24
 
 **A thread no longer loses its running turn, Stop and queued messages keep their order, Claude and Codex models know how to use Saint's tools, and projects on a remote SSH host work like the ones on this computer.**
