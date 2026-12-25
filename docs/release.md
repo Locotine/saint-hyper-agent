@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > From 1.2.1 the desktop app ships from `.github/workflows/release-tauri.yml` (Tauri v2 / Rust). The Electron release workflows (`release.yml`, `release-platform.yml`), the Electron app (`apps/desktop`) and its packaging scripts (`dist:desktop:*`, `release:smoke*`) were removed. To release, bump the versions, push a `vX.Y.Z` tag, or dispatch `Release Desktop (Tauri Rust)` with `publish_release=true`.
 >
-> **Tauri v2 release bump checklist (current: `v2.0.3`):**
+> **Tauri v2 release bump checklist (current: `v2.0.4`):**
 >
 > 1. Run `node scripts/update-release-package-versions.ts X.Y.Z` and `node scripts/sync-tauri-release-version.ts X.Y.Z`, format `apps/desktop-rust/tauri.conf.json` with `bunx oxfmt`. The scripts do not touch the Rust workspace: set `[workspace.package] version` in the root `Cargo.toml` by hand. Then sync both Rust lockfiles (`cargo update --workspace --offline`, and again with `--manifest-path apps/desktop-rust/Cargo.toml`) and the four workspace versions in `bun.lock` (`bun install --lockfile-only && bun install --frozen-lockfile`).
 > 2. Update `CHANGELOG.md`, `apps/web/src/whatsNew/entries.ts`, and the latest version line in `README.md`.

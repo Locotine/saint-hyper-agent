@@ -22,6 +22,36 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.0.4",
+    date: "Dec 25",
+    features: [
+      {
+        id: "learn",
+        title: "Learn With a Private Tutor",
+        description:
+          "Open Learn in the sidebar, type a topic or paste a text, choose the model and effort, and a tutor teaches it with one of six methods. It keeps your progress, so you can continue later or schedule lessons.",
+      },
+      {
+        id: "prompt-suggestions",
+        title: "Your Next Message, Suggested",
+        description:
+          "After a turn, the empty composer shows what you might write next. Press Tab to insert it, or turn it off in Settings → General.",
+      },
+      {
+        id: "compact-when-idle",
+        title: "Compact When Idle",
+        description:
+          "Turn it on in Settings → General and a large chat is summarized while you are away, with every provider and on connected hosts.",
+      },
+      {
+        id: "remote-and-platform-fixes",
+        title: "Steadier on Every System",
+        description:
+          "More of a remote chat runs on its own host, computer use sees windows on Wayland, and many macOS, Windows and Linux problems are fixed.",
+      },
+    ],
+  },
+  {
     version: "2.0.3",
     date: "Dec 25",
     features: [

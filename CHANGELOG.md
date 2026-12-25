@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.0.4 — 2026-12-25
+
+**Learn with a private tutor, get your next message suggested, and let idle chats compact themselves, with every provider. Many fixes for remote chats, macOS, Windows and Linux.**
+
+### Added
+
+- **Learn** in the sidebar: type a topic or paste a text, pick one of six teaching methods or leave it on Auto, choose the model and effort, and a tutor teaches it in a chat. It comments on every answer and keeps your goal and progress in `Documents/Saint/Learning`, so **Continue** goes on where you stopped. Lessons can be scheduled, and an automation you already study with can be shown there. Lessons run on this computer.
+- **Prompt suggestions**: after a turn, the empty composer shows what you might write next, and **Tab** inserts it. Lessons get none, so an answer is never given away. On by default, in **Settings → General**.
+- **Compact when idle**: a chat with a large context is compacted after it has been idle for a while, so the next message starts small. Off by default, in **Settings → General**. This setting and background compaction now also reach connected hosts.
+- The desktop app restarts its server when it stops unexpectedly, and opening Saint a second time on Linux or Windows shows the running window.
+
+### Fixed
+
+- **Remote chats**: `/rename`, accepting or dismissing an automation proposal, "ask in side chat" on a pull request, voice, the Environment panel's automations, usage accounts and AppSnap act on the chat's host instead of this computer. Starting Saint on a host works on more systems, and SSH passphrase prompts wait for each other.
+- **All systems**: deleting, renaming or moving a symlink in the Explorer changed what it pointed to. A name that differs only in case can be used for a rename. A read-only file no longer blocks a worktree snapshot. A flow gate that leaves a process behind ends. An update installs from a finished download, and the server stops only after that.
+- **Linux**: computer use on Wayland lists windows and captures the whole screen, and says why when something is not available. Linux arm64 servers for remote hosts run on older systems again. A background program in the shell's startup file no longer keeps Saint from starting. Voice may use the microphone.
+- **macOS**: starting from the Dock sets a language, **Open in** passes the file to a JetBrains editor that is already running, Quit from the menu asks first, and voice may use the microphone.
+- **Windows**: dev server commands with quotes run, updating Claude no longer fails while its idle processes are open, and **Show in Explorer** handles names with commas and spaces.
+- The first letter typed after an empty input-method composition is kept.
+
+### Not verified
+
+- macOS and Windows changes were compiled and tested by CI only, not tried on real machines. Prompt suggestions and Compact when idle were not tried on a real remote host, which needs this server version.
+- Lessons were tried with Codex and Claude, not with Antigravity or OpenCode.
+- Clicking, typing and browser control on Wayland are still unavailable. OpenCode's free models refuse prompt suggestions.
+
 ## 2.0.3 — 2026-12-25
 
 **Images and Mermaid diagrams zoom on their own on phones, the running-agents capsule leads to the agent that is still working, a quoted reply shows the quoted text, and Saint offers Claude CLI updates.**
