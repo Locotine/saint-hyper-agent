@@ -743,14 +743,16 @@ export function deriveSubagentRunCard(input: {
       (input.parentThreadId
         ? threadById.get(`subagent:${input.parentThreadId}:${subagent.providerThreadId ?? key}`)
         : undefined);
-    const taskEnd = taskEndForLaunch(
-      input.taskEndByToolUseId?.get(subagent.providerThreadId ?? key),
-      member?.launchedAt,
-      member?.nextLaunchedAt,
-    );
+    const latestTaskEnd = input.taskEndByToolUseId?.get(subagent.providerThreadId ?? key);
+    // Continued after it ended (a message to a finished agent) without a launch of its own:
+    // its newest row is at work again.
+    const resumed = latestTaskEnd?.resumedAt !== undefined && member?.nextLaunchedAt === undefined;
+    const taskEnd = resumed
+      ? undefined
+      : taskEndForLaunch(latestTaskEnd, member?.launchedAt, member?.nextLaunchedAt);
     const window: InvocationWindow = {
       startedAtMs: parseTimeMs(member?.launchedAt),
-      endedAtMs: parseTimeMs(taskEnd?.endedAt ?? member?.settledAt),
+      endedAtMs: resumed ? null : parseTimeMs(taskEnd?.endedAt ?? member?.settledAt),
       beforeMs: parseTimeMs(member?.nextLaunchedAt),
     };
     const thread = child ? threadForInvocation(child, window) : undefined;
@@ -773,14 +775,16 @@ export function deriveSubagentRunCard(input: {
         })
       : [];
     const ownPhase = retireLivePhase(
-      directRowPhase({
-        subagent,
-        member,
-        thread,
-        launchTurnLive,
-        taskEnd,
-        background: item.isBackground,
-      }) ?? "starting",
+      resumed
+        ? "running"
+        : (directRowPhase({
+            subagent,
+            member,
+            thread,
+            launchTurnLive,
+            taskEnd,
+            background: item.isBackground,
+          }) ?? "starting"),
       runtimeRetired,
     );
     const phase = ownPhase === "running" && nested.some(isRowLive) ? "waiting" : ownPhase;
@@ -1053,11 +1057,14 @@ export interface RunningAgentsSummary {
   count: number;
   /** Transcript entry to bring into view: the newest card or agent row still at work. */
   targetEntryId: string | null;
+  /** The newest running agent's own chat, for one no transcript row stands for. */
+  targetThreadId: ThreadId | null;
 }
 
 export const NO_RUNNING_AGENTS: RunningAgentsSummary = Object.freeze({
   count: 0,
   targetEntryId: null,
+  targetThreadId: null,
 });
 
 const AGENT_LAUNCH_TOOLS = new Set(["task", "subtask", "agent", "spawnagent"]);
@@ -1101,12 +1108,14 @@ export function summarizeRunningAgents(input: {
     countedKeys.add(key);
     countedTaskIds.add(task.taskId);
   }
+  let targetThreadId: ThreadId | null = null;
   for (const threadId of input.runningChildThreadIds) {
     const key = providerThreadIdFromChildId(threadId, input.rootThreadId);
     if (scan.liveThreadIds.has(threadId) || scan.liveProviderThreadIds.has(key)) continue;
     // An agent the task model tracks is counted, or settled, by its task.
     if (tasks.trackedKeys.has(key)) continue;
     countedKeys.add(key);
+    targetThreadId = threadId;
   }
   if (input.liveTurnId !== null) {
     for (const entry of input.entries) {
@@ -1135,7 +1144,7 @@ export function summarizeRunningAgents(input: {
       break;
     }
   }
-  return { count, targetEntryId };
+  return { count, targetEntryId, targetThreadId };
 }
 
 /** A child's own view shares the outcome and clock its launching card reports. */

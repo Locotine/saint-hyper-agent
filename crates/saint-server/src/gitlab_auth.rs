@@ -1262,12 +1262,14 @@ fn build_posix_shim_wrapper(bin_dir: &Path, command_name: &str) -> String {
         r#"#!/bin/sh
 _shim_dir={dir_q}
 _cmd={cmd_q}
-# exec preserves the PID. A real git hook runs in a new process.
-if [ "$SAINT_GITLAB_SHIM_EXEC_PID" = "$$" ]; then
+# exec preserves the PID, so the same command in the same process is this wrapper calling
+# itself. Another command is not: `gitlab-login run git pull` execs git in its own process.
+# A real git hook runs in a new process.
+if [ "$SAINT_GITLAB_SHIM_EXEC_PID" = "$_cmd:$$" ]; then
   echo "$_cmd: recursive Saint shim" >&2
   exit 126
 fi
-export SAINT_GITLAB_SHIM_EXEC_PID=$$
+export SAINT_GITLAB_SHIM_EXEC_PID="$_cmd:$$"
 # External wrappers can spawn a child instead of exec. Allow nested git hooks
 # but bound the chain even when every invocation gets a fresh PID.
 case "${{SAINT_GITLAB_SHIM_DEPTH:-0}}" in
@@ -1806,10 +1808,11 @@ mod tests {
                 .env_clear()
                 .args([
                     "-c",
-                    "export SAINT_GITLAB_SHIM_EXEC_PID=$$; exec \"$1\"",
+                    "export SAINT_GITLAB_SHIM_EXEC_PID=\"$2:$$\"; exec \"$1\"",
                     "test",
                 ])
                 .arg(active.join(name))
+                .arg(name)
                 .output()
                 .unwrap();
             assert_eq!(result.status.code(), Some(126));
@@ -1833,6 +1836,55 @@ exit $?
             assert_eq!(result.status.code(), Some(126));
             assert!(String::from_utf8_lossy(&result.stderr).contains("recursion limit"));
         }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// `gitlab-login run git …` execs git in its own process, so both wrappers see one PID.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapper_may_exec_another_wrapped_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let active = tmp.join("saint-gitlab-git-shim-1-abcd");
+        let real = tmp.join("real");
+        for dir in [&active, &real] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for (file, script) in [
+            (active.join("git"), build_posix_shim_wrapper(&active, "git")),
+            (
+                active.join("gitlab-login"),
+                build_posix_shim_wrapper(&active, "gitlab-login"),
+            ),
+            (
+                real.join("gitlab-login"),
+                "#!/bin/sh\nshift\nexec \"$@\"\n".to_owned(),
+            ),
+            (
+                real.join("git"),
+                "#!/bin/sh\nprintf 'git %s' \"$1\"\n".to_owned(),
+            ),
+        ] {
+            std::fs::write(&file, script).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let result = output_of(
+            std::process::Command::new(active.join("gitlab-login"))
+                .env_clear()
+                .env("PATH", format!("{}:{}", active.display(), real.display()))
+                .args(["run", "git", "pull"]),
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stderr), "");
+        assert_eq!(result.stdout, b"git pull");
+        // Two wrapped commands that exec each other share a PID forever; the depth stops them.
+        std::fs::write(real.join("git"), "#!/bin/sh\nexec gitlab-login run git\n").unwrap();
+        let result = output_of(
+            std::process::Command::new(active.join("git"))
+                .env_clear()
+                .env("PATH", format!("{}:{}", active.display(), real.display())),
+        );
+        assert_eq!(result.status.code(), Some(126));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("recursion limit"));
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

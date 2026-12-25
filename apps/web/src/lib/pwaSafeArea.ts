@@ -214,6 +214,14 @@ function shouldPreventViewportPinchZoom(target: EventTarget | null): boolean {
   return true;
 }
 
+/** A pinch with a finger on an image or diagram that zooms itself is never the app's. */
+function shouldPreventViewportPinch(event: TouchEvent): boolean {
+  return (
+    shouldPreventViewportPinchZoom(event.target) &&
+    [...event.touches].every((touch) => shouldPreventViewportPinchZoom(touch.target))
+  );
+}
+
 function isTouchViewportContext(): boolean {
   if (typeof window === "undefined") return false;
   if (isRunningStandalonePwa()) return true;
@@ -330,7 +338,7 @@ export function installPwaSafeAreaSync(): () => void {
 
   const handleTouchStart = (event: TouchEvent) => {
     if (event.touches.length !== 2) return;
-    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    if (!shouldPreventViewportPinch(event)) return;
     if (event.cancelable) event.preventDefault();
     if (gestureActive) return;
     const first = event.touches[0];
@@ -345,7 +353,7 @@ export function installPwaSafeAreaSync(): () => void {
 
   const handleTouchMove = (event: TouchEvent) => {
     if (event.touches.length <= 1) return;
-    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    if (!shouldPreventViewportPinch(event)) return;
     if (event.cancelable) event.preventDefault();
     if (gestureActive || event.touches.length !== 2) return;
     const first = event.touches[0];

@@ -115,7 +115,7 @@ import { InlineAgentChip } from "./InlineAgentChip";
 import { EditedFileRow } from "./EditedFileRow";
 import { MessageActionButton, MESSAGE_ACTION_ICON_CLASS_NAME } from "./MessageActionButton";
 import { MessageCopyButton } from "./MessageCopyButton";
-import { AssistantSelectionsSummaryChip } from "./AssistantSelectionsSummaryChip";
+import { AssistantSelectionQuotes } from "./AssistantSelectionQuotes";
 import { FileAttachmentChip } from "./FileAttachmentChip";
 import { FileCommentsSummaryChip } from "./FileCommentsSummaryChip";
 import { BrowserAnnotationStrip } from "./BrowserAnnotationStrip";
@@ -2158,11 +2158,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                       hasLeadingMedia={hasLeadingMedia}
                     />
                   )}
-                  {renderedAssistantSelections.length > 0 && (
-                    <div className="mb-1 flex max-w-[240px] flex-wrap justify-end gap-1.5 self-end">
-                      <AssistantSelectionsSummaryChip selections={renderedAssistantSelections} />
-                    </div>
-                  )}
+                  <AssistantSelectionQuotes selections={renderedAssistantSelections} />
                   {renderedBrowserAnnotations.length > 0 && (
                     <div className="mb-1 flex w-full max-w-[28rem] justify-end self-end">
                       <BrowserAnnotationStrip

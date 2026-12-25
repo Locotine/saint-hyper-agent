@@ -34,6 +34,11 @@ describe("deriveSubagentTaskEnds", () => {
       createdAt: "2026-10-10T00:01:03Z",
       payload: { toolUseId: "a", status: "failed" },
     });
+    expect(deriveSubagentTaskEnds([firstEnd, restart]).get("a")).toEqual({
+      outcome: "completed",
+      endedAt: firstEnd.createdAt,
+      resumedAt: restart.createdAt,
+    });
     expect(deriveSubagentTaskEnds([firstEnd, restart, latestEnd]).get("a")).toEqual({
       outcome: "failed",
       endedAt: latestEnd.createdAt,

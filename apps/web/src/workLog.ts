@@ -859,8 +859,14 @@ function subagentOutcomeFromStatus(
 export interface SubagentTaskEnd {
   outcome: "completed" | "failed" | "stopped";
   endedAt: string;
+  /** Set while the task, started again after this end, is still at work. */
+  resumedAt?: string;
   /** The same provider task's previous, already settled invocation. */
   previous?: SubagentTaskEnd;
+}
+
+function withoutResume({ resumedAt: _resumedAt, ...end }: SubagentTaskEnd): SubagentTaskEnd {
+  return end;
 }
 
 /**
@@ -884,8 +890,22 @@ export function deriveSubagentTaskEnds(
       if (ownToolUseId) openToolUseIdByTaskId.set(taskId, ownToolUseId);
       else openToolUseIdByTaskId.delete(taskId);
     }
-    if (activity.kind === "task.started" && ownToolUseId && ends.has(ownToolUseId)) {
-      resumed.add(ownToolUseId);
+    if (activity.kind === "task.started" && ownToolUseId) {
+      const ended = ends.get(ownToolUseId);
+      // Already open again (a retracted stop) is not another continuation.
+      if (ended && !resumed.has(ownToolUseId)) {
+        resumed.add(ownToolUseId);
+        ends.set(ownToolUseId, { ...ended, resumedAt: activity.createdAt });
+      }
+    }
+    if (
+      activity.kind === "task.updated" &&
+      taskId &&
+      subagentOutcomeFromStatus(asTrimmedString(payload?.status))
+    ) {
+      const key = ownToolUseId ?? openToolUseIdByTaskId.get(taskId);
+      const ended = key ? ends.get(key) : undefined;
+      if (key && ended) ends.set(key, withoutResume(ended));
     }
     if (
       activity.kind === "task.updated" &&
@@ -912,7 +932,7 @@ export function deriveSubagentTaskEnds(
       ends.set(toolUseId, {
         outcome,
         endedAt: activity.createdAt,
-        ...(previous ? { previous } : {}),
+        ...(previous ? { previous: withoutResume(previous) } : {}),
       });
       resumed.delete(toolUseId);
     }

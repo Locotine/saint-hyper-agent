@@ -152,8 +152,9 @@ pub(crate) async fn look_up_latest(state: &AppState, statuses: &Value) {
         .filter_map(|status| maintained(state, &settings, status)?.published)
         .filter(|published| state.provider_updates.known_latest(published).is_none())
         .collect();
+    let home_dir = &state.config.home_dir;
     let lookups = unknown.into_iter().map(|published| async move {
-        let version = look_up(&state.http_client, &published).await;
+        let version = look_up(&state.http_client, home_dir, &published).await;
         (published, version)
     });
     let found = futures_util::future::join_all(lookups).await;
@@ -161,8 +162,16 @@ pub(crate) async fn look_up_latest(state: &AppState, statuses: &Value) {
     latest.extend(found.into_iter().map(|(p, v)| (p, (Instant::now(), v))));
 }
 
-async fn look_up(client: &reqwest::Client, published: &Published) -> Option<String> {
+async fn look_up(
+    client: &reqwest::Client,
+    home_dir: &std::path::Path,
+    published: &Published,
+) -> Option<String> {
     let url = match published {
+        Published::ClaudeNative => {
+            let channel = maintenance::claude_release_channel(home_dir);
+            format!("https://registry.npmjs.org/@anthropic-ai%2Fclaude-code/{channel}")
+        }
         Published::Npm(package) => {
             let package = package.replace('/', "%2F");
             format!("https://registry.npmjs.org/{package}/latest")

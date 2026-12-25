@@ -1,7 +1,8 @@
 // FILE: ComposerRunningAgentsCapsule.tsx
 // Purpose: Compact "N agents running" capsule above the composer while any of the
 // thread's subagents is still at work, during the turn and after it settles. A
-// click brings the newest running agent's transcript card into view.
+// click brings the newest running agent's transcript card into view, or opens the
+// agent's own chat when no card stands for it.
 // Layer: Chat composer UI
 // Exports: ComposerRunningAgentsCapsule
 
@@ -13,7 +14,7 @@ import { COMPOSER_STACKED_PANEL_ICON_CLASS_NAME } from "./composerStackedPanelSt
 
 interface ComposerRunningAgentsCapsuleProps {
   count: number;
-  /** Scrolls to the running agent; omitted when no transcript row stands for it. */
+  /** Shows the running agent; omitted when neither a transcript row nor a chat stands for it. */
   onShow?: (() => void) | undefined;
 }
 

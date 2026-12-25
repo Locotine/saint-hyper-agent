@@ -737,7 +737,8 @@ describe("MessagesTimeline", () => {
     );
 
     expect(markup).toContain("please use this");
-    expect(markup).toContain("1 selection");
+    expect(markup).toContain("selected line from assistant");
+    expect(markup).not.toContain("1 selection");
     expect(markup).not.toContain("&lt;assistant_selection&gt;");
   });
 

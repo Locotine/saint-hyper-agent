@@ -11,6 +11,29 @@ use saint_contracts::ProviderKind;
 pub(super) enum Published {
     Npm(&'static str),
     HomebrewCask(&'static str),
+    /// Claude's own installer. It follows the release channel set in Claude's settings,
+    /// published as the npm tag of the same name.
+    ClaudeNative,
+}
+
+/// The npm tag of the release channel Claude's installer follows (`autoUpdatesChannel`).
+pub(super) fn claude_release_channel(home_dir: &Path) -> &'static str {
+    let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|dir| dir.trim().to_string())
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir.join(".claude"));
+    let settings = std::fs::read_to_string(config_dir.join("settings.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    match settings
+        .as_ref()
+        .and_then(|s| s["autoUpdatesChannel"].as_str())
+    {
+        Some("stable") => "stable",
+        _ => "latest",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +194,7 @@ pub(super) fn of(
         }
         ProviderKind::ClaudeAgent if source == Some(Source::Native) => {
             return Maintenance {
-                published: None,
+                published: Some(Published::ClaudeNative),
                 update: update(requested, &["update"], "claude-native"),
             }
         }
@@ -253,6 +276,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_native_follows_the_channel_in_its_settings() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(claude_release_channel(home.path()), "latest");
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        let settings = home.path().join(".claude/settings.json");
+        std::fs::write(&settings, r#"{"autoUpdatesChannel":"stable"}"#).unwrap();
+        assert_eq!(claude_release_channel(home.path()), "stable");
+        std::fs::write(&settings, r#"{"autoUpdatesChannel":"latest"}"#).unwrap();
+        assert_eq!(claude_release_channel(home.path()), "latest");
+    }
+
+    #[test]
     fn the_update_command_follows_the_install() {
         use ProviderKind::{Antigravity, ClaudeAgent, Codex, Opencode};
         let npm = |package| Some(Published::Npm(package));
@@ -304,7 +339,7 @@ mod tests {
                 "/h/.local/share/claude/versions/2.1.0",
                 None,
                 Some("claude update"),
-                None,
+                Some(Published::ClaudeNative),
             ),
             (
                 ClaudeAgent,
@@ -312,7 +347,7 @@ mod tests {
                 "/h/.local/bin/claude",
                 None,
                 Some("/h/.local/bin/claude update"),
-                None,
+                Some(Published::ClaudeNative),
             ),
             (
                 ClaudeAgent,

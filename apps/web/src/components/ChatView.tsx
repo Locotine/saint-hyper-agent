@@ -5909,8 +5909,12 @@ export default function ChatView({
   const handleResetInteractionMode = useStableCallback(resetInteractionMode);
   const closeAgentActivityDetail = useStableCallback(() => setOpenAgentActivityId(null));
   const runningAgentsTargetEntryId = runningAgents.targetEntryId;
+  const runningAgentsTargetThreadId = runningAgents.targetThreadId;
   const onShowRunningAgents = useStableCallback(() => {
-    if (!runningAgentsTargetEntryId) return;
+    if (!runningAgentsTargetEntryId) {
+      if (runningAgentsTargetThreadId) void onNavigateToThread(runningAgentsTargetThreadId);
+      return;
+    }
     // The timeline is hidden under an open agent detail.
     closeAgentActivityDetail();
     timelineControllerRef.current?.scrollToWorkEntry(runningAgentsTargetEntryId);
@@ -6599,7 +6603,11 @@ export default function ChatView({
               {runningAgents.count > 0 ? (
                 <ComposerRunningAgentsCapsule
                   count={runningAgents.count}
-                  onShow={runningAgentsTargetEntryId ? onShowRunningAgents : undefined}
+                  onShow={
+                    runningAgentsTargetEntryId || runningAgentsTargetThreadId
+                      ? onShowRunningAgents
+                      : undefined
+                  }
                 />
               ) : null}
               {showComposerComputerControlEffortHint ? (

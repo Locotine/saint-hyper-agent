@@ -27,6 +27,7 @@ import {
   deriveWorkLogEntries,
   NO_RUNNING_SUBAGENT_TASKS,
   type RunningSubagentTasks,
+  type SubagentTaskEnd,
 } from "../../session-logic";
 
 const PARENT = ThreadId.makeUnsafe("parent");
@@ -942,6 +943,34 @@ describe("scanSubagentRunCards", () => {
     expect([...ended.liveProviderThreadIds]).toEqual(["bg-b"]);
   });
 
+  it("shows a finished agent at work again once it was continued, and points at its card", () => {
+    // The report: "1 agent running" led to cards that all said Done.
+    const folded = foldSubagentRunWorkEntries([
+      spawn(
+        "launch",
+        launchedAtIso,
+        [
+          { threadId: "a", background: true, rawStatus: "completed" },
+          { threadId: "b", background: true },
+        ],
+        "turn-1",
+      ),
+    ]);
+    const end = { outcome: "completed" as const, endedAt: "2026-10-10T00:20:00.000Z" };
+    const scan = scanSubagentRunCards({
+      entries: folded,
+      threads: [],
+      parentThreadId: PARENT,
+      liveTurnId: null,
+      taskEndByToolUseId: new Map<string, SubagentTaskEnd>([
+        ["a", { ...end, resumedAt: "2026-10-10T00:21:00.000Z" }],
+        ["b", end],
+      ]),
+    });
+    expect([...scan.liveProviderThreadIds]).toEqual(["a"]);
+    expect(scan.latestRunningCard).toEqual({ entryId: "subagent-run:launch", runningCount: 1 });
+  });
+
   it("counts an agent resumed by a later card once", () => {
     const folded = foldSubagentRunWorkEntries([
       spawn("first", "2026-10-10T00:00:00.000Z", [{ threadId: "a", isActive: true }], "turn-1"),
@@ -1026,7 +1055,11 @@ describe("summarizeRunningAgents", () => {
       entries: folded,
       liveTurnId: null,
     });
-    expect(summary).toEqual({ count: 3, targetEntryId: "subagent-run:launch" });
+    expect(summary).toEqual({
+      count: 3,
+      targetEntryId: "subagent-run:launch",
+      targetThreadId: `subagent:${PARENT}:antigravity-conv`,
+    });
   });
 
   it("counts an agent resumed after its card settled, and points at that card", () => {
@@ -1050,7 +1083,11 @@ describe("summarizeRunningAgents", () => {
         entries: folded,
         liveTurnId: null,
       });
-    expect(summarize(true)).toEqual({ count: 1, targetEntryId: "subagent-run:launch" });
+    expect(summarize(true)).toEqual({
+      count: 1,
+      targetEntryId: "subagent-run:launch",
+      targetThreadId: null,
+    });
     // Until its end arrives, a task the settled card already shows is not added.
     expect(summarize(false)).toBe(NO_RUNNING_AGENTS);
   });
@@ -1073,7 +1110,11 @@ describe("summarizeRunningAgents", () => {
         entries: [call(status)],
         liveTurnId: liveTurnId ? TurnId.makeUnsafe(liveTurnId) : null,
       });
-    expect(summarize("inProgress", "turn-1")).toEqual({ count: 1, targetEntryId: "opencode-task" });
+    expect(summarize("inProgress", "turn-1")).toEqual({
+      count: 1,
+      targetEntryId: "opencode-task",
+      targetThreadId: null,
+    });
     expect(summarize("completed", "turn-1")).toBe(NO_RUNNING_AGENTS);
     expect(summarize("inProgress", null)).toBe(NO_RUNNING_AGENTS);
     // Droid/Omp report the same call as a task keyed by it.
@@ -1092,7 +1133,7 @@ describe("summarizeRunningAgents", () => {
     expect(summary).toBe(NO_RUNNING_AGENTS);
   });
 
-  it("points at the row of an agent without a card, or nowhere", () => {
+  it("points at the row of an agent without a card, or at its chat", () => {
     const backgroundRow = entry({
       id: "bg-row",
       backgroundTask: {
@@ -1116,7 +1157,7 @@ describe("summarizeRunningAgents", () => {
         entries: [backgroundRow, toolRow],
         liveTurnId: null,
       }),
-    ).toEqual({ count: 1, targetEntryId: "bg-row" });
+    ).toEqual({ count: 1, targetEntryId: "bg-row", targetThreadId: null });
     expect(
       summarizeRunningAgents({
         scan: EMPTY_SUBAGENT_RUN_SCAN,
@@ -1126,7 +1167,7 @@ describe("summarizeRunningAgents", () => {
         entries: [backgroundRow, toolRow],
         liveTurnId: null,
       }),
-    ).toEqual({ count: 1, targetEntryId: "tool-row" });
+    ).toEqual({ count: 1, targetEntryId: "tool-row", targetThreadId: null });
     expect(
       summarizeRunningAgents({
         scan: EMPTY_SUBAGENT_RUN_SCAN,
@@ -1136,7 +1177,7 @@ describe("summarizeRunningAgents", () => {
         entries: [backgroundRow, toolRow],
         liveTurnId: null,
       }),
-    ).toEqual({ count: 1, targetEntryId: null });
+    ).toEqual({ count: 1, targetEntryId: null, targetThreadId: `subagent:${PARENT}:conv` });
   });
 });
 
