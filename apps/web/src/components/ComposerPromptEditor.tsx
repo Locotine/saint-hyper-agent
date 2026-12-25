@@ -104,6 +104,9 @@ const RECENT_EMITTED_VALUE_LIMIT = 16;
 // WebKit (macOS Safari / Linux WebKitGTK) dispatches `compositionend` immediately before the
 // committing `keydown(Enter)` with `isComposing === false` and `keyCode === 13` (WebKit #165004).
 const COMPOSER_POST_COMPOSITION_GRACE_MS = 35;
+// Lexical starts a composition beside an inline token by inserting this character (Firefox uses a
+// non-breaking space, which is real text and stays put).
+const LEXICAL_COMPOSITION_PLACEHOLDER = "\u200b";
 
 const ComposerRemoveTerminalContextContext = createContext<(contextId: string) => void>(() => {});
 
@@ -1360,6 +1363,27 @@ function ComposerPromptEditorInner({
   // composition lifecycle never leaves us stuck or lets a controlled rewrite destroy an
   // actively composed text node.
   useEffect(() => {
+    // A composition that ends empty leaves Lexical's placeholder text node, which Lexical
+    // removes only on a timer. Text typed before then lands in that node and is removed with it,
+    // so the first character after a cancelled composition went missing.
+    const removeEmptyCompositionPlaceholders = () => {
+      editor.update(
+        () => {
+          const placeholders = $getRoot()
+            .getAllTextNodes()
+            .filter((node) => node.getTextContent() === LEXICAL_COMPOSITION_PLACEHOLDER);
+          for (const node of placeholders) {
+            const parent = node.getParent();
+            const index = node.getIndexWithinParent();
+            node.remove();
+            if (parent?.isAttached()) {
+              parent.select(index, index);
+            }
+          }
+        },
+        { discrete: true },
+      );
+    };
     const handleCompositionStart = () => {
       isDomComposingRef.current = true;
       lastCompositionEndAtRef.current = 0;
@@ -1368,6 +1392,9 @@ function ComposerPromptEditorInner({
     const flushAfterComposition = (event: Event) => {
       if (event.type === "compositionend") {
         lastCompositionEndAtRef.current = performance.now();
+        if (!(event as CompositionEvent).data) {
+          removeEmptyCompositionPlaceholders();
+        }
       } else {
         lastCompositionEndAtRef.current = 0;
       }

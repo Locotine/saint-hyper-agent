@@ -264,6 +264,8 @@ describe("ComposerPromptEditor link paste and IME composition", () => {
 
     // End composition and type real Vietnamese text via Chromium input events.
     editor.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "" }));
+    // An empty composition leaves nothing behind, so the next keystroke is kept.
+    expect(ref.current?.readSnapshot().value).toBe(githubUrl);
     await userEvent.type(editor, " kéo repo này");
     await expect.poll(() => ref.current?.readSnapshot().value).toBe(`${githubUrl} kéo repo này`);
     await settleSelection();
