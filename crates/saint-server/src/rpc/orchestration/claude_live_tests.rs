@@ -878,6 +878,13 @@ async fn an_agent_that_needs_the_user_opens_a_turn() {
     dispatch_command(f.state.clone(), stop).await.unwrap();
     f.wait("the agent's end", |f| agent_ends(f) == ["stopped"])
         .await;
+    // Its thread says so right after the notice.
+    for _ in 0..500 {
+        if kid_status(&f).await == "interrupted" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(kid_status(&f).await, "interrupted");
     f.wait("no work", |f| {
         !f.state.turn_runtime.works_in_background(THREAD)

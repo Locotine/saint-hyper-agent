@@ -4648,7 +4648,11 @@ pub(crate) mod tests {
     /// AppState whose settings, database and worktrees live in a fresh temp directory, so
     /// tests never touch the real ~/.saint settings.
     pub(crate) fn isolated_state() -> (Arc<AppState>, PathBuf) {
-        let tmp = std::env::temp_dir().join(format!("saint-sp-test-{}", Uuid::new_v4()));
+        let temp = std::env::temp_dir();
+        // macOS reaches its temp folder through a symlink, and git answers with the real path.
+        #[cfg(unix)]
+        let temp = temp.canonicalize().unwrap();
+        let tmp = temp.join(format!("saint-sp-test-{}", Uuid::new_v4()));
         let mut cfg = crate::config::ServerConfig::from_env_and_args();
         cfg.home_dir = tmp.clone();
         cfg.base_dir = tmp.join("saint-home");

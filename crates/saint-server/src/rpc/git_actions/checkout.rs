@@ -22,26 +22,18 @@ fn reason(error: GitError) -> String {
 /// The files, as a list, that keep Git from changing the working tree.
 fn blocking_files(stderr: &str) -> Option<String> {
     let listed = [
-        (
-            "Your local changes to the following files would be overwritten by ",
-            "Please commit your changes or stash them",
-        ),
-        (
-            "The following untracked working tree files would be overwritten by ",
-            "Please move or remove them",
-        ),
+        "Your local changes to the following files would be overwritten by ",
+        "The following untracked working tree files would be overwritten by ",
     ]
     .into_iter()
-    .find_map(|(start, end)| {
-        let (_, rest) = stderr.split_once(start)?;
-        let (_, rest) = rest.split_once(':')?;
-        Some(rest.split_once(end)?.0)
-    })?;
+    .find_map(|start| stderr.split_once(start)?.1.split_once(':'))?
+    .1;
+    // Git indents the files with a tab. The advice after them is not always there.
     let files: Vec<String> = listed
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|file| format!("  - {file}"))
+        .skip(1)
+        .map_while(|line| line.strip_prefix('\t'))
+        .map(|file| format!("  - {}", file.trim_end()))
         .collect();
     (!files.is_empty()).then(|| files.join("\n"))
 }
@@ -203,6 +195,23 @@ mod tests {
             error.message,
             "Uncommitted changes block checkout to main:\n  - a.txt"
         );
+    }
+
+    #[test]
+    fn blocking_files_are_found_with_and_without_advice() {
+        let start = "error: Your local changes to the following files would be overwritten by \
+                     checkout:\n\ta.txt\n\tsub dir/b.txt\n";
+        let advice = "Please commit your changes or stash them before you switch branches.\n";
+        for end in [advice, "\n", ""] {
+            assert_eq!(
+                blocking_files(&format!("{start}{end}Aborting")).unwrap(),
+                "  - a.txt\n  - sub dir/b.txt"
+            );
+        }
+        let untracked = "error: The following untracked working tree files would be overwritten \
+                         by checkout:\n\tnew.txt\n\nAborting";
+        assert_eq!(blocking_files(untracked).unwrap(), "  - new.txt");
+        assert_eq!(blocking_files("error: pathspec 'x' did not match"), None);
     }
 
     #[test]

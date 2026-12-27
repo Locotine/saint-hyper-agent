@@ -30,7 +30,9 @@ fn sh(cwd: &Path, script: &str) -> String {
 impl Checkout {
     /// `main` with one commit, published to a bare `origin`.
     fn new() -> Self {
-        let root = Scratch::create("git-action-test").unwrap();
+        let mut root = Scratch::create("git-action-test").unwrap();
+        // The shell's `pwd` is the real path, which on macOS is not the one of the temp folder.
+        root.0 = root.0.canonicalize().unwrap();
         let (state, _) = isolated_state();
         // No account answers unless a test installs one.
         let codex = root.0.join("missing-codex");

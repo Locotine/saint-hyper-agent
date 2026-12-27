@@ -1903,9 +1903,10 @@ mod tests {
             let mgr = TerminalManager::new();
             mgr.open(options(&dir.0, "/bin/bash")).unwrap();
             let pid = dir.0.join("pid");
-            // Ignores the polite request, in a process group of its own.
+            // Ignores the polite request, in a process group of its own. The Bash of macOS has
+            // no BASHPID, so a child tells who its parent is.
             let line = format!(
-                "set -m; (trap '' TERM HUP; echo $BASHPID > {0}.new; mv {0}.new {0}; while :; do sleep 0.1; done) &\r",
+                "set -m; (trap '' TERM HUP; sh -c 'echo $PPID' > {0}.new; mv {0}.new {0}; while :; do sleep 0.1; done) &\r",
                 pid.display()
             );
             mgr.write("t", "default", &line).unwrap();
