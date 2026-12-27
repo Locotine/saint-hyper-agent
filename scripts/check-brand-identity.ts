@@ -293,6 +293,15 @@ export function readTrackedFiles(cwd = process.cwd()): BrandIdentityBinaryFile[]
   const paths = entries
     .filter((entry) => !entry.startsWith("160000 "))
     .map((entry) => entry.slice(entry.indexOf("\t") + 1))
+    // New files count before they are added, so a check ahead of the commit sees them.
+    .concat(
+      execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+        cwd,
+        encoding: "utf8",
+      })
+        .split("\0")
+        .filter(Boolean),
+    )
     .filter((path) => !path.includes("/vendor/"));
   return paths.map((path) => ({ path, contents: readFileSync(resolve(cwd, path)) }));
 }

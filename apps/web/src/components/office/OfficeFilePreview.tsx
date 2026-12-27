@@ -1,7 +1,7 @@
 // FILE: OfficeFilePreview.tsx
 // Purpose: Shows Word, Excel and PowerPoint files from this computer or a remote host. The file is
 //          downloaded once, then checked and drawn in workers, so a large document never blocks the
-//          app. Adapted from T3 Code (MIT, see NOTICE).
+//          app. Adapted from an MIT-licensed project; see NOTICE.
 // Layer: Web file-preview component
 // Exports: OfficeFilePreview
 
