@@ -55,4 +55,15 @@ jobs:
         with:
           scope: runtime
       - name: Cargo test
-        run: cargo test --workspace --no-fail-fast --locked
+        shell: bash
+        run: cargo test --workspace --no-fail-fast --locked 2>&1 | tee cargo-test.log
+      # Annotations are readable without opening the log.
+      - name: Name the failed tests
+        if: failure()
+        shell: bash
+        run: |
+          tr -d '\r' < cargo-test.log | awk '
+            /^---- .* stdout ----$/ { if (text) print "::error::" text; text = $2; lines = 0; next }
+            /^failures:$/ { if (text) print "::error::" text; text = ""; next }
+            text && NF && lines < 12 { gsub(/%/, "%25"); text = text "%0A" substr($0, 1, 400); lines++ }
+          ' | head -n 10
