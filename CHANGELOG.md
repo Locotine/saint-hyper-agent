@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.1.0 — 2026-12-27
+
+**Open Word, Excel and PowerPoint files, find every file of every chat in the Library, see what a turn cost, and let a hub wait for quota. Moving work between branches and worktrees no longer loses anything.**
+
+### Added
+
+- **Library** in the sidebar: the images, PDFs and other files of all chats on this computer, newest first, with a type filter and search.
+- Word, Excel, PowerPoint and PDF files open inside Saint, read-only, also on connected hosts.
+- The cost of a turn stands beside the time under its answer; the tooltip splits it between the chat and its subagents. Codex reports no price and shows tokens.
+- **Wait for quota** in a hub's settings: at 80, 90 or 95 % of a usage limit, new work stays queued and starts by itself when quota is available again. Off by default.
+- The context window can be chosen for Claude, Codex and OpenCode, and Claude's model list can be refreshed in Settings.
+- Subagents show their real status, a subagent's own subagents are listed under it, and none runs at a higher effort than its chat.
+- A notice when a Claude hook names a command that does not exist, and a divider with **Check authentication** where a Claude login expired.
+- `scripts/benchmark-saint.ts` compares the cost, model calls and solved tasks of two Saint versions.
+
+### Changed
+
+- Long chats, the sidebar and the board scroll smoothly because only what is visible is drawn. Claude starts faster.
+- Fewer tokens: shorter instructions, a trimmed copy of long shell output for Claude in Full access, suggestions from the provider's cheapest model, and a question before a large idle Claude chat is resumed (**Ask before resuming a long idle session**, now on by default).
+- A thread's worktree is removed after 7 idle days when nothing in it would be lost, as for archived threads.
+- After an edit, an agent waits at most 1.5 seconds for the type check and is told when it did not finish.
+
+### Fixed
+
+- **Handing a thread to a worktree or back** moves uncommitted and untracked files too, and puts everything back when a step fails. It never overwrites a local edit of the same file.
+- **New worktrees** get untracked folders and the files named in `.worktreeinclude`. Starting from the upstream branch no longer drops commits that were not pushed. A failed copy is reported and leaves no half-made worktree.
+- **Switching branches** says which files block it and offers to stash them, and a remote branch opens its local branch instead of a detached HEAD.
+- **Changes that could not be saved are reported.** Many failed database and file writes, also when revoking a client or logging out, used to look like success.
+- Saving a file that changed on disk asks what to do, answering an approval that was answered elsewhere refreshes the chat, and opening a path in a closed terminal starts the terminal again.
+- **Windows**: GitLab login and thread clean-up no longer flash a console window. **Windows, macOS and Linux**: process diagnostics show real memory use and child processes.
+
+### Not verified
+
+- macOS was compiled and tested by CI only. Real models were not used to test the shell output trimming, a hub waiting for quota, or the benchmark.
+- Handing a thread over does not publish its branch; push it yourself first when others need it.
+- GitLab login needs `sh`, which Git for Windows includes.
+
 ## 2.0.4 — 2026-12-25
 
 **Learn with a private tutor, get your next message suggested, and let idle chats compact themselves, with every provider. Many fixes for remote chats, macOS, Windows and Linux.**

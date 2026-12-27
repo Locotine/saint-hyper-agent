@@ -22,6 +22,42 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.1.0",
+    date: "Dec 27",
+    features: [
+      {
+        id: "office-files",
+        title: "Open Word, Excel and PowerPoint",
+        description:
+          "Office files and PDFs open as pages, sheets and slides inside Saint, read-only, on this computer and on connected hosts.",
+      },
+      {
+        id: "library",
+        title: "Every File in One Library",
+        description:
+          "Open Library in the sidebar to find the images, PDFs and other files of all your chats, by type, file name or chat title.",
+      },
+      {
+        id: "turn-cost",
+        title: "See What a Turn Cost",
+        description:
+          "The price stands beside the time under each answer. Its tooltip splits it between the chat and its subagents.",
+      },
+      {
+        id: "wait-for-quota",
+        title: "Hubs That Wait for Quota",
+        description:
+          "Pick a limit in a hub's settings and new work stays queued near it, then starts by itself when quota is available again.",
+      },
+      {
+        id: "safer-worktrees",
+        title: "Branches and Worktrees Keep Your Work",
+        description:
+          "Handing over a thread, starting a worktree and switching branches carry uncommitted files along, or put everything back and say why.",
+      },
+    ],
+  },
+  {
     version: "2.0.4",
     date: "Dec 25",
     features: [
