@@ -374,26 +374,30 @@ export function deriveContextWindowMeterDisplay(
 export function deriveCumulativeCostUsd(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
 ): number | null {
-  let turnDeltaTotal = 0;
-  let latestCumulative: number | null = null;
-  let foundTurnDelta = false;
+  // A provider that reports `cumulativeCostUsd` gives a running session total; a provider that
+  // reports only `totalCostUsd` gives a per-turn delta. When both appear, the latest cumulative
+  // already includes every delta up to its own turn, so only deltas seen *after* it may be added.
+  // Summing all deltas on top of the cumulative double-counted the earlier ones.
+  let cumulativeBase: number | null = null;
+  let deltaSinceCumulative = 0;
+  let foundAny = false;
   for (const activity of activities) {
     if (activity.kind !== "turn.completed") continue;
     const payload = asRecord(activity.payload);
     const cumulativeCost = asFiniteNumber(payload?.cumulativeCostUsd);
     if (cumulativeCost !== null) {
-      latestCumulative = cumulativeCost;
+      cumulativeBase = cumulativeCost;
+      deltaSinceCumulative = 0;
+      foundAny = true;
       continue;
     }
     const cost = asFiniteNumber(payload?.totalCostUsd);
     if (cost === null) continue;
-    turnDeltaTotal += cost;
-    foundTurnDelta = true;
+    deltaSinceCumulative += cost;
+    foundAny = true;
   }
-  if (latestCumulative !== null) {
-    return latestCumulative + turnDeltaTotal;
-  }
-  return foundTurnDelta ? turnDeltaTotal : null;
+  if (!foundAny) return null;
+  return (cumulativeBase ?? 0) + deltaSinceCumulative;
 }
 
 function formatContextWindowSelectionLabel(value: string | null | undefined): string | null {

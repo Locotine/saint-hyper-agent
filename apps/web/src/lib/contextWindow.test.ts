@@ -282,6 +282,16 @@ describe("contextWindow", () => {
     ).toBe(0.25);
   });
 
+  it("does not double-count per-turn deltas that precede the latest cumulative total", () => {
+    expect(
+      deriveCumulativeCostUsd([
+        makeActivity("turn-1", "turn.completed", { totalCostUsd: 0.3 }),
+        makeActivity("turn-2", "turn.completed", { cumulativeCostUsd: 1 }),
+        makeActivity("turn-3", "turn.completed", { totalCostUsd: 0.5 }),
+      ]),
+    ).toBeCloseTo(1.5);
+  });
+
   it("marks a selected Claude context window as pending when the live session differs", () => {
     const snapshot = deriveLatestContextWindowState([
       makeActivity("activity-1", "context-window.updated", {

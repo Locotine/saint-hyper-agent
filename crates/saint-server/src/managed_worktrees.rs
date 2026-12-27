@@ -747,12 +747,16 @@ fn remove_safely(worktrees_dir: &Path, snapshots_dir: &Path, candidate: &Removal
         if idle && checked_out_branch(path).is_none() {
             return Ok(false);
         }
-        if !snapshot.join(SNAPSHOT_MANIFEST_FILENAME).is_file() {
-            snapshot_worktree(path, &snapshot)?;
-        }
-        match git(path, &["status", "--porcelain=v1", "-z"]) {
+        // Always re-snapshot right before removal: an earlier snapshot taken while the worktree
+        // was dirty goes stale once the thread is restored, worked on and re-archived, and a
+        // stale recovery net can orphan newer work.
+        snapshot_worktree(path, &snapshot)?;
+        // `--ignored` matters: `git worktree remove` deletes ignored files too, but a plain
+        // `status --porcelain` never lists them, so a worktree whose only content is an ignored
+        // `.env` or local SQLite looked clean and was deleted without warning. Refuse instead.
+        match git(path, &["status", "--porcelain=v1", "--ignored", "-z"]) {
             Ok(status) if !status.is_empty() => {
-                tracing::warn!(thread_id = %candidate.thread_id, worktree = %entry.path, reason = ?candidate.reason, "managed worktree cleanup skipped dirty worktree; refusing silent data loss");
+                tracing::warn!(thread_id = %candidate.thread_id, worktree = %entry.path, reason = ?candidate.reason, "managed worktree cleanup skipped a worktree with uncommitted or ignored files; refusing silent data loss");
                 return Ok(false);
             }
             Ok(_) => {}

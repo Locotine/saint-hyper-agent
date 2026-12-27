@@ -475,7 +475,7 @@ export default function BranchToolbar({
   const canSwitchToLocal = Boolean(
     !usesFixedLocalWorkspace && !envLocked && effectiveEnvMode === "worktree",
   );
-  const showEnvPicker = effectiveEnvMode === "local" || canSwitchToLocal;
+  const showEnvPicker = effectiveEnvMode === "local" || canSwitchToLocal || canHandoffToLocal;
 
   const usageSummary = useProviderUsageSummary({
     provider: activeProvider,

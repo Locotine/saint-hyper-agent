@@ -12,6 +12,9 @@ use crate::{git_branch_merge_base, git_resolve_commit, run_git, GitError};
 /// The tree without files, which every repository knows.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const PATCH: &[&str] = &[
+    // Emit UTF-8 paths verbatim instead of octal-escaped (e.g. Vietnamese filenames).
+    "-c",
+    "core.quotePath=false",
     "diff",
     "--patch",
     "--no-color",
@@ -20,7 +23,14 @@ const PATCH: &[&str] = &[
     "--src-prefix=a/",
     "--dst-prefix=b/",
 ];
-const NUMSTAT: &[&str] = &["diff", "--numstat", "--no-color", "--no-ext-diff"];
+const NUMSTAT: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--numstat",
+    "--no-color",
+    "--no-ext-diff",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitPatch {

@@ -297,7 +297,14 @@ fn default_workspace_roots(user_home: &std::path::Path) -> (PathBuf, PathBuf, Pa
 
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']);
-    matches!(trimmed, "127.0.0.1" | "localhost" | "::1") || trimmed.starts_with("127.")
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // Only a literal loopback IP is trusted. A hostname such as "127.evil.example"
+    // parses as no IP and must be rejected: it could resolve anywhere (DNS rebinding).
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn is_wildcard_host(host: &str) -> bool {

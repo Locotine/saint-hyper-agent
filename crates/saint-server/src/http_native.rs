@@ -233,6 +233,16 @@ fn unauthorized_response(headers: &HeaderMap) -> Response {
     resp
 }
 
+fn untrusted_host_response(headers: &HeaderMap) -> Response {
+    let mut resp = (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "Untrusted Host header." })),
+    )
+        .into_response();
+    attach_dev_cors_headers(&mut resp, headers);
+    resp
+}
+
 pub async fn get_ws_negotiate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -512,6 +522,9 @@ pub async fn get_workspace_download(
     uri: axum::http::Uri,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if auth::should_reject_untrusted_host(&headers, &state.config) {
+        return untrusted_host_response(&headers);
+    }
     if state.config.requires_auth() {
         let Some(session) = auth::authenticate_request(&state, &headers, uri.query()) else {
             return unauthorized_response(&headers);
@@ -929,6 +942,9 @@ pub async fn get_local_image(
     uri: axum::http::Uri,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if auth::should_reject_untrusted_host(&headers, &state.config) {
+        return untrusted_host_response(&headers);
+    }
     if !is_authorized(&state, &headers, uri.query()) {
         return unauthorized_response(&headers);
     }

@@ -310,6 +310,43 @@ pub fn should_reject_untrusted_origin(headers: &HeaderMap, config: &ServerConfig
     !is_trusted_origin(raw, headers, config)
 }
 
+/// A trusted `Host` header defends against DNS rebinding: a page on an attacker's
+/// domain that resolves to 127.0.0.1 still carries its own `Host`, which must not be
+/// treated as the server's own. Returns true only for loopback, the configured bind
+/// host, a wildcard bind, or the configured public URL's host.
+pub fn is_trusted_host(headers: &HeaderMap, config: &ServerConfig) -> bool {
+    let Some(host_hdr) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        // Same-process and native clients send no Host; only network clients do.
+        return true;
+    };
+    let host_only = if let Some(rest) = host_hdr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(host_hdr)
+    } else {
+        host_hdr.split(':').next().unwrap_or(host_hdr)
+    };
+    if is_loopback_host(host_only)
+        || is_wildcard_host(&config.host)
+        || host_only.eq_ignore_ascii_case(&config.host)
+    {
+        return true;
+    }
+    if let Some(pub_url) = &config.public_url {
+        if let Ok(parsed) = reqwest::Url::parse(pub_url) {
+            if parsed
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(host_only))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn should_reject_untrusted_host(headers: &HeaderMap, config: &ServerConfig) -> bool {
+    !is_trusted_host(headers, config)
+}
+
 pub fn should_reject_mutation_origin(
     headers: &HeaderMap,
     config: &ServerConfig,

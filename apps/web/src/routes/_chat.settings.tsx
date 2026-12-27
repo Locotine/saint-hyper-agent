@@ -336,6 +336,59 @@ type BooleanSettingKey = {
   [Key in keyof AppSettings]-?: AppSettings[Key] extends boolean ? Key : never;
 }[keyof AppSettings];
 
+// A numeric font-size field that keeps a local draft while focused so the user can type
+// multi-digit values; the value is clamped into range only on blur or Enter (committing an
+// out-of-range partial value on every keystroke made it impossible to type a new number).
+function FontSizeField({
+  value,
+  min,
+  max,
+  normalize,
+  onCommit,
+  ariaLabel,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  normalize: (value: number) => number;
+  onCommit: (value: number) => void;
+  ariaLabel: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    if (draft === null) return;
+    const trimmed = draft.trim();
+    if (trimmed.length > 0) {
+      onCommit(normalize(Number(trimmed)));
+    }
+    setDraft(null);
+  };
+  return (
+    <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
+      <Input
+        type="number"
+        size="sm"
+        min={min}
+        max={max}
+        step={1}
+        inputMode="numeric"
+        variant="soft"
+        className="w-full text-right sm:w-20"
+        value={draft ?? String(value)}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.currentTarget.blur();
+          }
+        }}
+        aria-label={ariaLabel}
+      />
+      <span className="text-ui leading-snug text-muted-foreground">px</span>
+    </div>
+  );
+}
+
 // ── Route screen ───────────────────────────────────────────────────────────
 
 function SettingsRouteView() {
@@ -1275,28 +1328,14 @@ function SettingsRouteView() {
             ) : null
           }
           control={
-            <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
-              <Input
-                type="number"
-                size="sm"
-                min={MIN_CHAT_FONT_SIZE_PX}
-                max={MAX_CHAT_FONT_SIZE_PX}
-                step={1}
-                inputMode="numeric"
-                variant="soft"
-                className="w-full text-right sm:w-20"
-                value={String(settings.chatFontSizePx)}
-                onChange={(event) => {
-                  const nextValue = event.target.value.trim();
-                  if (nextValue.length === 0) return;
-                  updateSettings({
-                    chatFontSizePx: normalizeChatFontSizePx(Number(nextValue)),
-                  });
-                }}
-                aria-label="Base font size in pixels"
-              />
-              <span className="text-ui leading-snug text-muted-foreground">px</span>
-            </div>
+            <FontSizeField
+              value={settings.chatFontSizePx}
+              min={MIN_CHAT_FONT_SIZE_PX}
+              max={MAX_CHAT_FONT_SIZE_PX}
+              normalize={normalizeChatFontSizePx}
+              onCommit={(chatFontSizePx) => updateSettings({ chatFontSizePx })}
+              ariaLabel="Base font size in pixels"
+            />
           }
         />
 
@@ -1316,28 +1355,14 @@ function SettingsRouteView() {
             ) : null
           }
           control={
-            <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
-              <Input
-                type="number"
-                size="sm"
-                min={MIN_TERMINAL_FONT_SIZE_PX}
-                max={MAX_TERMINAL_FONT_SIZE_PX}
-                step={1}
-                inputMode="numeric"
-                variant="soft"
-                className="w-full text-right sm:w-20"
-                value={String(settings.terminalFontSizePx)}
-                onChange={(event) => {
-                  const nextValue = event.target.value.trim();
-                  if (nextValue.length === 0) return;
-                  updateSettings({
-                    terminalFontSizePx: normalizeTerminalFontSizePx(Number(nextValue)),
-                  });
-                }}
-                aria-label="Terminal font size in pixels"
-              />
-              <span className="text-ui leading-snug text-muted-foreground">px</span>
-            </div>
+            <FontSizeField
+              value={settings.terminalFontSizePx}
+              min={MIN_TERMINAL_FONT_SIZE_PX}
+              max={MAX_TERMINAL_FONT_SIZE_PX}
+              normalize={normalizeTerminalFontSizePx}
+              onCommit={(terminalFontSizePx) => updateSettings({ terminalFontSizePx })}
+              ariaLabel="Terminal font size in pixels"
+            />
           }
         />
 

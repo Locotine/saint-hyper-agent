@@ -847,6 +847,15 @@ pub(crate) async fn dispatch_command_scoped(
                 normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate))
             } else {
                 let p = Path::new(raw_root);
+                // A relative path would resolve against the server's own working directory and
+                // silently create a project folder there (and `create_dir_all` would materialize
+                // it). Only an absolute path names a real location the user meant.
+                if !p.is_absolute() {
+                    return Err(RpcError::with_code(
+                        format!("Project path must be an absolute path: {raw_root}"),
+                        "ORCHESTRATION_COMMAND_REJECTED",
+                    ));
+                }
                 if !p.exists() && create_if_missing {
                     std::fs::create_dir_all(p).map_err(|error| {
                         RpcError::new(format!("Failed to create workspace directory: {error}"))
@@ -1727,15 +1736,16 @@ pub(crate) async fn dispatch_command_scoped(
                         if let Some(ctx) = handoff_ctx {
                             return Some(ctx);
                         }
-                        if has_imported {
-                            let t_title = thread["title"].as_str().unwrap_or("Thread");
-                            return crate::provider_runtime::build_handoff_bootstrap_context(
-                                t_title,
-                                "fork/handoff",
-                                msgs,
-                            );
-                        }
-                        None
+                        // After an edit/resend or checkpoint revert the provider session is
+                        // cleared, so the next turn starts with no cursor. Rebuild the prior
+                        // transcript as bootstrap context from whatever messages remain — not only
+                        // for fork/handoff imports — otherwise the agent forgets the whole
+                        // conversation the user can still see on screen. Empty history yields None.
+                        let t_title = thread["title"].as_str().unwrap_or("Thread");
+                        let reason = if has_imported { "fork/handoff" } else { "edit/revert" };
+                        crate::provider_runtime::build_handoff_bootstrap_context(
+                            t_title, reason, msgs,
+                        )
                     });
                     if let Some(ctx) = bootstrap {
                         format!("{ctx}\n\n{base_prompt}")

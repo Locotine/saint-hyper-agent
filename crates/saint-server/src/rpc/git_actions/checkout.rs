@@ -106,9 +106,19 @@ pub(crate) fn stash_and_checkout(cwd: &Path, branch: &str) -> Result<(), RpcErro
         tracing::warn!(%error, hash, "Could not apply the stash after switching branches");
         if switched.is_ok() {
             // The new branch was clean before the stash was applied; the work is in the stash.
-            for args in [&["reset", "--hard"][..], &["clean", "-fd"]] {
-                if let Err(error) = git(cwd, args) {
-                    tracing::warn!(%error, "Could not undo a partly applied stash");
+            // Undo the tracked part with `reset --hard`.
+            if let Err(error) = git(cwd, &["reset", "--hard"]) {
+                tracing::warn!(%error, "Could not undo a partly applied stash");
+            }
+            // Remove ONLY the untracked files the stash itself carried (its `^3` tree), never a
+            // blanket `clean -fd`: that permanently deleted pre-existing untracked or ignored
+            // files (e.g. a `.env` ignored on the source branch but not on the target) that were
+            // never in the stash, while the message still claimed the work was saved.
+            if let Ok(untracked) =
+                git(cwd, &["ls-tree", "-r", "-z", "--name-only", &format!("{hash}^3")])
+            {
+                for rel in untracked.split('\0').filter(|path| !path.is_empty()) {
+                    let _ = std::fs::remove_file(cwd.join(rel));
                 }
             }
         }
@@ -230,6 +240,25 @@ mod tests {
         assert_eq!(git(&local, &["status", "--porcelain"]).unwrap(), "");
         let kept = git(&local, &["show", "stash@{0}:a.txt"]).unwrap();
         assert_eq!(kept.trim(), "mine");
+    }
+
+    #[test]
+    fn a_conflicted_stash_switch_keeps_an_ignored_file_it_never_stashed() {
+        let (_root, local) = clone();
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        // On `other`, ignore `.env`; `main` does not. `stash push -u` skips ignored files, so
+        // `.env` is never in the stash and must not be deleted when the stash apply conflicts.
+        checkout(&local, "origin/other").unwrap();
+        std::fs::write(local.join(".gitignore"), ".env\n").unwrap();
+        git(&local, &["add", ".gitignore"]).unwrap();
+        git(&local, &[&identity[..], &["commit", "-qm", "ignore env"]].concat()).unwrap();
+        std::fs::write(local.join(".env"), "SECRET=keep\n").unwrap();
+        std::fs::write(local.join("a.txt"), "mine\n").unwrap();
+        let error = stash_and_checkout(&local, "main").unwrap_err();
+        assert!(error.message.starts_with("Stash could not be applied"), "{}", error.message);
+        assert_eq!(head(&local), "main");
+        assert!(local.join(".env").exists(), ".env was deleted by the stash undo");
+        assert_eq!(std::fs::read_to_string(local.join(".env")).unwrap(), "SECRET=keep\n");
     }
 
     #[test]

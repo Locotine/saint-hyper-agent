@@ -207,6 +207,30 @@ fn to_local(request: &Request) -> Result<Value, String> {
     if target.is_none() && commit.is_none() {
         return Err("Cannot hand off to Local because the worktree thread does not have a recoverable HEAD reference.".into());
     }
+    // A commit the agent made on a detached HEAD lives only on the worktree's HEAD; removing the
+    // worktree below would orphan it (recoverable only by its hash). If the branch we are about
+    // to check out does not already contain that commit, create a rescue branch at it and hand
+    // off onto that branch, so committed work is never silently lost.
+    let target = match (&on, &commit) {
+        (None, Some(commit)) => {
+            let contained = target.as_deref().is_some_and(|branch| {
+                git(worktree, &["merge-base", "--is-ancestor", commit.as_str(), branch]).is_ok()
+            });
+            if contained {
+                target
+            } else {
+                let name = format!("saint/rescued-{}", &commit[..commit.len().min(8)]);
+                match git(worktree, &["branch", "--force", name.as_str(), commit.as_str()]) {
+                    Ok(_) => Some(name),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not rescue a detached-HEAD commit before handoff");
+                        target
+                    }
+                }
+            }
+        }
+        _ => target,
+    };
     let local = Local {
         cwd,
         branch: branch(cwd)?,

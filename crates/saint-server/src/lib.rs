@@ -704,6 +704,13 @@ async fn guard_internal_rust_routes(
         )
             .into_response();
     }
+    if auth::should_reject_untrusted_host(request.headers(), &state.config) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Untrusted Host header." })),
+        )
+            .into_response();
+    }
     if state.config.requires_auth()
         && auth::authenticate_request(&state, request.headers(), request.uri().query()).is_none()
     {
