@@ -15,6 +15,9 @@ on:
       - "crates/**"
       - ".github/workflows/rust-server-ci.yml"
 
+  # For a run that GitHub cancelled because no macOS runner was free.
+  workflow_dispatch:
+
 jobs:
   test:
     runs-on: ubuntu-24.04
