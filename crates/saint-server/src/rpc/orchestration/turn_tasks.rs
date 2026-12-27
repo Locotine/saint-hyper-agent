@@ -97,6 +97,17 @@ pub(super) async fn stop_subagent(state: &Arc<AppState>, thread: &str) -> bool {
     send(state, &owner, thread, command, kind, summary).await
 }
 
+/// Whether `thread` is a subagent at work in a turn of its parent.
+pub(super) fn runs_for_its_parent(state: &AppState, thread: &str) -> bool {
+    let Some((owner, _)) = owner_of(state, thread) else {
+        return false;
+    };
+    let db = state.db.as_ref().and_then(|db| db.lock().ok());
+    let row = db.and_then(|db| db.get_thread_shell_json(thread).ok().flatten());
+    state.turn_runtime.is_occupied(&owner)
+        && row.is_some_and(|row| row["session"]["status"] == "running")
+}
+
 /// The thread whose turn runs the subagent `thread`, and the id its provider knows it by.
 fn owner_of(state: &AppState, thread: &str) -> Option<(String, String)> {
     let db = state.db.as_ref()?.lock().ok()?;
@@ -236,7 +247,7 @@ pub(crate) struct CodexTasks {
 
 impl CodexTasks {
     pub fn on_notification(&mut self, provider_thread: &str, method: &str, params: &Value) {
-        if method == "turn/completed" {
+        if matches!(method, "turn/completed" | "turn/aborted") {
             self.turns.remove(provider_thread);
             return;
         }

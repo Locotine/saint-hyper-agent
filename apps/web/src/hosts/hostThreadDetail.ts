@@ -13,7 +13,9 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { refreshGitQueriesForCwdsAfterActivity } from "../lib/gitReactQuery";
 import { invalidateProjectFileQueriesForCwdsAfterActivity } from "../lib/projectReactQuery";
+import { registerIdleCacheReclaimer } from "../lib/rendererIdleCacheRegistry";
 import { coalesceOrchestrationUiEvents } from "../orchestrationEventCoalescing";
+import { flushBackgroundShellUpdates } from "../routes/-backgroundShellBatch";
 import {
   getProjectFileInvalidationThreadIdForEvent,
   getTurnDiffInvalidationThreadIdForEvent,
@@ -79,8 +81,15 @@ function touchRemoteThreadLru(hostId: HostId, threadId: ThreadId): Set<ThreadId>
   return lru;
 }
 
+/** Whether a view currently shows this remote thread, so its updates must not wait. */
+export function isRemoteHostThreadFollowed(hostId: HostId, threadId: ThreadId): boolean {
+  return (activeRemoteThreadCountsByHost.get(hostId)?.get(threadId) ?? 0) > 0;
+}
+
 export function retainRemoteHostThreadDetail(hostId: HostId, threadId: ThreadId): void {
   if (hostId === LOCAL_HOST_ID) return;
+  // The view starts from the newest shell, and its detail snapshot must not land under an older one.
+  flushBackgroundShellUpdates();
   let counts = activeRemoteThreadCountsByHost.get(hostId);
   if (!counts) {
     counts = new Map<ThreadId, number>();
@@ -109,8 +118,13 @@ export function releaseRemoteHostThreadDetail(
     }
   }
 
-  const lru = touchRemoteThreadLru(hostId, threadId);
-  if (lru.size <= MAX_REMOTE_HOST_RETAINED_THREAD_DETAILS) {
+  touchRemoteThreadLru(hostId, threadId);
+  trimRemoteHostThreadDetails(hostId, store);
+}
+
+function trimRemoteHostThreadDetails(hostId: HostId, store: Pick<HostStore, "getState">): void {
+  const lru = remoteThreadDetailLruByHost.get(hostId);
+  if (!lru || lru.size <= MAX_REMOTE_HOST_RETAINED_THREAD_DETAILS) {
     return;
   }
 
@@ -133,6 +147,15 @@ export function releaseRemoteHostThreadDetail(
     remoteThreadDetailLruByHost.delete(hostId);
   }
 }
+
+// A thread that was still working when its view closed is kept past the cap; nothing else looks at
+// it again once it settles, so an idle pass brings each host back under the cap.
+registerIdleCacheReclaimer(() => {
+  for (const hostId of remoteThreadDetailLruByHost.keys()) {
+    const store = hostStores.peek(hostId);
+    if (store) trimRemoteHostThreadDetails(hostId, store);
+  }
+});
 
 export function clearRemoteHostThreadDetailTracking(hostId: HostId): void {
   activeRemoteThreadCountsByHost.delete(hostId);

@@ -94,6 +94,7 @@ export type AntigravityModelOptions = typeof AntigravityModelOptions.Type;
 export const OpenCodeModelOptions = Schema.Struct({
   variant: Schema.optional(TrimmedNonEmptyString),
   agent: Schema.optional(TrimmedNonEmptyString),
+  contextWindow: Schema.optional(TrimmedNonEmptyString),
 });
 export type OpenCodeModelOptions = typeof OpenCodeModelOptions.Type;
 

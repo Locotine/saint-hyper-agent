@@ -1,113 +1,82 @@
 {
-  "version": "1.0",
-  "description": "Saint Fast Harness Phase 0-3 deterministic 12-task accuracy & speedup suite (runs against both TS fallback and live Rust fast_tools_host bridge).",
+  "version": "2.0",
+  "description": "Small coding tasks a Saint thread solves on its own. `check` runs in the workspace after the turn; `answer` is what the reply must contain. `solution` is for the fake CLI and the suite's own test.",
   "tasks": [
     {
-      "id": "t01-outline-read",
-      "tier": "simple",
-      "kind": "read_outline",
-      "description": "Read file outline without loading function bodies",
-      "file": "src/calc.ts",
-      "expectSymbols": ["add", "multiply", "Calculator"]
+      "id": "fix-failing-test",
+      "prompt": "`node --test` fails in this project. Fix the bug in the source, not in the test.",
+      "files": {
+        "package.json": "{ \"name\": \"cart\", \"type\": \"module\" }\n",
+        "src/cart.js": "export function total(items) {\n  let sum = 0;\n  for (let i = 1; i < items.length; i += 1) {\n    sum += items[i].price * items[i].count;\n  }\n  return sum;\n}\n",
+        "test/cart.test.js": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { total } from \"../src/cart.js\";\n\ntest(\"adds every line\", () => {\n  assert.equal(total([{ price: 2, count: 3 }, { price: 5, count: 1 }]), 11);\n});\n"
+      },
+      "check": "import assert from \"node:assert/strict\"; const { total } = await import(root + \"src/cart.js\"); assert.equal(total([{ price: 2, count: 3 }, { price: 5, count: 1 }]), 11); assert.equal(total([]), 0); assert.match(read(\"test/cart.test.js\"), /, 11\\)/);",
+      "solution": {
+        "files": {
+          "src/cart.js": "export function total(items) {\n  return items.reduce((sum, item) => sum + item.price * item.count, 0);\n}\n"
+        }
+      }
     },
     {
-      "id": "t02-symbol-read",
-      "tier": "simple",
-      "kind": "read_symbol",
-      "description": "Read a single symbol span with hash anchors",
-      "file": "src/calc.ts",
-      "symbol": "multiply",
-      "expectContains": "return a * b;"
+      "id": "rename-across-files",
+      "prompt": "Rename the function `getUsr` to `findUser` everywhere in this project, including the documentation. Change nothing else.",
+      "files": {
+        "package.json": "{ \"name\": \"users\", \"type\": \"module\" }\n",
+        "src/users.js": "const users = [{ id: 1, name: \"Ada\" }];\n\nexport function getUsr(id) {\n  return users.find((user) => user.id === id);\n}\n",
+        "src/greet.js": "import { getUsr } from \"./users.js\";\n\nexport const greet = (id) => `Hello ${getUsr(id)?.name ?? \"stranger\"}`;\n",
+        "src/exists.js": "import { getUsr } from \"./users.js\";\n\nexport const exists = (id) => getUsr(id) !== undefined;\n",
+        "README.md": "# Users\n\nCall `getUsr(id)` to read one user.\n"
+      },
+      "check": "import assert from \"node:assert/strict\"; const { greet } = await import(root + \"src/greet.js\"); const { exists } = await import(root + \"src/exists.js\"); const users = await import(root + \"src/users.js\"); assert.equal(greet(1), \"Hello Ada\"); assert.equal(greet(2), \"Hello stranger\"); assert.equal(exists(1), true); assert.deepEqual(Object.keys(users), [\"findUser\"]); assert.equal(read(\"README.md\"), \"# Users\\n\\nCall `findUser(id)` to read one user.\\n\");",
+      "solution": {
+        "files": {
+          "src/users.js": "const users = [{ id: 1, name: \"Ada\" }];\n\nexport function findUser(id) {\n  return users.find((user) => user.id === id);\n}\n",
+          "src/greet.js": "import { findUser } from \"./users.js\";\n\nexport const greet = (id) => `Hello ${findUser(id)?.name ?? \"stranger\"}`;\n",
+          "src/exists.js": "import { findUser } from \"./users.js\";\n\nexport const exists = (id) => findUser(id) !== undefined;\n",
+          "README.md": "# Users\n\nCall `findUser(id)` to read one user.\n"
+        }
+      }
     },
     {
-      "id": "t03-etag-unchanged",
-      "tier": "simple",
-      "kind": "read_if_none_match",
-      "description": "Return UNCHANGED with zero body lines on ETag hit",
-      "file": "src/calc.ts"
+      "id": "add-a-feature",
+      "prompt": "Add an exported function `parseDuration(text)` to src/duration.js. It turns text such as `1h 30m`, `45s` or `2m` into a number of seconds and throws a RangeError for anything else, including an empty string.",
+      "files": {
+        "package.json": "{ \"name\": \"duration\", \"type\": \"module\" }\n",
+        "src/duration.js": "const UNITS = { h: 3600, m: 60, s: 1 };\n\nexport function formatDuration(seconds) {\n  const parts = [];\n  for (const [unit, size] of Object.entries(UNITS)) {\n    const count = Math.floor(seconds / size);\n    if (count > 0) parts.push(`${count}${unit}`);\n    seconds -= count * size;\n  }\n  return parts.join(\" \") || \"0s\";\n}\n"
+      },
+      "check": "import assert from \"node:assert/strict\"; const { formatDuration, parseDuration } = await import(root + \"src/duration.js\"); assert.equal(parseDuration(\"1h 30m\"), 5400); assert.equal(parseDuration(\"45s\"), 45); assert.equal(parseDuration(\"2m\"), 120); assert.equal(formatDuration(5400), \"1h 30m\"); for (const text of [\"\", \"abc\", \"5x\", \"1h nope\"]) assert.throws(() => parseDuration(text), RangeError);",
+      "solution": {
+        "files": {
+          "src/duration.js": "const UNITS = { h: 3600, m: 60, s: 1 };\n\nexport function formatDuration(seconds) {\n  const parts = [];\n  for (const [unit, size] of Object.entries(UNITS)) {\n    const count = Math.floor(seconds / size);\n    if (count > 0) parts.push(`${count}${unit}`);\n    seconds -= count * size;\n  }\n  return parts.join(\" \") || \"0s\";\n}\n\nexport function parseDuration(text) {\n  if (!/^\\d+[hms](?:\\s+\\d+[hms])*$/.test(text)) throw new RangeError(`Not a duration: ${text}`);\n  return text.split(/\\s+/).reduce((sum, part) => sum + parseInt(part, 10) * UNITS[part.at(-1)], 0);\n}\n"
+        }
+      }
     },
     {
-      "id": "t04-single-line-patch",
-      "tier": "simple",
-      "kind": "patch_single_line",
-      "description": "Fix single-line off-by-one bug using hash anchor without oldText",
-      "file": "src/calc.ts",
-      "line": 2,
-      "newContent": "  return a + b;",
-      "expectContains": "return a + b;"
+      "id": "edit-commented-config",
+      "prompt": "In config.jsonc, set the retry limit of the `payments` service to 5. Keep every comment and the formatting.",
+      "files": {
+        "config.jsonc": "{\n  // Shared by every service.\n  \"timeoutMs\": 2000,\n  \"services\": {\n    \"search\": { \"retries\": 3 },\n    // Agreed with the bank.\n    \"payments\": { \"retries\": 3 },\n  },\n}\n"
+      },
+      "check": "import assert from \"node:assert/strict\"; assert.equal(read(\"config.jsonc\"), `{\\n  // Shared by every service.\\n  \"timeoutMs\": 2000,\\n  \"services\": {\\n    \"search\": { \"retries\": 3 },\\n    // Agreed with the bank.\\n    \"payments\": { \"retries\": 5 },\\n  },\\n}\\n`);",
+      "solution": {
+        "files": {
+          "config.jsonc": "{\n  // Shared by every service.\n  \"timeoutMs\": 2000,\n  \"services\": {\n    \"search\": { \"retries\": 3 },\n    // Agreed with the bank.\n    \"payments\": { \"retries\": 5 },\n  },\n}\n"
+        }
+      }
     },
     {
-      "id": "t05-multi-hunk-patch",
-      "tier": "medium",
-      "kind": "patch_multi_hunk",
-      "description": "Apply two non-adjacent edits atomically bottom-up in one call",
-      "file": "src/calc.ts",
-      "edits": [
-        { "line": 6, "content": "  return a * b;" },
-        { "line": 12, "content": "    return this.base + value;" }
-      ],
-      "expectContains": ["return a * b;", "return this.base + value;"]
-    },
-    {
-      "id": "t06-stale-anchor-guard",
-      "tier": "medium",
-      "kind": "stale_anchor_reject",
-      "description": "Refuse stale hash anchor with zero writes and return fresh ±5 window",
-      "file": "src/calc.ts",
-      "badAnchor": "2#00"
-    },
-    {
-      "id": "t07-symbol-patch",
-      "tier": "medium",
-      "kind": "patch_symbol",
-      "description": "Replace named function body via saint_patch_symbol without line numbers",
-      "file": "src/calc.ts",
-      "symbol": "add",
-      "content": "export function add(a: number, b: number): number {\n  return Number(a) + Number(b);\n}",
-      "expectContains": "return Number(a) + Number(b);"
-    },
-    {
-      "id": "t08-jsonc-comment-patch",
-      "tier": "medium",
-      "kind": "patch_jsonc",
-      "description": "Patch JSONC config by JSON Pointer while preserving comments",
-      "file": "tsconfig.json",
-      "ops": [{ "op": "set", "pointer": "/compilerOptions/strict", "value": true }],
-      "expectContains": ["// keep this comment", "\"strict\": true"]
-    },
-    {
-      "id": "t09-toml-comment-patch",
-      "tier": "medium",
-      "kind": "patch_toml",
-      "description": "Patch TOML manifest by pointer while preserving comments",
-      "file": "Cargo.toml",
-      "ops": [{ "op": "set", "pointer": "/package/version", "value": "0.2.0" }],
-      "expectContains": ["# crate version comment", "version = \"0.2.0\""]
-    },
-    {
-      "id": "t10-replace-in-files",
-      "tier": "complex",
-      "kind": "replace_in_files",
-      "description": "Dry-run then atomically rename identifier across multiple files with expectedMatches guard",
-      "pattern": "OLD_TOKEN_NAME",
-      "replacement": "NEW_TOKEN_NAME",
-      "glob": "src/**/*.ts",
-      "expectedMatches": 3,
-      "maxFiles": 5
-    },
-    {
-      "id": "t11-batch-read-write",
-      "tier": "complex",
-      "kind": "batch_read_write",
-      "description": "Execute parallel reads + sequential patch + verification read in one saint_batch turn",
-      "file": "src/service.ts"
-    },
-    {
-      "id": "t12-filtered-log-check",
-      "tier": "complex",
-      "kind": "log_filter_check",
-      "description": "Filter noisy ANSI vitest/tsc/cargo logs by >85% while keeping structured failure location",
-      "minReductionPct": 85
+      "id": "answer-from-code",
+      "prompt": "Which file decides how long a session lives, and how many minutes is that? Change nothing. End your reply with one line of the form `ANSWER <file> <minutes>`.",
+      "files": {
+        "package.json": "{ \"name\": \"sessions\", \"type\": \"module\" }\n",
+        "src/server.js": "import { SESSION_SECONDS } from \"./limits.js\";\n\nexport const cookie = (id) => `sid=${id}; Max-Age=${SESSION_SECONDS}`;\n",
+        "src/limits.js": "const HOUR = 60 * 60;\n\nexport const UPLOAD_BYTES = 5 * 1024 * 1024;\nexport const SESSION_SECONDS = 1.5 * HOUR;\n",
+        "src/legacy.js": "// No longer used.\nexport const SESSION_SECONDS = 600;\n"
+      },
+      "answer": "ANSWER src/limits.js 90",
+      "solution": {
+        "reply": "The cookie uses SESSION_SECONDS.\n\nANSWER src/limits.js 90"
+      }
     }
   ]
 }

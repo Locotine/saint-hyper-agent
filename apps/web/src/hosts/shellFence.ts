@@ -7,14 +7,19 @@
 
 import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@saint/contracts";
 
+import {
+  createBackgroundShellBatch,
+  type ShellThreadUpdate,
+} from "../routes/-backgroundShellBatch";
+
 /** The two store actions the fence drives. */
 export interface ShellFenceTarget {
   readonly syncServerShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
-  readonly applyShellEvent: (event: OrchestrationShellStreamEvent) => void;
+  readonly applyShellEvents: (events: readonly OrchestrationShellStreamEvent[]) => void;
 }
 
 export interface ShellFence {
-  /** Highest sequence applied; -1 while no snapshot has landed. */
+  /** Highest sequence accepted; -1 while no snapshot has landed. `flush` puts it all in the store. */
   readonly sequence: number;
   /**
    * Takes a snapshot, then the buffered events newer than it. A queried snapshot is refused when
@@ -25,12 +30,17 @@ export interface ShellFence {
     snapshot: OrchestrationShellSnapshot,
     options?: { readonly force?: boolean; readonly afterSync?: () => void },
   ) => boolean;
-  /** True when the event was applied; false when it was buffered or already covered. */
+  /** True when the event was applied; false when it was buffered, set to wait or already covered. */
   applyEvent: (
     event: OrchestrationShellStreamEvent,
     options?: { readonly onApply?: () => void },
   ) => boolean;
-  /** Closes the fence and forgets buffered events (a new subscription re-bases it). */
+  /** Applies the updates `canWait` held back. */
+  flush: () => void;
+  /**
+   * Closes the fence and forgets events buffered for a snapshot (a new subscription re-bases it).
+   * Updates `canWait` held back were already accepted, so they are applied first.
+   */
   reset: () => void;
 }
 
@@ -39,21 +49,26 @@ export const SHELL_PENDING_EVENT_LIMIT = 1_024;
 
 export function createShellFence(
   target: ShellFenceTarget,
-  options: { readonly pendingLimit?: number } = {},
+  options: {
+    readonly pendingLimit?: number;
+    /** A thread update that may share one store write with the ones right after it. */
+    readonly canWait?: (event: ShellThreadUpdate) => boolean;
+  } = {},
 ): ShellFence {
   const limit = Math.max(1, Math.floor(options.pendingLimit ?? SHELL_PENDING_EVENT_LIMIT));
   let sequence = -1;
   let pending: OrchestrationShellStreamEvent[] = [];
+  const waiting = createBackgroundShellBatch(target.applyShellEvents, limit);
 
-  const flush = (snapshotSequence: number) => {
+  const applyPending = (snapshotSequence: number) => {
     const next = pending
       .filter((event) => event.sequence > snapshotSequence)
       .toSorted((left, right) => left.sequence - right.sequence);
     pending = [];
-    for (const event of next) {
-      sequence = Math.max(sequence, event.sequence);
-      target.applyShellEvent(event);
-    }
+    const last = next.at(-1);
+    if (!last) return;
+    sequence = Math.max(sequence, last.sequence);
+    target.applyShellEvents(next);
   };
 
   return {
@@ -61,13 +76,14 @@ export function createShellFence(
       return sequence;
     },
     applySnapshot(snapshot, snapshotOptions) {
+      waiting.flush();
       if (!snapshotOptions?.force && sequence >= 0 && snapshot.snapshotSequence < sequence) {
         return false;
       }
       sequence = snapshot.snapshotSequence;
       target.syncServerShellSnapshot(snapshot);
       snapshotOptions?.afterSync?.();
-      flush(snapshot.snapshotSequence);
+      applyPending(snapshot.snapshotSequence);
       return true;
     },
     applyEvent(event, eventOptions) {
@@ -79,10 +95,18 @@ export function createShellFence(
       if (event.sequence <= sequence) return false;
       sequence = event.sequence;
       eventOptions?.onApply?.();
-      target.applyShellEvent(event);
+      if (event.kind === "thread-upserted" && options.canWait?.(event)) {
+        waiting.push(event);
+        return false;
+      }
+      // Anything that cannot wait also releases what came before it, so the order never changes.
+      waiting.flush();
+      target.applyShellEvents([event]);
       return true;
     },
+    flush: waiting.flush,
     reset() {
+      waiting.flush();
       sequence = -1;
       pending = [];
     },

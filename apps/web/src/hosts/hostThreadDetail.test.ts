@@ -6,8 +6,10 @@ import {
 import { LOCAL_HOST_ID, sshHostId } from "@saint/shared/hostId";
 import { describe, expect, it, vi } from "vitest";
 
+import { runIdleCacheReclaimers } from "../lib/rendererIdleCacheRegistry";
 import { makeReadModelThread } from "../storeTestFixtures";
 import { registerThreadDetailSyncRetry, retryThreadDetailSync } from "../threadDetailSyncRetry";
+import { hostStores } from "./hostStores";
 import {
   clearRemoteHostThreadDetailTracking,
   followHostThread,
@@ -320,6 +322,35 @@ describe("remote host thread detail LRU eviction", () => {
       expect(evicted).not.toContain(runningThread);
     } finally {
       clearRemoteHostThreadDetailTracking(remoteHostId);
+    }
+  });
+
+  it("brings a host back under its cap on an idle pass once kept threads settle", () => {
+    const remoteHostId = sshHostId("d4e5f6a7");
+    const store = hostStores.get(remoteHostId);
+    const ids = Array.from({ length: MAX_REMOTE_HOST_RETAINED_THREAD_DETAILS + 2 }, (_, index) =>
+      ThreadId.makeUnsafe(`remote-busy-${index}`),
+    );
+    const running = { orchestrationStatus: "running" } as never;
+    store.setState({
+      threadSessionById: Object.fromEntries(ids.map((id) => [id, running])),
+      messageIdsByThreadId: Object.fromEntries(ids.map((id) => [id, []])),
+    });
+    const kept = () => ids.filter((id) => store.getState().messageIdsByThreadId?.[id]);
+    try {
+      for (const id of ids) {
+        retainRemoteHostThreadDetail(remoteHostId, id);
+        releaseRemoteHostThreadDetail(remoteHostId, id);
+      }
+      runIdleCacheReclaimers({ force: true });
+      expect(kept()).toEqual(ids);
+
+      store.setState({ threadSessionById: {} });
+      runIdleCacheReclaimers({ force: true });
+      expect(kept()).toEqual(ids.slice(2));
+    } finally {
+      clearRemoteHostThreadDetailTracking(remoteHostId);
+      hostStores.remove(remoteHostId);
     }
   });
 });

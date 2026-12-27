@@ -260,13 +260,21 @@ fn normalize_limits(raw: &str) -> Value {
             .filter(|v| *v >= 1)
             .unwrap_or_else(|| defaults[key].as_i64().unwrap_or(1))
     };
-    json!({
+    let mut limits = json!({
         "maxConcurrentWorkers": pick("maxConcurrentWorkers"),
         "maxNewWorkersPerTurn": pick("maxNewWorkersPerTurn"),
         "maxWorkerCreationsPerGoal": pick("maxWorkerCreationsPerGoal"),
         "maxAutomaticContinuationsPerGoal": pick("maxAutomaticContinuationsPerGoal"),
         "maxRepairRoundsPerTask": pick("maxRepairRoundsPerTask"),
-    })
+    });
+    // Absent means the Hub never waits for quota.
+    if let Some(percent) = parsed["pauseAtUsagePercent"]
+        .as_i64()
+        .filter(|percent| (1..=100).contains(percent))
+    {
+        limits["pauseAtUsagePercent"] = json!(percent);
+    }
+    limits
 }
 
 fn decode_config_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectAgentConfigRow> {
@@ -2994,6 +3002,15 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_keep_a_valid_pause_percent_only() {
+        let pause = |raw: &str| normalize_limits(raw).get("pauseAtUsagePercent").cloned();
+        assert_eq!(pause(r#"{"pauseAtUsagePercent":90}"#), Some(json!(90)));
+        assert_eq!(pause(r#"{"pauseAtUsagePercent":0}"#), None);
+        assert_eq!(pause(r#"{"pauseAtUsagePercent":101}"#), None);
+        assert_eq!(pause("{}"), None);
+    }
 
     #[test]
     fn wake_inbox_cursor_receipts_and_routes() {

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use saint_providers::claude_discovery::ModelWindow;
 use serde_json::{json, Map, Value};
 
 /// TypeScript `AUTO_EFFORT_VALUE`.
@@ -55,11 +56,11 @@ pub(super) fn strip_context_window_suffix(model: &str) -> &str {
     }
 }
 
-/// The largest context window of each Claude model, as Claude reported it.
-static CLAUDE_WINDOWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+/// The context windows of each Claude model, as Claude reported them.
+static CLAUDE_WINDOWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, ModelWindow>>> =
     std::sync::LazyLock::new(Default::default);
 
-pub(crate) fn remember_claude_windows(windows: Vec<(String, u64)>) {
+pub(crate) fn remember_claude_windows(windows: Vec<(String, ModelWindow)>) {
     if let Ok(mut known) = CLAUDE_WINDOWS.lock() {
         known.extend(windows);
     }
@@ -69,14 +70,38 @@ pub(crate) fn remember_claude_windows(windows: Vec<(String, u64)>) {
 /// user's settings: for `auto`, and for a window kept from another model that this one lacks.
 pub(crate) fn claude_auto_compact_window(model: &str, selected: &str) -> Option<u64> {
     let tokens = saint_providers::context_window::tokens(selected)?;
-    let known = CLAUDE_WINDOWS.lock().ok()?;
-    let largest = known.get(strip_context_window_suffix(model)).copied();
+    let largest = claude_window(model).map(|window| window.largest);
     (largest.map_or(true, |largest| tokens <= largest)).then_some(tokens)
 }
 
-/// TypeScript `resolveApiModelId`: an explicit 1M window is part of the model id.
+fn claude_window(model: &str) -> Option<ModelWindow> {
+    let known = CLAUDE_WINDOWS.lock().ok()?;
+    known.get(strip_context_window_suffix(model)).copied()
+}
+
+/// The largest context window of each Codex model, by model id, from its catalog.
+static CODEX_WINDOWS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn remember_codex_windows(windows: impl IntoIterator<Item = (String, u64)>) {
+    if let Ok(mut known) = CODEX_WINDOWS.lock() {
+        known.extend(windows);
+    }
+}
+
+/// Tokens of the window chosen for a Codex model. `None` leaves it to Codex, also for a window
+/// kept from another model that this one lacks.
+pub(crate) fn codex_context_window(model: &str, selected: &str) -> Option<u64> {
+    let tokens = saint_providers::context_window::tokens(selected)?;
+    let largest = CODEX_WINDOWS.lock().ok()?.get(model).copied();
+    (largest.map_or(true, |largest| tokens <= largest)).then_some(tokens)
+}
+
+/// TypeScript `resolveApiModelId`: a window beyond the usual one is part of the model id.
 pub(crate) fn claude_api_model_id(model: &str, window: Option<u64>) -> String {
-    if window == Some(1_000_000) && context_window_suffix(model).is_none() {
+    let usual = claude_window(model).map_or(1_000_000 - 1, |known| known.usual);
+    let longer = window.is_some_and(|window| window > usual || window == 1_000_000);
+    if longer && context_window_suffix(model).is_none() {
         format!("{model}[1m]")
     } else {
         model.to_string()

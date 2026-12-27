@@ -5,7 +5,8 @@
 //! older than the cutoff is archived, unless it is pinned, snoozed, busy, or the thread an
 //! enabled automation continues. Only roots whose whole active subtree qualifies are
 //! archived (the archive command takes the subtree with it). The pass ends with
-//! managed-worktree retention, so snapshots expire on days with nothing to archive.
+//! managed-worktree retention, which also removes the worktrees of archived threads idle for
+//! as long, and expires snapshots on days with nothing to archive.
 //! Progress goes out as `maintenance` lifecycle events.
 
 use std::collections::{HashMap, HashSet};
@@ -213,7 +214,8 @@ pub(crate) async fn run_sweep(state: &Arc<AppState>, now_ms: i64) -> Result<usiz
         tokio::time::sleep(BATCH_PAUSE).await;
     }
     // Snapshot expiry must advance even on days with no newly archived threads.
-    if let Err(err) = crate::managed_worktrees::prune_projected(state).await {
+    let idle_cutoff_ms = Some(now_ms - UNUSED_MS);
+    if let Err(err) = crate::managed_worktrees::prune_projected_idle(state, idle_cutoff_ms).await {
         tracing::warn!(%err, "managed worktree retention failed after thread retention sweep");
     }
     if total > 0 {

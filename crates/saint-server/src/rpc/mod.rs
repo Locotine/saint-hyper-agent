@@ -4,7 +4,7 @@ mod codex_isolation;
 pub mod editor;
 pub mod editor_debug;
 pub mod features;
-mod git_actions;
+pub(crate) mod git_actions;
 mod schedule;
 pub(crate) mod observation;
 pub(crate) mod computer_audit;
@@ -266,6 +266,7 @@ pub async fn dispatch_with_scope(
         || method.starts_with("sap.")
         || method.starts_with("cyberSecurity.")
         || method.starts_with("learning.")
+        || method.starts_with("library.")
         || method.starts_with("projectAgent.")
     {
         return features::handle_with_scope(

@@ -137,6 +137,32 @@ pub(crate) fn opencode_usage_snapshot(tokens: &Value, max: Option<u64>) -> Optio
     Some(snapshot)
 }
 
+/// How many tokens a Codex turn processed. Codex reports the total of the whole conversation, and
+/// repeats the last report of an earlier turn when a conversation is resumed.
+#[derive(Default)]
+pub(crate) struct CodexTurnTokens {
+    turn: Option<String>,
+    before: f64,
+}
+
+impl CodexTurnTokens {
+    /// Adds the turn's count to the snapshot made of `params`.
+    pub fn count(&mut self, params: &Value, snapshot: &mut Value) {
+        let sum = |usage: &Value| {
+            Some(usage["inputTokens"].as_f64()? + usage["outputTokens"].as_f64()?)
+        };
+        let Some(total) = sum(&snapshot["cumulativeUsage"]) else {
+            return;
+        };
+        let turn = params["turnId"].as_str().unwrap_or_default();
+        if self.turn.as_deref() != Some(turn) {
+            self.turn = Some(turn.to_owned());
+            self.before = total - snapshot["lastUsedTokens"].as_f64().unwrap_or(0.0);
+        }
+        snapshot["turnTokens"] = js_number((total - self.before).max(0.0));
+    }
+}
+
 /// The `context-window.updated` payload of a Codex `thread/tokenUsage/updated`: TypeScript
 /// records Saint's snapshot shape, not Codex's.
 pub(crate) fn codex_context_window(params: &Value, session: Option<&str>) -> Option<Value> {
@@ -280,6 +306,23 @@ mod tests {
             ),
             (json!("codex"), json!("th"))
         );
+    }
+
+    #[test]
+    fn a_codex_turn_counts_its_own_tokens() {
+        let mut tokens = CodexTurnTokens::default();
+        let mut after = |turn: &str, total: u64, last: u64| {
+            let usage = |n: u64| json!({ "totalTokens": n, "inputTokens": n - 1, "outputTokens": 1 });
+            let params = json!({ "threadId": "th", "turnId": turn,
+                "tokenUsage": { "total": usage(total), "last": usage(last) } });
+            let mut snapshot = codex_context_window(&params, None).unwrap();
+            tokens.count(&params, &mut snapshot);
+            snapshot["turnTokens"].as_u64().unwrap()
+        };
+        // The report of the turn before, repeated when the conversation is resumed.
+        after("old", 90_000, 20_000);
+        assert_eq!(after("new", 111_000, 21_000), 21_000);
+        assert_eq!(after("new", 133_000, 22_000), 43_000);
     }
 
     #[test]

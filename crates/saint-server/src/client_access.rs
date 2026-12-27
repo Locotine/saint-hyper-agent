@@ -1006,7 +1006,7 @@ fn item_checks(method: &str) -> &'static [ItemCheck] {
         "todo.update" => &[Project("projectId"), Thread("threadId")],
         "flow.get" | "flow.action" | "ledger.list" | "sap.list" => &[Flow],
         "flow.killAll" | "ledger.verify" | "ledger.export" | "learning.status"
-        | "learning.prepare" => &[OwnerOnly],
+        | "learning.prepare" | "library.list" => &[OwnerOnly],
         "automation.getMemory" | "automation.delete" => {
             &[Automation("id"), Automation("automationId")]
         }

@@ -2313,7 +2313,7 @@ export function toLegacyProvider(providerName: string | null): ProviderKind {
   return "codex";
 }
 
-function attachmentPreviewRoutePath(attachmentId: string): string {
+export function attachmentPreviewRoutePath(attachmentId: string): string {
   return `/attachments/${encodeURIComponent(attachmentId)}`;
 }
 

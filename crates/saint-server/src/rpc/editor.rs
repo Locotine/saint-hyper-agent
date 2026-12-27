@@ -4,16 +4,17 @@
 use std::{
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, OwnedMutexGuard},
 };
 
 use crate::rpc_ws::RpcError;
@@ -27,10 +28,17 @@ struct WorkerProcess {
     _script_path: std::path::PathBuf,
 }
 
+/// How long a request waits for its answer.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A worker that is silent for this long is stopped.
+const STUCK_AFTER: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Default)]
 pub struct EditorIntelligenceRuntime {
     worker: Arc<Mutex<Option<WorkerProcess>>>,
     next_id: Arc<AtomicU64>,
+    /// The latest request took longer than its caller waited.
+    late: Arc<AtomicBool>,
 }
 
 impl EditorIntelligenceRuntime {
@@ -86,10 +94,45 @@ impl EditorIntelligenceRuntime {
     }
 
     pub async fn request(&self, payload: Value) -> Result<Value, RpcError> {
+        self.request_within(payload, REQUEST_TIMEOUT).await
+    }
+
+    /// Like [`Self::request`], for a caller that can wait only for `limit`. The worker still
+    /// finishes a request it began: loading a large project takes longer than most callers
+    /// wait, and stopping it would make the next one start over.
+    pub async fn request_within(&self, payload: Value, limit: Duration) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let line = format!("{}\n", json!({ "id": id, "payload": payload }));
+        let answer = async {
+            let worker = self.worker.clone().lock_owned().await;
+            tokio::spawn(Self::exchange(worker, line)).await
+        };
+        let answer = tokio::time::timeout(limit, answer).await;
+        self.late.store(answer.is_err(), Ordering::Relaxed);
+        match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(error)) => Err(RpcError::new(format!(
+                "Editor language request failed: {error}"
+            ))),
+            Err(_) => Err(RpcError::new("Editor language request timed out.")),
+        }
+    }
 
-        let mut guard = self.worker.lock().await;
+    /// Whether the worker is still at a request that its caller gave up on.
+    pub fn is_behind(&self) -> bool {
+        self.late.load(Ordering::Relaxed) && self.worker.try_lock().is_err()
+    }
+
+    /// Makes every request wait until the result is dropped.
+    #[cfg(test)]
+    pub async fn keep_busy(&self) -> impl Drop {
+        self.worker.clone().lock_owned().await
+    }
+
+    async fn exchange(
+        mut guard: OwnedMutexGuard<Option<WorkerProcess>>,
+        line: String,
+    ) -> Result<Value, RpcError> {
         for attempt in 0..2 {
             let worker = Self::ensure_worker(&mut guard).await?;
             if worker.stdin.write_all(line.as_bytes()).await.is_err()
@@ -103,12 +146,7 @@ impl EditorIntelligenceRuntime {
             }
 
             let mut resp_line = String::new();
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                worker.stdout.read_line(&mut resp_line),
-            )
-            .await
-            {
+            match tokio::time::timeout(STUCK_AFTER, worker.stdout.read_line(&mut resp_line)).await {
                 Ok(Ok(0)) | Ok(Err(_)) => {
                     *guard = None;
                     if attempt == 0 {

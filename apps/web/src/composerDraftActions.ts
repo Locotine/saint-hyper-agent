@@ -72,7 +72,7 @@ import {
   normalizeProviderModelOptions,
   providerInstanceModelSelectionKey,
   reconcileProviderScopedModelSelection,
-  stripNonStickyModelOptions,
+  withLastContextWindow,
 } from "./composerDraftModels";
 import { isComposerAppSnapCaptureSource } from "./lib/composerImageSource";
 import {
@@ -513,8 +513,7 @@ export const createComposerDraftStoreState =
       });
     },
     setStickyModelSelection: (modelSelection) => {
-      const rawNormalized = normalizeModelSelection(modelSelection);
-      const normalized = rawNormalized ? stripNonStickyModelOptions(rawNormalized) : null;
+      const normalized = normalizeModelSelection(modelSelection);
       set((state) => {
         if (!normalized) {
           return state;
@@ -540,15 +539,18 @@ export const createComposerDraftStoreState =
       }
       set((state) => {
         const pinnedSelection = pinned ? normalizeModelSelection(pinned) : null;
-        const stickyMap = pinnedSelection
-          ? {
-              ...state.stickyModelSelectionByProvider,
-              [modelSelectionStorageKey(pinnedSelection)]: pinnedSelection,
-            }
-          : state.stickyModelSelectionByProvider;
-        const stickyActiveProvider = pinnedSelection
-          ? modelSelectionStorageKey(pinnedSelection)
-          : state.stickyActiveProvider;
+        const pinnedKey = pinnedSelection ? modelSelectionStorageKey(pinnedSelection) : null;
+        const stickyMap =
+          pinnedSelection && pinnedKey
+            ? {
+                ...state.stickyModelSelectionByProvider,
+                [pinnedKey]: withLastContextWindow(
+                  pinnedSelection,
+                  state.stickyModelSelectionByProvider[pinnedKey],
+                ),
+              }
+            : state.stickyModelSelectionByProvider;
+        const stickyActiveProvider = pinnedKey ?? state.stickyActiveProvider;
         if (Object.keys(stickyMap).length === 0 && stickyActiveProvider === null) {
           return state;
         }
@@ -1055,14 +1057,12 @@ export const createComposerDraftStoreState =
             return state;
           }
           if (providerOpts) {
-            nextStickyMap[selectionKey] = stripNonStickyModelOptions(
-              makeModelSelection(
-                normalizedProvider,
-                stickyBase.model,
-                providerOpts,
-                stickyBase.provider === "claudeAgent" ? stickyBase.supportsAutoMode : undefined,
-                stickyBase.instanceId ?? options?.instanceId,
-              ),
+            nextStickyMap[selectionKey] = makeModelSelection(
+              normalizedProvider,
+              stickyBase.model,
+              providerOpts,
+              stickyBase.provider === "claudeAgent" ? stickyBase.supportsAutoMode : undefined,
+              stickyBase.instanceId ?? options?.instanceId,
             );
           } else if (stickyBase.options) {
             nextStickyMap[selectionKey] = buildModelSelection(

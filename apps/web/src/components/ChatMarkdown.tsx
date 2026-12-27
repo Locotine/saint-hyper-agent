@@ -27,6 +27,7 @@ import React, {
   Children,
   createContext,
   useContext,
+  type ComponentProps,
   type CSSProperties,
   Suspense,
   isValidElement,
@@ -53,6 +54,7 @@ import remarkMath from "remark-math";
 import { copyTextToClipboard } from "../hooks/useCopyToClipboard";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffRendering";
 import { dedentCode, parseCodeFenceInfo, type CodeFenceInfo } from "../lib/codeFence";
+import { recallImageSize, rememberImageSize } from "../lib/imageSizeMemory";
 import { MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS } from "../lib/syntaxHighlightingLimits";
 import { getFileIconName, pathLooksLikeKnownFile } from "../file-icons";
 import { CentralIcon } from "~/lib/central-icons";
@@ -1207,11 +1209,13 @@ export function streamingCodeHighlightIntervalMs(codeLength: number): number {
 
 function SuspenseShikiCodeBlock({
   language,
-  code: liveCode,
+  code: sourceCode,
   themeName,
   isStreaming,
   sourceOffset,
 }: SuspenseShikiCodeBlockProps) {
+  // An open fence always ends in a newline that moves as code arrives, so it is not a stable prefix.
+  const liveCode = isStreaming ? sourceCode.replace(/\n$/, "") : sourceCode;
   const code = useThrottledStreamingValue(
     liveCode,
     isStreaming,
@@ -1226,6 +1230,7 @@ function SuspenseShikiCodeBlock({
       themeName={themeName}
       isStreaming={isStreaming}
       sourceOffset={sourceOffset}
+      pendingCode={liveCode.startsWith(code) ? liveCode.slice(code.length) : ""}
     />
   );
 }
@@ -1237,12 +1242,22 @@ function LoadedShikiCodeBlock({
   themeName,
   isStreaming,
   sourceOffset,
-}: SuspenseShikiCodeBlockProps & { syntaxHighlighting: SyntaxHighlightingModule }) {
+  pendingCode,
+}: SuspenseShikiCodeBlockProps & {
+  syntaxHighlighting: SyntaxHighlightingModule;
+  pendingCode: string;
+}) {
   const cacheKey = syntaxHighlighting.createSyntaxHighlightCacheKey(code, language, themeName);
   const cachedHighlightedHtml = syntaxHighlighting.getCachedSyntaxHighlightedHtml(cacheKey);
 
   if (cachedHighlightedHtml != null) {
-    return <FindAwareShikiHtml html={cachedHighlightedHtml} sourceOffset={sourceOffset} />;
+    return (
+      <FindAwareShikiHtml
+        html={cachedHighlightedHtml}
+        sourceOffset={sourceOffset}
+        pendingCode={pendingCode}
+      />
+    );
   }
 
   // The uncached path lives in its own component: an early return above must
@@ -1256,6 +1271,7 @@ function LoadedShikiCodeBlock({
       themeName={themeName}
       isStreaming={isStreaming}
       sourceOffset={sourceOffset}
+      pendingCode={pendingCode}
     />
   );
 }
@@ -1268,16 +1284,17 @@ function UncachedShikiCodeBlock({
   themeName,
   isStreaming,
   sourceOffset,
+  pendingCode,
 }: SuspenseShikiCodeBlockProps & {
   syntaxHighlighting: SyntaxHighlightingModule;
   cacheKey: string;
+  pendingCode: string;
 }) {
   const highlighter = use(syntaxHighlighting.getSyntaxHighlighterPromise(language));
-  const highlightedHtml = syntaxHighlighting.highlightCodeToHtmlWithFallback(
-    highlighter,
-    code,
-    language,
-    themeName,
+  const highlightedHtml = useMemo(
+    () =>
+      syntaxHighlighting.highlightCodeToHtmlWithFallback(highlighter, code, language, themeName),
+    [code, highlighter, language, syntaxHighlighting, themeName],
   );
 
   useEffect(() => {
@@ -1286,7 +1303,13 @@ function UncachedShikiCodeBlock({
     }
   }, [cacheKey, code, highlightedHtml, isStreaming, syntaxHighlighting]);
 
-  return <FindAwareShikiHtml html={highlightedHtml} sourceOffset={sourceOffset} />;
+  return (
+    <FindAwareShikiHtml
+      html={highlightedHtml}
+      sourceOffset={sourceOffset}
+      pendingCode={pendingCode}
+    />
+  );
 }
 
 interface MarkdownRenderContextValue {
@@ -1328,6 +1351,28 @@ function TechnicalBidiIsolate(props: { active: boolean; children: ReactNode }) {
     <bdi className="chat-markdown-technical-isolate" dir="ltr">
       {props.children}
     </bdi>
+  );
+}
+
+/** Holds the height of an image this session already loaded until its bytes arrive again. */
+function RemoteMarkdownImage(props: ComponentProps<"img"> & { src: string }) {
+  const { src, alt, ...imgProps } = props;
+  const [reservedSize, setReservedSize] = useState(() =>
+    imgProps.width === undefined && imgProps.height === undefined ? recallImageSize(src) : null,
+  );
+  return (
+    <img
+      {...reservedSize}
+      {...imgProps}
+      src={src}
+      alt={alt}
+      loading="lazy"
+      onLoad={(event) => {
+        rememberImageSize(src, event.currentTarget);
+        setReservedSize(null);
+      }}
+      onError={() => setReservedSize(null)}
+    />
   );
 }
 
@@ -1613,7 +1658,7 @@ const MARKDOWN_COMPONENTS: Components = {
       );
     }
     if (!onImageExpand || !restoredSrc) {
-      return <img {...props} src={restoredSrc} alt={alt} loading="lazy" />;
+      return <RemoteMarkdownImage key={restoredSrc} {...props} src={restoredSrc} alt={alt} />;
     }
     const expandImage = (event: SyntheticEvent<HTMLImageElement>) => {
       event.preventDefault();
@@ -1623,11 +1668,11 @@ const MARKDOWN_COMPONENTS: Components = {
       );
     };
     return (
-      <img
+      <RemoteMarkdownImage
+        key={restoredSrc}
         {...props}
         src={restoredSrc}
         alt={alt}
-        loading="lazy"
         role="button"
         tabIndex={0}
         data-expandable-image=""

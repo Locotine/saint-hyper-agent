@@ -76,6 +76,11 @@ Each message you send ends up in one of three places:
   gets a short task key, so a retry after a crash or a coordinator wake resumes the same task
   instead of starting a second one (see [Task identity and retries](#task-identity-and-retries)).
 
+For a large batch of similar tasks, the coordinator starts two or three first, reads their results,
+and then starts the rest. Ask it to **check the results** and it starts a checking thread per finished
+task on a model from a different provider, when one is connected. Ask it to **stop everything** and it
+cancels queued tasks before it stops the running threads.
+
 When a request could mean either "do it now" or "just suggest", the coordinator proposes a short
 list of suggested threads (title, repository, one-line brief) and waits for your confirmation.
 Tell it once if you always want this, and it will remember.
@@ -143,6 +148,13 @@ New Hubs run **3 workers at once**. Change **Parallel threads** in Hub settings 
 choose a limit from 1 to 8. Existing Hubs retain their saved limit, with an effective ceiling of 8. Excess new tasks wait in a
 persistent queue and start as slots become available. Pausing or archiving a Hub stops new queue
 starts. Cancelling queued work through the coordinator prevents it from starting.
+
+**Wait for quota** in the same place (off by default; 80%, 90% or 95%) keeps new work in the queue
+while the account it would run on has used that much of a usage limit. Work that is already running
+finishes, and queued work for other accounts still starts. The task card names the limit and when it
+resets, and the task starts by itself once quota is available again. Limits of a single model, such
+as Claude's Opus limit, only hold back tasks for that model. An account whose usage cannot be read
+never holds work back. Follow-ups to an existing worker are not held.
 
 Repository tasks default to isolated worktrees; general Hub work and non-Git folders use the local
 workspace. An explicit `worktree` choice requires a Git repository: select its `projectId` or

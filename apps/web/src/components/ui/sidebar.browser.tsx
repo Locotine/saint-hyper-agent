@@ -82,7 +82,9 @@ describe("sidebar toggles", () => {
         expect(gap.getBoundingClientRect().width).toBeCloseTo(initial.width, 0);
       } finally {
         await screen.unmount();
-        await protocol.send("Emulation.setEmulatedMedia", { features: [] });
+        await protocol.send("Emulation.setEmulatedMedia", {
+          features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+        });
       }
     },
   );

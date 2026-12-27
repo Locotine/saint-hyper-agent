@@ -1,8 +1,9 @@
-//! Host and process memory readings that the Linux `/proc` paths do not cover.
+//! Host and process memory readings.
 //!
 //! Windows uses `GlobalMemoryStatusEx` (what Node's `os.totalmem()`/`os.freemem()` read) and
-//! `GetProcessMemoryInfo` working-set size (what Node reports as `rss`). Other platforms return
-//! `None` so callers keep their own readers.
+//! `GetProcessMemoryInfo` working-set size (what Node reports as `rss`). Linux reads
+//! `/proc/<pid>/statm` and macOS asks `proc_pidinfo`. Host memory is `None` outside Windows, where
+//! callers keep their own readers.
 
 /// Total and used physical memory in bytes.
 pub fn host_memory_bytes() -> Option<(u64, u64)> {
@@ -36,7 +37,7 @@ pub fn current_process_rss_bytes() -> Option<u64> {
     }
     #[cfg(not(windows))]
     {
-        None
+        process_rss_bytes(std::process::id())
     }
 }
 
@@ -47,11 +48,43 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
         // SAFETY: `inspect` passes an open handle.
         inspect(pid, |handle| unsafe { working_set_bytes(handle) })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // SAFETY: only reads a system constant; pages are 16 or 64 KiB on some ARM hosts.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        pages.checked_mul(u64::try_from(page).ok()?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `info` is plain data and the call writes at most `size` bytes to it.
+        unsafe {
+            let mut info: libc::proc_taskinfo = std::mem::zeroed();
+            let read = libc::proc_pidinfo(
+                libc::c_int::try_from(pid).ok()?,
+                libc::PROC_PIDTASKINFO,
+                0,
+                std::ptr::addr_of_mut!(info).cast(),
+                size,
+            );
+            (read == size).then_some(info.pti_resident_size)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         None
     }
+}
+
+/// Memory another process has committed, in or out of RAM, when it can be opened (Windows).
+#[cfg(windows)]
+pub fn process_committed_bytes(pid: u32) -> Option<u64> {
+    // SAFETY: `inspect` passes an open handle.
+    inspect(pid, |handle| unsafe { memory_counters(handle) })
+        .map(|counters| counters.PagefileUsage as u64)
 }
 
 /// CPU time another process used since it started, when it can be opened (Windows).
@@ -93,6 +126,13 @@ fn inspect<T>(
 
 #[cfg(windows)]
 unsafe fn working_set_bytes(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    memory_counters(handle).map(|counters| counters.WorkingSetSize as u64)
+}
+
+#[cfg(windows)]
+unsafe fn memory_counters(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -102,18 +142,25 @@ unsafe fn working_set_bytes(handle: windows_sys::Win32::Foundation::HANDLE) -> O
     if GetProcessMemoryInfo(handle, &mut counters, size) == 0 {
         return None;
     }
-    Some(counters.WorkingSetSize as u64)
+    Some(counters)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn this_process_uses_memory() {
+        // More than a page count or a KiB count taken for bytes would give.
+        assert!(current_process_rss_bytes().expect("own rss") > 1024 * 1024);
+        assert!(process_rss_bytes(std::process::id()).expect("pid rss") > 1024 * 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_memory_readings_are_nonzero() {
         let (total, used) = host_memory_bytes().expect("host memory");
         assert!(total > 0 && used > 0 && used <= total);
-        assert!(current_process_rss_bytes().expect("own rss") > 0);
-        assert!(process_rss_bytes(std::process::id()).expect("pid rss") > 0);
+        assert!(process_committed_bytes(std::process::id()).expect("committed") > 0);
     }
 }

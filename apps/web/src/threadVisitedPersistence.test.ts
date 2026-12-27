@@ -81,6 +81,33 @@ describe("threadVisitedPersistence", () => {
     ).toBe("2026-09-30T07:30:00.000Z");
   });
 
+  it("saves the newest unread state even when projects and hydration stay unchanged", async () => {
+    const storage = new Map<string, string>();
+    await importThreadVisitedPersistence(storage);
+    const { useStore } = await import("./store");
+    vi.useFakeTimers();
+    try {
+      useStore.setState({ threadsHydrated: true });
+      await vi.advanceTimersByTimeAsync(501);
+      const visit = {
+        id: "updated",
+        updatedAt: "2026-09-30T10:00:00.000Z",
+        completedAt: "2026-09-30T10:00:00.000Z",
+      };
+      for (const lastVisitedAt of ["2026-09-30T07:00:00.000Z", "2026-09-30T08:00:00.000Z"]) {
+        const { sidebarThreadSummaryById } = stateWithVisits([{ ...visit, lastVisitedAt }]);
+        useStore.setState({ sidebarThreadSummaryById });
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      await vi.advanceTimersByTimeAsync(501);
+      expect(JSON.parse(storage.get(THREAD_VISITED_STORAGE_KEY) ?? "{}").byThreadId).toEqual({
+        updated: "2026-09-30T08:00:00.000Z",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("saves unread threads and a server-time watermark, and skips unchanged writes", async () => {
     const storage = new Map<string, string>();
     const { persistThreadVisitedState } = await importThreadVisitedPersistence(storage);

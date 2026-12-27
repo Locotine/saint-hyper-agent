@@ -382,7 +382,11 @@ fn provider_option_config(provider: &str) -> (&'static str, Vec<OptionSpec>) {
         ),
         "opencode" => (
             "variant",
-            vec![discovered_effort("variant"), custom("agent")],
+            vec![
+                discovered_effort("variant"),
+                custom("agent"),
+                window("contextWindow", WhenDiscovered),
+            ],
         ),
         _ => ("reasoningEffort", Vec::new()),
     }
@@ -595,6 +599,54 @@ pub(super) fn target_option_guidance(catalog: &ProviderCatalog) -> Value {
         "optionsByModel": by_model,
         "exampleTarget": example_target,
     })
+}
+
+/// Models listed per provider in the summary; a provider asked for by name lists all of them.
+const SUMMARY_MODELS_MAX: usize = 60;
+
+/// One provider in the `saint_capabilities` summary: what choosing a target takes, which is the
+/// model slugs with the values of each option. `options` holds the same rules as
+/// [`target_option_guidance`], without the display data of the full catalog.
+pub(super) fn target_summary(catalog: &ProviderCatalog) -> Value {
+    let provider = catalog.provider.as_str();
+    let models: Vec<Value> = catalog
+        .models
+        .iter()
+        .take(SUMMARY_MODELS_MAX)
+        .map(|model| {
+            let options: Map<String, Value> = model_option_rules(provider, model)
+                .into_iter()
+                .filter(|rule| !rule.allowed.is_empty())
+                .map(|rule| (rule.key, Value::Array(rule.allowed)))
+                .collect();
+            json!({ "slug": model["slug"], "options": options })
+        })
+        .collect();
+    let mut out = json!({
+        "provider": provider,
+        "available": catalog.available,
+        "defaultModel": catalog.default_model,
+        "instances": catalog.instances,
+        "models": models,
+    });
+    if !catalog.enabled {
+        out["enabled"] = json!(false);
+    }
+    if let Some(error) = &catalog.error {
+        out["error"] = json!(error);
+    }
+    if catalog.models.len() > SUMMARY_MODELS_MAX {
+        out["moreModels"] = json!(catalog.models.len() - SUMMARY_MODELS_MAX);
+    }
+    let custom: Vec<String> = provider_option_rules(provider)
+        .into_iter()
+        .filter(|rule| rule.allows_custom == Some(true))
+        .map(|rule| rule.key)
+        .collect();
+    if !custom.is_empty() {
+        out["customOptions"] = json!(custom);
+    }
+    out
 }
 
 /// TypeScript `failUnavailableOption`.
@@ -1143,6 +1195,42 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn the_summary_lists_the_options_of_each_model() {
+        let mut catalog = ProviderCatalog {
+            provider: "opencode".into(),
+            default_model: None,
+            models: (0..SUMMARY_MODELS_MAX + 5)
+                .map(|n| json!({ "slug": format!("m-{n}"), "name": "Long display name" }))
+                .collect(),
+            instances: vec![],
+            enabled: true,
+            available: true,
+            auth_status: None,
+            source: None,
+            error: None,
+        };
+        let summary = target_summary(&catalog);
+        assert_eq!(summary["models"].as_array().unwrap().len(), SUMMARY_MODELS_MAX);
+        assert_eq!(summary["models"][0], json!({ "slug": "m-0", "options": {} }));
+        assert_eq!((&summary["moreModels"], &summary["customOptions"]), (&json!(5), &json!(["agent"])));
+
+        catalog.provider = "claudeAgent".into();
+        catalog.models = vec![json!({
+            "slug": "opus",
+            "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+            "optionDescriptors": [
+                { "id": "fastMode", "type": "boolean" },
+                { "id": "autoCompactWindow", "type": "select", "options": [{ "id": "200k" }, { "id": "1m" }] },
+            ],
+        })];
+        assert_eq!(
+            target_summary(&catalog)["models"][0]["options"],
+            // `fastMode` is accepted but not advertised, as in the full rules.
+            json!({ "effort": ["low", "high"], "autoCompactWindow": ["200k", "1m"] })
+        );
+    }
+
     /// Every provider unavailable except Antigravity, whose status lists one model.
     pub(in crate::agent_gateway) fn seed_statuses(state: &AppState) {
         let rows: Vec<Value> = PROVIDER_KINDS
@@ -1191,9 +1279,10 @@ pub(super) mod tests {
             .unwrap();
         }
         seed_statuses(&state);
-        let body = body_of(&call_as(&state, "t-1", "saint_capabilities", json!({})).await);
-        assert_eq!(body["limits"]["maxThreadsPerOperation"], 20);
-        let providers = body["providers"].as_array().unwrap();
+        let summary = body_of(&call_as(&state, "t-1", "saint_capabilities", json!({})).await);
+        assert_eq!(summary["limits"]["maxThreadsPerOperation"], 20);
+        assert_eq!(summary["targetConstruction"], Value::Null);
+        let providers = summary["providers"].as_array().unwrap();
         assert_eq!(providers.len(), 4);
         assert_eq!(providers[0]["provider"], "codex");
         assert_eq!(providers[0]["available"], false);
@@ -1205,17 +1294,34 @@ pub(super) mod tests {
             .find(|p| p["provider"] == "antigravity")
             .unwrap();
         assert_eq!(agy["available"], true);
-        assert_eq!(agy["models"][0]["slug"], "Gemini 3.1 Pro");
+        // Every value the summary lists makes a target that resolves.
+        let listed = &agy["models"][0];
+        assert_eq!(
+            listed,
+            &json!({ "slug": "Gemini 3.1 Pro", "options": { "reasoningEffort": ["low", "medium", "high"] } })
+        );
+        for effort in listed["options"]["reasoningEffort"].as_array().unwrap() {
+            let target = json!({ "provider": "antigravity", "model": listed["slug"], "options": { "reasoningEffort": effort } });
+            assert_eq!(resolve(&state, &target, None).await.unwrap(), target);
+        }
+
+        // One provider by name gives its full catalog and rules.
+        let one = |provider: &str| json!({ "provider": provider });
+        assert_eq!(
+            text_of(&call_as(&state, "t-1", "saint_capabilities", one("gemini")).await),
+            "Argument \"provider\" must be one of: codex, claudeAgent, antigravity, opencode."
+        );
+        let codex = body_of(&call_as(&state, "t-1", "saint_capabilities", one("codex")).await);
+        assert_eq!(codex["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(codex["targetConstruction"]["codex"]["exampleTarget"], Value::Null);
+        let body = body_of(&call_as(&state, "t-1", "saint_capabilities", one("antigravity")).await);
+        assert_eq!(body["providers"][0]["models"][0]["name"], "Gemini 3.1 Pro");
         let guidance = &body["targetConstruction"]["antigravity"];
         assert_eq!(guidance["modelValueSource"], "providers[].models[].slug");
         assert_eq!(guidance["exampleTarget"]["model"], "Gemini 3.1 Pro");
         assert_eq!(
             guidance["exampleTarget"]["options"],
             json!({ "reasoningEffort": "medium" })
-        );
-        assert_eq!(
-            body["targetConstruction"]["codex"]["exampleTarget"],
-            Value::Null
         );
 
         let target = |model: &str, options: Value| json!({ "provider": "antigravity", "model": model, "options": options });

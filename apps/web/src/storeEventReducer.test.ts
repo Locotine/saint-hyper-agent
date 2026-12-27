@@ -390,6 +390,50 @@ describe("store event reducer", () => {
     },
   );
 
+  it.each([
+    ["a subagent anew", ThreadId.makeUnsafe("parent"), "2026-02-27T00:05:00.000Z"],
+    ["a chat from its first start", null, "2026-02-27T00:01:05.000Z"],
+  ] as const)("times %s when it goes on in the same turn", (_name, parentThreadId, startedAt) => {
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const turnId = TurnId.makeUnsafe("turn");
+    const running = (updatedAt: string) =>
+      makeDomainEvent("thread.session-set", {
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "claudeAgent",
+          runtimeMode: "full-access",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt,
+        },
+      });
+    const initialState = makeState(
+      makeThread({
+        parentThreadId,
+        latestTurn: {
+          turnId,
+          state: "completed",
+          requestedAt: "2026-02-27T00:01:00.000Z",
+          startedAt: "2026-02-27T00:01:05.000Z",
+          completedAt: "2026-02-27T00:02:00.000Z",
+          assistantMessageId: null,
+        },
+      }),
+    );
+    // A repeated report of the same run changes nothing.
+    const next = applyOrchestrationEvents(initialState, [
+      running("2026-02-27T00:05:00.000Z"),
+      running("2026-02-27T00:06:00.000Z"),
+    ]);
+    expect(threadsOf(next)[0]?.latestTurn).toMatchObject({
+      state: "running",
+      startedAt,
+      completedAt: null,
+    });
+  });
+
   it("does not settle a running turn from a stale session-set that predates its start", () => {
     const initialState = makeState(
       makeThread({

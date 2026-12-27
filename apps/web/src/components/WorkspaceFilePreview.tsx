@@ -1,6 +1,6 @@
 // FILE: WorkspaceFilePreview.tsx
 // Purpose: Shared single-file preview (code with syntax highlighting, parsed
-//          markdown, images, PDFs) for workspace files plus absolute local
+//          markdown, images, PDFs, Office documents) for workspace files plus absolute local
 //          file references reused by editor and right-dock panes.
 // Layer: Web chat presentation component
 // Exports: WorkspaceFilePreview, isMarkdownPreviewablePath
@@ -11,6 +11,7 @@ import {
   isSupportedLocalImagePath,
   isSupportedLocalPdfPath,
   isSupportedLocalVideoPath,
+  officePreviewKindOf,
 } from "@saint/shared/localPreviewFiles";
 import {
   isLocalAbsolutePath,
@@ -99,6 +100,7 @@ import { LocalImagePreview } from "./LocalImagePreview";
 import { LocalVideoPreview } from "./LocalVideoPreview";
 import { HtmlFilePreview } from "./HtmlFilePreview";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { OfficeFilePreview } from "./office/OfficeFilePreview";
 import { PdfFilePreview } from "./PdfFilePreview";
 import { Skeleton } from "./ui/skeleton";
 import { toastManager } from "./ui/toast";
@@ -526,7 +528,8 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const fileIsImage = filePath !== null && isSupportedLocalImagePath(filePath);
   const fileIsVideo = filePath !== null && isSupportedLocalVideoPath(filePath);
   const fileIsPdf = filePath !== null && isSupportedLocalPdfPath(filePath);
-  const fileIsBinaryPreview = fileIsImage || fileIsVideo || fileIsPdf;
+  const officeKind = filePath === null ? null : officePreviewKindOf(filePath);
+  const fileIsBinaryPreview = fileIsImage || fileIsVideo || fileIsPdf || officeKind !== null;
   const fileIsLocalAbsolute = filePath !== null && isLocalAbsolutePath(filePath);
   const fileIsWorkspaceRelative = filePath !== null && isWorkspaceRelativePathSafe(filePath);
   const fileIsScratchBinaryPreview =
@@ -575,7 +578,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       cwd: props.workspaceRoot,
       relativePath: filePath,
       previewGrant: localPreviewGrant,
-      // Images, videos and PDFs are binary: they stream through the local-image HTTP
+      // Images, videos, PDFs and Office files are binary: they stream through the local-image HTTP
       // route instead of the text file-read RPC.
       enabled:
         liveRevalidationEnabled &&
@@ -1255,6 +1258,17 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
               : filePath
           }
           cacheKey={binaryPreviewRevision}
+        />
+      ) : officeKind !== null ? (
+        <OfficeFilePreview
+          key={binaryPreviewKey}
+          kind={officeKind}
+          filePath={filePath}
+          cwd={props.workspaceRoot}
+          previewGrant={localPreviewGrant}
+          cacheKey={binaryPreviewRevision}
+          onPreviewReady={handleBinaryPreviewReady}
+          onPreviewError={handleBinaryPreviewError}
         />
       ) : fileIsImage ? (
         <div

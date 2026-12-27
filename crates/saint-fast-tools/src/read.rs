@@ -13,8 +13,11 @@ use super::paths::read_workspace_text_file;
 use super::syntax::detect_language;
 use super::{
     FastToolsError, FastToolsOutlineSymbol, FAST_TOOLS_DEFAULT_READ_LINES,
-    FAST_TOOLS_MAX_READ_LINES,
+    FAST_TOOLS_MAX_READ_LINES, FAST_TOOLS_WHOLE_FILE_BYTES, FAST_TOOLS_WHOLE_FILE_LINES,
 };
+
+/// How many symbols after the part read are named.
+const MAX_MORE_SYMBOLS: usize = 60;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +56,9 @@ pub enum FastToolsReadResponse {
         lines: Vec<String>,
         #[serde(rename = "matchedSymbol", skip_serializing_if = "Option::is_none")]
         matched_symbol: Option<FastToolsOutlineSymbol>,
+        /// The symbols after `end_line`, when the caller did not say where to stop.
+        #[serde(rename = "moreSymbols", skip_serializing_if = "Vec::is_empty")]
+        more_symbols: Vec<String>,
     },
     Outline {
         unchanged: bool,
@@ -183,6 +189,41 @@ fn ts_regexes() -> &'static TsOutlineRegexes {
     })
 }
 
+/// The last line of a TypeScript or JavaScript item, found by its indentation: the first closed
+/// brace may only end a destructured parameter.
+fn find_ts_item_end_line(lines: &[String], start_idx: usize) -> usize {
+    let opens = |line: &str| line.ends_with(['{', '(', '[', '<']);
+    let head = lines[start_idx].trim_end();
+    if head.ends_with([';', '}']) {
+        return start_idx + 1;
+    }
+    let indent = indent_of(head);
+    let mut open = opens(head);
+    let mut last = start_idx;
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = line.trim();
+        let comment = ["//", "/*", "*"].iter().any(|mark| trimmed.starts_with(mark));
+        if trimmed.is_empty() || comment {
+            continue;
+        }
+        if indent_of(line) <= indent {
+            let closes = trimmed.starts_with(['}', ')', ']', '>']);
+            if closes && indent_of(line) == indent {
+                // `}: Props) {` ends the parameters, not the item.
+                if !opens(trimmed) {
+                    return idx + 1;
+                }
+                open = true;
+            } else if closes || !open {
+                break;
+            }
+            // Else it is text of a template literal.
+        }
+        last = idx;
+    }
+    last + 1
+}
+
 fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineSymbol>) {
     let re = ts_regexes();
     let mut imports = Vec::new();
@@ -219,7 +260,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 }
             } else if let Some(caps) = re.func.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_brace_block_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "function".to_string(),
                     name,
@@ -230,7 +271,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 });
             } else if let Some(caps) = re.class.captures(trimmed) {
                 let class_name = caps[1].to_string();
-                let end_line = find_brace_block_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "class".to_string(),
                     name: class_name.clone(),
@@ -242,7 +283,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 active_class = Some((class_name, 1));
             } else if let Some(caps) = re.iface.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_brace_block_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "interface".to_string(),
                     name,
@@ -253,7 +294,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 });
             } else if let Some(caps) = re.type_alias.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_brace_block_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "type".to_string(),
                     name,
@@ -264,7 +305,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 });
             } else if let Some(caps) = re.enum_decl.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_brace_block_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "enum".to_string(),
                     name,
@@ -277,9 +318,14 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 let is_exported = caps.get(1).is_some();
                 let name = caps[2].to_string();
                 let rest = &caps[3];
-                let is_fn = rest.contains("=>") || rest.contains("function");
+                let end_line = find_ts_item_end_line(lines, idx);
+                // The arrow may come after parameters on lines of their own.
+                let is_fn = rest.contains("=>")
+                    || rest.contains("function")
+                    || lines[start_line..end_line]
+                        .iter()
+                        .any(|line| line.starts_with([')', '}']) && line.contains("=>"));
                 if is_fn || is_exported {
-                    let end_line = find_brace_block_end_line(lines, idx);
                     symbols.push(FastToolsOutlineSymbol {
                         kind: if is_fn { "function" } else { "const" }.to_string(),
                         name,
@@ -298,7 +344,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                         mname,
                         "constructor" | "if" | "for" | "while" | "switch" | "catch" | "return"
                     ) {
-                        let end_line = find_brace_block_end_line(lines, idx);
+                        let end_line = find_ts_item_end_line(lines, idx);
                         symbols.push(FastToolsOutlineSymbol {
                             kind: "method".to_string(),
                             name: format!("{class_name}.{mname}"),
@@ -322,19 +368,93 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
     (imports, symbols)
 }
 
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// The last line of a Rust item, found by its indentation: counting braces goes wrong at
+/// lifetimes and raw strings.
+fn find_rust_item_end_line(lines: &[String], start_idx: usize) -> usize {
+    let ends = |line: &str| line.ends_with(';') || line.ends_with('}');
+    if ends(lines[start_idx].trim_end()) {
+        return start_idx + 1;
+    }
+    let indent = indent_of(&lines[start_idx]);
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || indent_of(line) > indent {
+            continue;
+        }
+        if indent_of(line) < indent {
+            break;
+        }
+        // `) -> T {` and `where` still belong to the head.
+        if trimmed.starts_with('}') || trimmed.ends_with(';') {
+            return idx + 1;
+        }
+    }
+    find_brace_block_end_line(lines, start_idx)
+}
+
+/// `Type`, or `Trait for Type`, and the type alone, of an `impl` line.
+fn rust_impl_name(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("unsafe ").unwrap_or(line);
+    let mut rest = rest.strip_prefix("impl")?;
+    if rest.starts_with('<') {
+        let mut depth = 0usize;
+        let mut previous = ' ';
+        let end = rest.char_indices().find_map(|(at, c)| {
+            match c {
+                '<' => depth += 1,
+                '>' if previous != '-' => depth -= 1,
+                _ => {}
+            }
+            previous = c;
+            (depth == 0).then_some(at + 1)
+        })?;
+        rest = &rest[end..];
+    } else if !rest.starts_with(' ') {
+        return None;
+    }
+    let simple = |path: &str| {
+        let path = path.trim().trim_start_matches('&');
+        let path = path.split('<').next().unwrap_or_default().trim();
+        let name = path.rsplit([':', ' ']).next().unwrap_or_default();
+        let name = name.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        (!name.is_empty()).then(|| name.to_string())
+    };
+    let head = rest.split('{').next().unwrap_or_default();
+    match head.split_once(" for ") {
+        Some((of, target)) => {
+            let target = simple(target)?;
+            Some((format!("{} for {target}", simple(of)?), target))
+        }
+        None => simple(head).map(|name| (name.clone(), name)),
+    }
+}
+
 fn extract_rust_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineSymbol>) {
     static USE_RE: OnceLock<Regex> = OnceLock::new();
+    static FN_RE: OnceLock<Regex> = OnceLock::new();
     static DECL_RE: OnceLock<Regex> = OnceLock::new();
     let use_re = USE_RE.get_or_init(|| Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+").unwrap());
+    let fn_re = FN_RE.get_or_init(|| {
+        Regex::new(
+            r#"^(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+        )
+        .unwrap()
+    });
     let decl_re = DECL_RE.get_or_init(|| {
         Regex::new(
-            r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn|struct|enum|trait|type|const|mod|impl)\s+([A-Za-z_][A-Za-z0-9_]*)",
+            r"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(struct|enum|trait|type|const|static|mod)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)",
         )
         .unwrap()
     });
 
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
+    // The type or trait whose methods follow, its last line and how far they are indented.
+    let mut container: Option<(String, usize, Option<usize>)> = None;
     for (idx, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
         if use_re.is_match(trimmed) {
@@ -343,26 +463,70 @@ fn extract_rust_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineS
             }
             continue;
         }
-        if raw.starts_with(' ') || raw.starts_with('\t') {
-            continue;
-        }
-        if let Some(caps) = decl_re.captures(trimmed) {
-            let raw_kind = &caps[1];
+        let function = || Some(fn_re.captures(trimmed)?[1].to_string());
+        let (kind, name) = if raw.starts_with(' ') || raw.starts_with('\t') {
+            let Some((owner, last, body)) = container.as_mut().filter(|(_, last, _)| idx < *last)
+            else {
+                continue;
+            };
+            let _ = last;
+            if trimmed.is_empty() || *body.get_or_insert(indent_of(raw)) != indent_of(raw) {
+                continue;
+            }
+            match function() {
+                Some(name) => ("method", format!("{owner}.{name}")),
+                None => continue,
+            }
+        } else if let Some(name) = function() {
+            ("function", name)
+        } else if let Some((name, target)) = rust_impl_name(trimmed) {
+            container = Some((target, find_rust_item_end_line(lines, idx), None));
+            ("impl", name)
+        } else if let Some(caps) = decl_re.captures(trimmed) {
+            let kind = caps.get(1).map_or("", |kind| kind.as_str());
             let name = caps[2].to_string();
-            let kind = if raw_kind == "fn" { "function" } else { raw_kind };
-            let start_line = idx + 1;
-            let end_line = find_brace_block_end_line(lines, idx);
-            symbols.push(FastToolsOutlineSymbol {
-                kind: kind.to_string(),
-                name,
-                signature: summarize_signature(raw),
-                start_line,
-                end_line,
-                anchor: format_anchor(start_line, raw),
-            });
-        }
+            if kind == "trait" {
+                container = Some((name.clone(), find_rust_item_end_line(lines, idx), None));
+            }
+            (kind, name)
+        } else {
+            continue;
+        };
+        let start_line = idx + 1;
+        symbols.push(FastToolsOutlineSymbol {
+            kind: kind.to_string(),
+            name,
+            signature: summarize_signature(raw),
+            start_line,
+            end_line: find_rust_item_end_line(lines, idx),
+            anchor: format_anchor(start_line, raw),
+        });
     }
     (imports, symbols)
+}
+
+/// `name 12-40`, as `mode: "symbol"` and a line range take it.
+fn place(symbol: &FastToolsOutlineSymbol) -> String {
+    format!("{} {}-{}", symbol.name, symbol.start_line, symbol.end_line)
+}
+
+/// The smallest symbol around each line, without repeats. One too long to read at once is
+/// left out: it would not say which part matters.
+pub(crate) fn enclosing_symbols(file_path: &str, text: &str, found: &[usize]) -> Vec<String> {
+    let lines = split_file_text(text).lines;
+    let (_, _, symbols) = extract_outline(file_path, text, &lines);
+    let mut places: Vec<String> = Vec::new();
+    for line in found {
+        let around = symbols.iter().filter(|s| {
+            (s.start_line..=s.end_line).contains(line)
+                && s.end_line - s.start_line < FAST_TOOLS_WHOLE_FILE_LINES
+        });
+        let place = around.min_by_key(|s| s.end_line - s.start_line).map(place);
+        if let Some(place) = place.filter(|place| !places.contains(place)) {
+            places.push(place);
+        }
+    }
+    places
 }
 
 fn extract_python_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineSymbol>) {
@@ -522,6 +686,7 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                 truncated: capped_end < target.end_line,
                 lines: out_lines,
                 matched_symbol: Some(target),
+                more_symbols: Vec::new(),
             })
         }
         "lines" => {
@@ -537,11 +702,17 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                     truncated: false,
                     lines: Vec::new(),
                     matched_symbol: None,
+                    more_symbols: Vec::new(),
                 });
             }
             let start_line = request.start.unwrap_or(1).max(1).min(total_lines);
             let requested_end = match request.end {
                 Some(e) => e.max(start_line).min(total_lines),
+                None if total_lines < FAST_TOOLS_WHOLE_FILE_LINES
+                    && loaded.bytes.len() <= FAST_TOOLS_WHOLE_FILE_BYTES =>
+                {
+                    total_lines
+                }
                 None => (start_line + FAST_TOOLS_DEFAULT_READ_LINES - 1).min(total_lines),
             };
             let capped_end = requested_end.min(start_line + FAST_TOOLS_MAX_READ_LINES - 1);
@@ -549,6 +720,14 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
             for line_num in start_line..=capped_end {
                 out_lines.push(format_hash_line(line_num, &split.lines[line_num - 1]));
             }
+            let more_symbols = if request.end.is_none() && capped_end < total_lines {
+                let (_, _, symbols) =
+                    extract_outline(&loaded.file.relative_path, &loaded.text, &split.lines);
+                let after = symbols.iter().filter(|s| s.end_line > capped_end);
+                after.take(MAX_MORE_SYMBOLS).map(place).collect()
+            } else {
+                Vec::new()
+            };
             Ok(FastToolsReadResponse::Lines {
                 unchanged: false,
                 mode: "lines".to_string(),
@@ -560,11 +739,163 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                 truncated: capped_end < total_lines,
                 lines: out_lines,
                 matched_symbol: None,
+                more_symbols,
             })
         }
         other => Err(FastToolsError::new(
             "invalid_input",
             format!("Unsupported read mode \"{other}\". Expected lines, outline, or symbol."),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outline(path: &str, text: &str) -> Vec<String> {
+        let lines = split_file_text(text).lines;
+        let (_, _, symbols) = extract_outline(path, text, &lines);
+        symbols.iter().map(place).collect()
+    }
+
+    #[test]
+    fn rust_symbols_include_methods_and_end_where_they_end() {
+        let text = r##"use a::b;
+pub(crate) const fn one<'a>(x: &'a str) -> &'a str {
+    x
+}
+const JSON: &str = r#"{"open": "{"#;
+struct Plain;
+impl<'a, T: Into<Vec<T>>> Holder<'a, T> {
+    /// Text { here.
+    pub async fn get(
+        &self,
+    ) -> char {
+        '{'
+    }
+
+    fn set(&mut self) {}
+}
+impl std::fmt::Display for Holder<'_, u8> {
+    fn fmt(&self) -> Result {
+        fn inner() {}
+    }
+}
+trait Named {
+    fn name(&self) -> String;
+}
+fn last()
+where
+    u8: Copy,
+{
+}
+"##;
+        let expected = [
+            "one 2-4",
+            "JSON 5-5",
+            "Plain 6-6",
+            "Holder 7-16",
+            "Holder.get 9-13",
+            "Holder.set 15-15",
+            "Display for Holder 17-21",
+            "Holder.fmt 18-20",
+            "Named 22-24",
+            "Named.name 23-23",
+            "last 25-29",
+        ];
+        assert_eq!(outline("a.rs", text), expected);
+        let found = enclosing_symbols("a.rs", text, &[1, 3, 10, 12, 19]);
+        assert_eq!(found, ["one 2-4", "Holder.get 9-13", "Holder.fmt 18-20"]);
+        assert!(enclosing_symbols("a.txt", text, &[3]).is_empty());
+    }
+
+    #[test]
+    fn typescript_symbols_end_after_their_body() {
+        let text = r##"export function Row({
+  a,
+}: {
+  a: string;
+}) {
+  return `
+text
+`;
+}
+export type Kind =
+  | "a"
+  | "b";
+
+/**
+ * About the next one.
+ */
+export const NAME = "x"
+type Part = Pick<
+  Box,
+  "get"
+> & {
+  a: string;
+};
+const pick = (input: {
+  a: string;
+}): string => {
+  return input.a;
+};
+export class Box {
+  get(
+    key: string,
+  ): string {
+    return key;
+  }
+}
+"##;
+        let expected = [
+            "Row 1-9",
+            "Kind 10-12",
+            "NAME 17-17",
+            "Part 18-23",
+            "pick 24-28",
+            "Box 29-35",
+            "Box.get 30-34",
+        ];
+        assert_eq!(outline("a.tsx", text), expected);
+    }
+
+    #[test]
+    fn a_file_under_the_limit_is_read_whole_and_a_longer_one_in_parts() {
+        let dir = std::env::temp_dir().join(format!("saint-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |lines: usize, width: usize, start: Option<usize>, end: Option<usize>| {
+            let mut text = format!("// {}\n", "x".repeat(width)).repeat(lines - 3);
+            text.push_str("fn last() {\n    1;\n}");
+            std::fs::write(dir.join("a.rs"), text).unwrap();
+            let request = FastToolsReadRequest {
+                cwd: dir.to_string_lossy().into_owned(),
+                path: "a.rs".into(),
+                mode: "lines".into(),
+                start,
+                end,
+                symbol: None,
+                if_none_match: None,
+            };
+            match execute_read(&request).unwrap() {
+                FastToolsReadResponse::Lines {
+                    start_line,
+                    end_line,
+                    truncated,
+                    more_symbols,
+                    ..
+                } => (start_line, end_line, truncated, more_symbols),
+                other => panic!("{other:?}"),
+            }
+        };
+        let part = |place: &str| (1, 200, true, vec![place.to_string()]);
+        assert_eq!(read(399, 1, None, None), (1, 399, false, vec![]));
+        assert_eq!(read(399, 1, Some(50), None), (50, 399, false, vec![]));
+        assert_eq!(read(400, 1, None, None), part("last 398-400"));
+        assert_eq!(read(400, 1, Some(201), None), (201, 400, false, vec![]));
+        assert_eq!(read(400, 1, None, Some(300)), (1, 300, true, vec![]));
+        // Few but very long lines.
+        assert_eq!(read(399, 300, None, None), part("last 397-399"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

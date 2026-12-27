@@ -40,6 +40,8 @@ for line in sys.stdin:
             if "cancel" in ask:
                 waiting.discard(ask["cancel"])
                 out({"type": "control_cancel_request", "request_id": ask["cancel"]})
+            elif "line" in ask:
+                out(ask["line"])
             elif "subtype" in ask:
                 out({"type": "control_request", "request_id": ask["id"], "request": {key: ask[key] for key in ask if key != "id"}})
             else:
@@ -247,6 +249,46 @@ async fn withdrawn_and_interrupted_requests_close_their_cards() {
         assert_eq!(resolved["decision"], "cancel");
     }
     assert!(f.log("a").is_empty() && f.log("b").is_empty());
+}
+
+#[tokio::test]
+async fn a_long_shell_output_is_short_for_the_model_and_whole_in_the_transcript() {
+    let f = provider_fixture("claudeAgent", "claude-sonnet-5-5", FAKE, "full-access");
+    let full: String = (0..400).map(|n| format!("   Compiling crate number {n}\n")).collect();
+    let hook = |id: &str, call: &str, command: &str, stdout: &str| {
+        json!({
+            "id": id, "subtype": "hook_callback", "callback_id": "saint-shell-output",
+            "tool_use_id": call,
+            "input": {
+                "tool_name": "Bash", "tool_input": { "command": command },
+                "tool_response": { "stdout": stdout, "stderr": "", "interrupted": false },
+            },
+        })
+    };
+    let used = json!({ "type": "tool_use", "id": "tu-1", "name": "Bash", "input": { "command": "cargo build" } });
+    let result = json!({ "type": "tool_result", "tool_use_id": "tu-1", "content": "short" });
+    let asks = json!([
+        { "line": { "type": "assistant", "message": { "id": "m", "content": [used] } } },
+        hook("build", "tu-1", "cargo build", &full),
+        { "line": { "type": "user", "message": { "content": [result] }, "tool_use_result": { "stdout": "short" } } },
+        hook("read", "tu-2", "cat Cargo.toml", &full),
+        hook("small", "tu-3", "cargo build", "ok"),
+    ]);
+    f.send(&asks.to_string(), json!({})).await;
+    f.wait("end", |f| f.turns_completed() == 1).await;
+
+    let build = told(&f, "build");
+    let output = &build["hookSpecificOutput"]["updatedToolOutput"];
+    let shown = output["stdout"].as_str().unwrap();
+    assert_eq!(output["interrupted"], false);
+    assert!(shown.len() < full.len() / 2 && shown.contains("saint_get"));
+    let read = told(&f, "read");
+    assert!(read["hookSpecificOutput"]["updatedToolOutput"].is_null());
+    let reminder = read["hookSpecificOutput"]["additionalContext"].as_str();
+    assert!(reminder.unwrap().contains("saint_code_read"));
+    assert_eq!(told(&f, "small"), json!({}));
+    let rows = f.payloads("tool.completed");
+    assert!(rows.iter().any(|row| row.to_string().contains("Compiling crate number 200")));
 }
 
 #[tokio::test]

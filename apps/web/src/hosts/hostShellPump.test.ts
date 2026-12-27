@@ -4,19 +4,27 @@ import {
   ThreadId,
   type OrchestrationShellStreamItem,
 } from "@saint/contracts";
-import { sshHostId } from "@saint/shared/hostId";
+import { scopeThread, sshHostId, type HostId } from "@saint/shared/hostId";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { makeReadModelThread, makeShellSnapshot } from "../storeTestFixtures";
 
-const draftCalls = vi.hoisted(() => ({ marked: [] as unknown[][], finalized: [] as unknown[][] }));
+const draftCalls = vi.hoisted(() => ({
+  marked: [] as unknown[][],
+  finalized: [] as unknown[][],
+  drafts: {} as Record<string, unknown>,
+}));
 vi.mock("../composerDraftStore", () => ({
   markPromotedDraftThreads: (hostId: unknown, ids: Set<string>) =>
     draftCalls.marked.push([hostId, [...ids]]),
   finalizePromotedDraftThreads: (hostId: unknown, ids: Set<string>) =>
     draftCalls.finalized.push([hostId, [...ids]]),
+  useComposerDraftStore: {
+    getState: () => ({ draftThreadsByThreadId: draftCalls.drafts }),
+  },
 }));
 import { createHostShellPump, type HostShellStatus } from "./hostShellPump";
+import { releaseRemoteHostThreadDetail, retainRemoteHostThreadDetail } from "./hostThreadDetail";
 
 const hostA = sshHostId("a1b2c3d4");
 
@@ -47,17 +55,17 @@ function threadUpserted(sequence: number, id: string) {
   } as OrchestrationShellStreamItem;
 }
 
-async function setup() {
+async function setup(hostId: HostId = hostA) {
   vi.resetModules();
   const { createHostStore } = await import("../store");
-  const store = createHostStore(hostA);
+  const store = createHostStore(hostId);
   let push: (item: OrchestrationShellStreamItem) => void = () => undefined;
   let state: (value: string) => void = () => undefined;
   const unsubscribe = vi.fn();
   const request = vi.fn(async () => undefined);
   const statuses: HostShellStatus[] = [];
   const pump = createHostShellPump({
-    hostId: hostA,
+    hostId,
     store,
     transport: {
       subscribe: (_channel, listener) => {
@@ -168,6 +176,82 @@ describe("createHostShellPump", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(messages.at(-1)).toBe("no stream");
+  });
+});
+
+describe("createHostShellPump background batching", () => {
+  const known = ThreadId.makeUnsafe("thread-1");
+  const renamed = (sequence: number, title: string) => {
+    const item = threadUpserted(sequence, known) as Extract<
+      OrchestrationShellStreamItem,
+      { kind: "thread-upserted" }
+    >;
+    return { ...item, thread: { ...item.thread, title } };
+  };
+  const titles = (host: Awaited<ReturnType<typeof setup>>) => {
+    const seen: (string | undefined)[] = [];
+    host.store.subscribe((state) => seen.push(state.sidebarThreadSummaryById[known]?.title));
+    return seen;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    draftCalls.drafts = {};
+  });
+
+  it("writes each host's burst once, into that host's store only", async () => {
+    vi.useFakeTimers();
+    const first = await setup();
+    const second = await setup(sshHostId("b2c3d4e5"));
+    first.push(snapshotItem(5));
+    second.push(snapshotItem(5));
+    const firstTitles = titles(first);
+    const secondTitles = titles(second);
+    first.push(renamed(6, "A6"));
+    second.push(renamed(6, "B6"));
+    vi.advanceTimersByTime(5);
+    first.push(renamed(7, "A7"));
+    expect(firstTitles).toEqual([]);
+    vi.advanceTimersByTime(11);
+    expect(firstTitles).toEqual(["A7"]);
+    expect(secondTitles).toEqual(["B6"]);
+  });
+
+  it("never holds back a thread on screen or a draft being promoted", async () => {
+    vi.useFakeTimers();
+    const host = await setup();
+    host.push(snapshotItem(5));
+    const seen = titles(host);
+    host.push(renamed(6, "waiting"));
+    // Opening the thread brings its store row up to date before its detail arrives.
+    retainRemoteHostThreadDetail(hostA, known);
+    try {
+      expect(seen).toEqual(["waiting"]);
+      host.push(renamed(7, "on screen"));
+      expect(seen.at(-1)).toBe("on screen");
+    } finally {
+      releaseRemoteHostThreadDetail(hostA, known, host.store);
+    }
+    draftCalls.drafts = { [scopeThread(hostA, known)]: {} };
+    host.push(renamed(8, "draft"));
+    expect(seen.at(-1)).toBe("draft");
+  });
+
+  it("loses nothing when the host drops, reconnects or is stopped", async () => {
+    vi.useFakeTimers();
+    const host = await setup();
+    host.push(snapshotItem(5));
+    const seen = titles(host);
+    host.push(renamed(6, "before drop"));
+    host.state("connecting");
+    expect(seen).toEqual(["before drop"]);
+    host.push(renamed(8, "after reconnect"));
+    host.push(snapshotItem(7));
+    expect(host.store.getState().sidebarThreadSummaryById[known]?.title).toBe("after reconnect");
+    host.push(renamed(9, "before stop"));
+    host.pump();
+    expect(host.store.getState().sidebarThreadSummaryById[known]?.title).toBe("before stop");
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

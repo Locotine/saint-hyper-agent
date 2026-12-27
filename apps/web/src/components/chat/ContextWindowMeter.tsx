@@ -81,6 +81,8 @@ export function ContextWindowMeter(props: {
   /** Optional inline percentage/token badge rendered beside the ring trigger (used on nested session rows). */
   inlineLabel?: string | null | undefined;
   triggerClassName?: string | undefined;
+  /** Where the details open; above the ring unless something there must stay readable. */
+  popupSide?: "top" | "bottom";
   onOpenChange?: (open: boolean) => void;
   compactAction?: ContextMonitorCompactAction;
 }) {
@@ -161,7 +163,7 @@ export function ContextWindowMeter(props: {
       />
       <PopoverPopup
         tooltipStyle
-        side="top"
+        side={props.popupSide ?? "top"}
         align="end"
         className="w-72 max-w-[min(20rem,calc(100vw-2rem))] px-3 py-2.5"
       >

@@ -11,6 +11,7 @@ import {
   CommandId,
   MessageId,
   type ClientOrchestrationCommand,
+  ORCHESTRATION_WS_CHANNELS,
   ORCHESTRATION_WS_METHODS,
   ThreadId,
   WS_BOOTSTRAP_PATH,
@@ -2277,6 +2278,17 @@ describe("WsTransport", () => {
       _tag: "WsTransportRpcError",
       message: expect.stringContaining("Connection recovery stopped"),
     });
+  });
+
+  it("keeps the latest push of server channels only, never a thread snapshot", () => {
+    const { transport, internals } = makeBareTransport();
+    Object.assign(internals, { listeners: new Map(), latestPushByChannel: new Map(), sequence: 0 });
+    const emit = (channel: string, data: unknown) =>
+      (internals as unknown as { emit(channel: string, data: unknown): void }).emit(channel, data);
+    emit(WS_CHANNELS.serverConfigUpdated, { issues: [] });
+    emit(ORCHESTRATION_WS_CHANNELS.threadEvent, { kind: "snapshot" });
+    expect(transport.getLatestPush(WS_CHANNELS.serverConfigUpdated)?.data).toEqual({ issues: [] });
+    expect(transport.getLatestPush(ORCHESTRATION_WS_CHANNELS.threadEvent)).toBeNull();
   });
 
   it("does not poll a subscribed channel after the defect breaker trips", async () => {

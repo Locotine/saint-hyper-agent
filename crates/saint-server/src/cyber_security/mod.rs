@@ -10,6 +10,7 @@ pub(crate) mod findings;
 mod install;
 mod inventory;
 mod parsers;
+pub(crate) use parsers::percent_decode;
 mod registry;
 mod runner;
 mod sandbox;

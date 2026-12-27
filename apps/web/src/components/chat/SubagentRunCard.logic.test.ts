@@ -280,7 +280,7 @@ describe("foldSubagentRunWorkEntries", () => {
       subagentAction: { tool: "subAgentSettled", status: "completed", summaryText: "Settled" },
       subagents: [{ threadId: "codex-a", rawStatus: "completed" }],
     });
-    // Codex children have no session and their turn never closes.
+    // Children from before they had a session of their own: the turn never closes.
     const child = childThread("subagent:parent:codex-a", {
       latestTurn: { ...completedTurn(launchedAtIso, "x"), state: "running", completedAt: null },
     });

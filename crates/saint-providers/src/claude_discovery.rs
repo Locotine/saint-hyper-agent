@@ -154,6 +154,16 @@ pub async fn run_usage_probe(
     run_probe(cmd, &lines, USAGE_REQUEST_ID, timeout, LOGIN_SETTLE, false).await
 }
 
+/// The text of a `result` line that reports an error.
+fn failed_result(raw: &str) -> Option<String> {
+    let line: Value = serde_json::from_str(raw.trim()).ok()?;
+    if line["type"] != "result" || line["is_error"] != true {
+        return None;
+    }
+    let text = line["result"].as_str().or_else(|| line["errors"][0].as_str())?;
+    Some(text.to_string())
+}
+
 /// Writes `requests` and returns the answer to the one called `request_id`. After an answer the
 /// process lives on in the background for `settle`.
 async fn run_probe(
@@ -196,18 +206,19 @@ async fn run_probe(
             tail
         });
 
-        stdin
-            .write_all(requests.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to write Claude {what} request: {e}"))?;
+        // A CLI that is already gone still says why on its output.
+        let written = stdin.write_all(requests.as_bytes()).await;
         stdin.flush().await.ok();
 
         let mut lines = BufReader::new(stdout).lines();
+        // Why the CLI gave up, which it also writes to stdout.
+        let mut failure = None;
         let outcome = tokio::time::timeout(timeout, async {
             while let Ok(Some(raw)) = lines.next_line().await {
                 if let Some(result) = parse_response(&raw, request_id) {
                     return Some(result);
                 }
+                failure = failed_result(&raw).or(failure.take());
             }
             None
         })
@@ -226,8 +237,11 @@ async fn run_probe(
                 tree.kill();
                 let _ = child.start_kill();
                 let tail = stderr_task.await.unwrap_or_default();
+                let tail = failure.unwrap_or(tail);
                 let tail = tail.trim();
-                Err(if tail.is_empty() {
+                Err(if let (true, Err(error)) = (tail.is_empty(), written) {
+                    format!("Failed to write Claude {what} request: {error}")
+                } else if tail.is_empty() {
                     format!("Claude CLI exited before answering the {what} request.")
                 } else {
                     format!("Claude CLI exited before answering the {what} request: {tail}")
@@ -786,12 +800,9 @@ fn map_claude_model(model: &Value, catalog_windows: &[u64]) -> Option<Value> {
     {
         row["resolvedModel"] = Value::String(resolved.to_string());
     }
-    let largest = largest_window(model);
-    let windows: Vec<u64> = catalog_windows
-        .iter()
-        .copied()
-        .filter(|window| largest.is_some_and(|largest| *window <= largest))
-        .collect();
+    let windows = largest_window(model)
+        .map(|largest| context_window::choices(catalog_windows, largest))
+        .unwrap_or_default();
     let descriptors = option_descriptors(&caps, &windows);
     if !descriptors.is_empty() {
         row["optionDescriptors"] = Value::Array(descriptors);
@@ -830,8 +841,8 @@ fn largest_window(model: &Value) -> Option<u64> {
     extended.or_else(|| model["contextWindow"].as_u64())
 }
 
-/// Maps `initialize.models`. The windows to choose from are the sizes Claude reports for the
-/// account's models, up to what the model itself has.
+/// Maps `initialize.models`. The windows to choose from are round sizes and the ones Claude reports
+/// for the account's models, up to what the model itself has. Claude Code takes any size from 100k.
 pub fn map_claude_models(models: &[Value]) -> Vec<Value> {
     let windows: std::collections::BTreeSet<u64> = models
         .iter()
@@ -842,8 +853,17 @@ pub fn map_claude_models(models: &[Value]) -> Vec<Value> {
     models.iter().filter_map(|model| map_claude_model(model, &windows)).collect()
 }
 
-/// The largest window of each model id, from `initialize.models` with windows.
-pub fn model_windows(models: &[Value]) -> Vec<(String, u64)> {
+/// How large the window of a model can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelWindow {
+    /// With the model's plain id.
+    pub usual: u64,
+    /// With the `[1m]` form of its id, where the account may use it.
+    pub largest: u64,
+}
+
+/// The windows of each model id, from `initialize.models` with windows.
+pub fn model_windows(models: &[Value]) -> Vec<(String, ModelWindow)> {
     let mut found = Vec::new();
     for model in models {
         let Some(largest) = largest_window(model) else {
@@ -851,7 +871,10 @@ pub fn model_windows(models: &[Value]) -> Vec<(String, u64)> {
         };
         for id in [&model["value"], &model["resolvedModel"]] {
             if let Some(id) = id.as_str() {
-                found.push((strip_context_suffix(id).to_string(), largest));
+                let usual = model["contextWindow"].as_u64().unwrap_or(largest);
+                // An id with the suffix says nothing of the plain one, which may be a standard 200k.
+                let usual = if strip_context_suffix(id) == id { usual } else { usual.min(200_000) };
+                found.push((strip_context_suffix(id).to_string(), ModelWindow { usual, largest }));
             }
         }
     }
@@ -1096,12 +1119,14 @@ mod tests {
             options.map(|option| option["id"].as_str().unwrap().to_string()).collect()
         };
         let rows = map_claude_models(&models);
-        assert_eq!(ids(&rows[1]), ["auto", "200k", "500k", "1m"]);
-        assert_eq!(ids(&rows[2]), ["auto", "200k", "500k"]);
-        assert!(ids(&rows[3]).is_empty());
+        let steps = ["auto", "100k", "200k", "300k", "400k", "500k", "750k", "1m"];
+        assert_eq!(ids(&rows[1]), steps);
+        assert_eq!(ids(&rows[2]), steps[..6]);
+        assert_eq!(ids(&rows[3]), steps[..3]);
         assert!(ids(&rows[4]).is_empty());
         let windows = model_windows(&models);
-        assert!(windows.contains(&("claude-sonnet-4-6".into(), 200_000)));
-        assert!(windows.contains(&("claude-x".into(), 500_000)));
+        let window = |usual, largest| ModelWindow { usual, largest };
+        assert!(windows.contains(&("claude-sonnet-4-6".into(), window(200_000, 200_000))));
+        assert!(windows.contains(&("claude-x".into(), window(200_000, 500_000))));
     }
 }

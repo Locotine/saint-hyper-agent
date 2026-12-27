@@ -3,6 +3,7 @@ import { Schema } from "effect";
 
 import {
   SaintCapabilitiesResult,
+  SaintCapabilitiesSummary,
   SaintCreateThreadsInput,
   SaintCreatedThreadResult,
   SaintCreateThreadsResult,
@@ -118,6 +119,35 @@ describe("agent gateway contracts", () => {
     assert.equal(decodeWait({ threadIds: ["thread-1"], timeoutMs: 60_000 }).timeoutMs, 60_000);
     assert.throws(() => decodeWait({ threadIds: [] }));
     assert.throws(() => decodeWait({ threadIds: ["thread-1"], timeoutMs: 60_001 }));
+  });
+
+  it("decodes the capability summary of every provider", () => {
+    const summary = Schema.decodeUnknownSync(SaintCapabilitiesSummary)({
+      providers: [
+        {
+          provider: "opencode",
+          available: true,
+          defaultModel: null,
+          instances: [
+            { instanceId: "opencode", displayName: "OpenCode", isDefault: true, enabled: true },
+          ],
+          models: [{ slug: "opencode/big-pickle", options: { variant: ["low", "high"] } }],
+          customOptions: ["agent"],
+        },
+        {
+          provider: "codex",
+          available: false,
+          enabled: false,
+          error: "Off.",
+          defaultModel: null,
+          instances: [],
+          models: [],
+        },
+      ],
+      limits: { maxThreadsPerOperation: 20, maxWaitMs: 60_000, oneCreationPlanPerActiveTurn: true },
+      next: "Pass provider for one provider's full catalog.",
+    });
+    assert.deepEqual(summary.providers[0]?.models[0]?.options, { variant: ["low", "high"] });
   });
 
   it("decodes typed capability, creation, wait, and error results", () => {

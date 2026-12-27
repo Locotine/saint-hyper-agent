@@ -29,6 +29,12 @@ import { hostStores } from "../hosts/hostStores";
 import type { AppState } from "../store";
 import { getThreadFromState } from "../threadDerivation";
 import type { SessionPhase } from "../types";
+import {
+  getActiveComposerSend,
+  getActiveComposerSendThreadIds,
+  hasActiveComposerSend,
+  subscribeComposerSends,
+} from "./composerSendOwnership";
 import { dispatchQueuedComposerTurnHeadless } from "./queuedComposerDispatch";
 import { deriveQueuedComposerPause } from "./queuedComposerPause";
 import { newMessageId } from "./utils";
@@ -103,6 +109,7 @@ const claimedThreadIds = new Set<ThreadId>();
 const autoDispatchLocks = new Set<ThreadId>();
 const steerGatesByThreadId = new Map<ThreadId, QueuedSteerGate>();
 const awaitingTurnStartsByThreadId = new Map<ThreadId, LocalDispatchSnapshot>();
+const watchedSendsByThreadId = new Map<ThreadId, Promise<boolean>>();
 
 interface QueuedComposerRetryState {
   readonly queuedTurnId: string;
@@ -223,6 +230,43 @@ export function releaseQueuedComposerAutoDispatch(threadId: ThreadId): void {
   requestQueuedComposerDrainPass();
 }
 
+/**
+ * A send can outlive both the turn it steers and its view, which then no longer holds the queue.
+ * Joining that send would drop the queued message unsent, so the queue waits for the send to
+ * settle and, once accepted, for its turn to start.
+ */
+function watchActiveComposerSends(): void {
+  for (const threadId of getActiveComposerSendThreadIds()) {
+    const send = getActiveComposerSend(threadId);
+    if (!send || watchedSendsByThreadId.get(threadId) === send) {
+      continue;
+    }
+    watchedSendsByThreadId.set(threadId, send);
+    const previousTurnId = getThreadFromState(stateOf(threadId), threadId)?.latestTurn?.turnId;
+    const settle = (accepted: boolean) => {
+      if (watchedSendsByThreadId.get(threadId) !== send) {
+        return;
+      }
+      watchedSendsByThreadId.delete(threadId);
+      const thread = getThreadFromState(stateOf(threadId), threadId);
+      // ChatView holds its own queue. Elsewhere, a newer turn is already the one this send started.
+      if (
+        accepted &&
+        thread &&
+        !claimedThreadIds.has(threadId) &&
+        thread.latestTurn?.turnId === previousTurnId
+      ) {
+        awaitingTurnStartsByThreadId.set(threadId, {
+          ...createLocalDispatchSnapshot(thread),
+          startedAt: new Date(nowMs()).toISOString(),
+        });
+      }
+      requestQueuedComposerDrainPass();
+    };
+    void send.then(settle, () => settle(false));
+  }
+}
+
 export function setQueuedComposerDrainAssistantDeliveryMode(nextMode: AssistantDeliveryMode): void {
   assistantDeliveryMode = nextMode;
 }
@@ -285,8 +329,12 @@ export function startQueuedComposerDrainWatcher(options?: {
       hostStatusSignature = signature;
       requestQueuedComposerDrainPass();
     });
+    const unsubscribeSends = subscribeComposerSends(watchActiveComposerSends);
+    watchActiveComposerSends();
     stopDrainSubscriptions = () => {
       unsubscribeDrafts();
+      unsubscribeSends();
+      watchedSendsByThreadId.clear();
       unsubscribeHosts();
       for (const unsubscribe of hostSubscriptions.values()) {
         unsubscribe();
@@ -329,6 +377,7 @@ export function resetQueuedComposerDrainForTests(): void {
   autoDispatchLocks.clear();
   steerGatesByThreadId.clear();
   awaitingTurnStartsByThreadId.clear();
+  watchedSendsByThreadId.clear();
   retryStateByThreadId.clear();
   drainStartCount = 0;
   stopDrainSubscriptions?.();
@@ -502,7 +551,10 @@ function readQueuedComposerAutoDispatchGates(threadId: ThreadId): QueuedComposer
   return {
     hasQueueableLiveTurn: hasLiveTurn && thread?.session?.activeTurnId != null,
     phase,
-    isSendBusy: autoDispatchLocks.has(threadId),
+    isSendBusy:
+      autoDispatchLocks.has(threadId) ||
+      hasActiveComposerSend(threadId) ||
+      watchedSendsByThreadId.has(threadId),
     isConnecting: phase === "connecting",
     isAwaitingTurnStart: awaitingTurnStartsByThreadId.has(threadId),
     steerGate: getQueuedComposerSteerGate(threadId),

@@ -157,14 +157,48 @@ export const SaintGatewayTargetConstruction = Schema.Struct({
 });
 export type SaintGatewayTargetConstruction = typeof SaintGatewayTargetConstruction.Type;
 
+export const SaintCapabilitiesInput = Schema.Struct({
+  provider: Schema.optional(ProviderKind),
+});
+export type SaintCapabilitiesInput = typeof SaintCapabilitiesInput.Type;
+
+const SaintGatewayLimits = Schema.Struct({
+  maxThreadsPerOperation: Schema.Int,
+  maxWaitMs: Schema.Int,
+  oneCreationPlanPerActiveTurn: Schema.Boolean,
+});
+
+/** `saint_capabilities` without a provider: the targets of every provider, compact. */
+export const SaintCapabilitiesSummary = Schema.Struct({
+  providers: Schema.Array(
+    Schema.Struct({
+      provider: ProviderKind,
+      available: Schema.Boolean,
+      /** Present, and false, only when the provider is turned off in Settings. */
+      enabled: Schema.optional(Schema.Boolean),
+      error: Schema.optional(Schema.String),
+      defaultModel: Schema.NullOr(Schema.String),
+      instances: Schema.Array(SaintProviderInstanceCatalog),
+      models: Schema.Array(
+        Schema.Struct({
+          slug: Schema.String,
+          options: Schema.Record(Schema.String, Schema.Array(SaintGatewayTargetOptionValue)),
+        }),
+      ),
+      moreModels: Schema.optional(Schema.Int),
+      customOptions: Schema.optional(Schema.Array(Schema.String)),
+    }),
+  ),
+  limits: SaintGatewayLimits,
+  next: Schema.String,
+});
+export type SaintCapabilitiesSummary = typeof SaintCapabilitiesSummary.Type;
+
+/** `saint_capabilities` with a provider: its full catalog and construction rules. */
 export const SaintCapabilitiesResult = Schema.Struct({
   targetConstruction: Schema.Record(Schema.String, SaintGatewayTargetConstruction),
   providers: Schema.Array(SaintProviderCatalog),
-  limits: Schema.Struct({
-    maxThreadsPerOperation: Schema.Int,
-    maxWaitMs: Schema.Int,
-    oneCreationPlanPerActiveTurn: Schema.Boolean,
-  }),
+  limits: SaintGatewayLimits,
 });
 export type SaintCapabilitiesResult = typeof SaintCapabilitiesResult.Type;
 

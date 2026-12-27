@@ -2013,7 +2013,7 @@ label:has(> select#reasoning-effort) select {
   position: relative;
   display: inline-block;
   margin: 0.55rem 0;
-  width: fit-content;
+  width: var(--chat-image-reserved-width, fit-content);
   max-width: min(255px, 100%);
   vertical-align: top;
   isolation: isolate;
@@ -2546,6 +2546,16 @@ label:has(> select#reasoning-effort) select {
   syntax: "<number>";
   inherits: false;
   initial-value: 0;
+}
+/* Derived from the progress above, so these also change on every frame of a fade. Inherited,
+   each of those frames would restyle every row in the transcript. */
+@property --_scroll-edge-fade-b-start {
+  syntax: "*";
+  inherits: false;
+}
+@property --scroll-edge-fade-edges {
+  syntax: "*";
+  inherits: false;
 }
 
 @keyframes scroll-edge-fade-reveal-b {

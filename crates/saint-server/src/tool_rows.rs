@@ -4,7 +4,7 @@
 //! `providerRuntimeActivityProjection.ts`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -107,12 +107,16 @@ pub(crate) struct ClaudeCalls {
     open: HashMap<String, (String, Value)>,
     /// Subagents that go on after their launch was answered.
     agents: HashMap<String, (String, Value)>,
+    /// The calls whose subagent Claude reported to run in the background.
+    in_background: HashSet<String>,
 }
 
 /// A call and its result.
 pub(crate) struct ClaudeResult {
     pub tool: String,
     pub input: Value,
+    /// It launched a subagent that works on in the background.
+    pub background: bool,
     pub row: Option<ToolRow>,
 }
 
@@ -136,12 +140,14 @@ impl ClaudeCalls {
         let id = block["tool_use_id"].as_str()?;
         let (tool, input) = self.open.remove(id)?;
         let mut extra = Map::new();
-        if is_claude_subagent_tool(&tool)
-            && matches!(
-                structured["status"].as_str(),
-                Some("async_launched" | "remote_launched")
-            )
-        {
+        let background = match structured["status"].as_str() {
+            _ if block["is_error"] == true => false,
+            Some("async_launched" | "remote_launched") => is_claude_subagent_tool(&tool),
+            Some("completed") => false,
+            _ => self.works_on(id, &tool, &input),
+        };
+        self.in_background.remove(id);
+        if background {
             extra.insert("background".into(), json!(true));
             self.agents
                 .insert(id.to_string(), (tool.clone(), input.clone()));
@@ -153,7 +159,12 @@ impl ClaudeCalls {
             "completed"
         };
         let row = claude_row(Phase::Completed, &tool, &input, id, extra, status);
-        Some(ClaudeResult { tool, input, row })
+        Some(ClaudeResult {
+            tool,
+            input,
+            background,
+            row,
+        })
     }
 
     /// Whether a call still waits for its result.
@@ -188,14 +199,39 @@ impl ClaudeCalls {
         claude_row(Phase::Updated, &tool, &input, id, extra, "completed")
     }
 
+    /// Claude reported that the subagent of an open call runs in the background, or no longer.
+    pub fn set_background(&mut self, id: &str, background: bool) {
+        if background && self.open.contains_key(id) {
+            self.in_background.insert(id.to_string());
+        } else {
+            self.in_background.remove(id);
+        }
+    }
+
+    /// Whether the subagent of a call goes on without the call.
+    fn works_on(&self, id: &str, tool: &str, input: &Value) -> bool {
+        is_claude_subagent_tool(tool)
+            && (input["run_in_background"] == true || self.in_background.contains(id))
+    }
+
+    /// The subagents whose result is still awaited.
+    pub fn open_subagents(&self) -> Vec<String> {
+        let open = self.open.iter();
+        open.filter(|(_, (tool, _))| is_claude_subagent_tool(tool))
+            .filter(|(id, (tool, input))| !self.works_on(id, tool, input))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Closes the calls the turn left without a result.
     pub fn close(&mut self, finished: bool) -> Vec<ToolRow> {
         let status = if finished { "completed" } else { "failed" };
+        let in_background = std::mem::take(&mut self.in_background);
         self.open
             .drain()
             .filter_map(|(id, (tool, input))| {
                 let mut extra = Map::new();
-                let foreground = input["run_in_background"] != true;
+                let foreground = input["run_in_background"] != true && !in_background.contains(&id);
                 if !finished && is_claude_subagent_tool(&tool) && foreground {
                     let states = json!({ id.as_str(): { "status": "stopped" } });
                     extra.insert("agentStates".into(), states);

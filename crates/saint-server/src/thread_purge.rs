@@ -500,11 +500,10 @@ fn delete_checkpoint_refs(thread_id: &str, cleanup: &CheckpointCleanup) -> Resul
         return Ok(());
     };
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
+        let mut command = std::process::Command::new("git");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        command.arg("-C").arg(cwd).args(args).output()
     };
     let is_repo = Path::new(cwd).is_dir()
         && git(&["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success());

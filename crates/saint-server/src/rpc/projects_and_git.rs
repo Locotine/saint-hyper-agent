@@ -13,6 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
+use super::git_actions::{
+    checkout,
+    new_worktree::{self, NewWorktree},
+};
 use crate::{
     http_native::{resolve_contained_entry, resolve_contained_path},
     rpc_ws::{encode_chunk, encode_exit_err, encode_exit_ok, RpcError, RpcOutcome},
@@ -132,6 +136,55 @@ fn file_version_sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+/// The most of one file `projects.readFile` sends (TypeScript `DEFAULT_READ_FILE_MAX_BYTES`).
+const READ_FILE_MAX_BYTES: u64 = 1_000_000;
+
+/// The start of a text file, as `projects.readFile` answers it. A binary file is refused: shown as
+/// text, a document or an archive is one endless line that hangs the editor. A file cut short
+/// carries no version, so nothing can save over the rest of it.
+fn read_text_file(target: &Path, max_bytes: u64) -> std::io::Result<Value> {
+    use std::io::{Error, ErrorKind::InvalidData, Read};
+    let info = std::fs::metadata(target)?;
+    if !info.is_file() {
+        return Err(Error::new(InvalidData, "Path is not a file."));
+    }
+    let mut bytes = Vec::with_capacity(info.len().min(max_bytes) as usize);
+    let mut file = std::fs::File::open(target)?.take(max_bytes);
+    file.read_to_end(&mut bytes)?;
+    if bytes.contains(&0) {
+        return Err(Error::new(InvalidData, "File appears to be binary."));
+    }
+    let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let text = &bytes[if bom { 3 } else { 0 }..];
+    if info.len() > bytes.len() as u64 {
+        return Ok(json!({
+            "contents": String::from_utf8_lossy(text),
+            "truncated": true,
+            "version": null,
+            "encoding": null,
+            "lineEnding": null,
+        }));
+    }
+    let contents = std::str::from_utf8(text).map_err(|_| {
+        Error::new(InvalidData, "File encoding is not supported for text editing.")
+    })?;
+    let crlf = contents.matches("\r\n").count();
+    let lone = |byte| text.iter().filter(|b| **b == byte).count() > crlf;
+    let line_ending = match (crlf > 0, lone(b'\n'), lone(b'\r')) {
+        (true, false, false) => "crlf",
+        (false, false, true) => "cr",
+        (false, _, false) => "lf",
+        _ => "mixed",
+    };
+    Ok(json!({
+        "contents": contents,
+        "truncated": false,
+        "version": file_version_sha256(&bytes),
+        "encoding": if bom { "utf8-bom" } else { "utf8" },
+        "lineEnding": line_ending,
+    }))
+}
+
 fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     payload
         .get(key)
@@ -140,17 +193,26 @@ fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
         .ok_or_else(|| RpcError::new(format!("Missing required field: {key}")))
 }
 
-fn checkout_branch(cwd: &Path, branch: &str) -> Result<(), RpcError> {
-    saint_git::git_checkout(cwd, branch).map_err(|err| {
-        let reason = match err {
-            saint_git::GitError::CommandFailed { stderr, .. } => stderr,
-            other => other.to_string(),
-        };
-        RpcError::exception("Error", format!(
-            "Git command failed in GitCore.checkoutBranch.checkout: git checkout {branch} ({}) - {}",
-            cwd.display(), reason.trim()
-        ))
-    })
+/// Worktree mode would isolate only the first folder while the others are edited live.
+/// TypeScript `makeProjectWorktreeGuard`; the text is `PROJECT_FOLDERS_WORKTREE_ISSUE`.
+fn refuse_multi_folder_worktree(state: &AppState, cwd: &str) -> Result<(), RpcError> {
+    let Some(db) = &state.db else {
+        return Ok(());
+    };
+    let projects = db.lock().unwrap().list_projects_json();
+    let projects = projects.map_err(|error| RpcError::new(error.to_string()))?;
+    let real = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let cwd = real(cwd);
+    let several = projects.iter().any(|project| {
+        project["additionalFolders"].as_array().is_some_and(|folders| !folders.is_empty())
+            && project["workspaceRoot"].as_str().is_some_and(|root| real(root) == cwd)
+    });
+    if several {
+        return Err(RpcError::new(
+            "Worktree mode supports only single-folder projects. Use Local mode for this multi-folder project.",
+        ));
+    }
+    Ok(())
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -765,7 +827,7 @@ pub async fn handle_with_scope(
             let max_bytes = payload
                 .get("maxBytes")
                 .and_then(Value::as_u64)
-                .map(|n| n.clamp(1, 1_000_000) as usize);
+                .map_or(READ_FILE_MAX_BYTES, |n| n.clamp(1, READ_FILE_MAX_BYTES));
             let granted_target = payload
                 .get("previewGrant")
                 .and_then(Value::as_str)
@@ -790,44 +852,22 @@ pub async fn handle_with_scope(
                 let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
                 (rel.to_string(), target)
             };
-            let raw_bytes = std::fs::read(&target)
-                .map_err(|e| RpcError::new(format!("Failed to read {rel}: {e}")))?;
-            let truncated = max_bytes.is_some_and(|limit| raw_bytes.len() > limit);
-            let slice = match max_bytes {
-                Some(limit) if raw_bytes.len() > limit => &raw_bytes[..limit],
-                _ => &raw_bytes[..],
-            };
-            let has_bom = slice.starts_with(&[0xEF, 0xBB, 0xBF]);
-            let encoding = if has_bom { "utf8-bom" } else { "utf8" };
-            let text_bytes = if has_bom { &slice[3..] } else { slice };
-            let contents = String::from_utf8_lossy(text_bytes).into_owned();
-            let has_crlf = contents.contains("\r\n");
-            let stripped_crlf = if has_crlf {
-                contents.replace("\r\n", "")
-            } else {
-                contents.clone()
-            };
-            let has_lf = stripped_crlf.contains('\n');
-            let has_cr = stripped_crlf.contains('\r');
-            let line_ending = match (has_crlf, has_lf, has_cr) {
-                (true, false, false) => "crlf",
-                (false, true, false) => "lf",
-                (false, false, true) => "cr",
-                (false, false, false) => "lf",
-                _ => "mixed",
-            };
-            let meta = std::fs::symlink_metadata(&target).ok();
-            let symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-            let version = file_version_sha256(&raw_bytes);
-            Ok(json!({
-                "relativePath": rel,
-                "contents": contents,
-                "truncated": truncated,
-                "version": version,
-                "encoding": encoding,
-                "lineEnding": line_ending,
-                "symlink": symlink,
-            }))
+            let symlink = std::fs::symlink_metadata(&target)
+                .is_ok_and(|meta| meta.file_type().is_symlink());
+            let mut file = tokio::task::spawn_blocking(move || read_text_file(&target, max_bytes))
+                .await
+                .map_err(|e| RpcError::new(e.to_string()))?
+                .map_err(|e| {
+                    let message = format!("Failed to read {rel}: {e}");
+                    // Each system words a missing file differently; the app reads the code.
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        return RpcError::with_code(message, "ENOENT");
+                    }
+                    RpcError::new(message)
+                })?;
+            file["relativePath"] = json!(rel);
+            file["symlink"] = json!(symlink);
+            Ok(file)
         }
         "projects.writeFile" => {
             let cwd = req_str(&payload, "cwd")?;
@@ -850,7 +890,8 @@ pub async fn handle_with_scope(
                         if actual != expected {
                             return Err(RpcError::with_code(
                                 "File changed on disk. Reload before saving.",
-                                "WORKSPACE_FILE_WRITE_CONFLICT",
+                                // `WORKSPACE_FILE_WRITE_CONFLICT_CODE` in packages/shared.
+                                "WORKSPACE_FILE_CONFLICT",
                             ));
                         }
                     }
@@ -860,7 +901,9 @@ pub async fn handle_with_scope(
                             "WORKSPACE_FILE_DELETED",
                         ));
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        return Err(RpcError::new(format!("Failed to read {rel}: {err}")));
+                    }
                 }
             }
             let normalized = match line_ending {
@@ -1485,7 +1528,7 @@ pub async fn handle_with_scope(
         "git.checkout" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
-            checkout_branch(cwd, branch)?;
+            checkout::checkout(cwd, branch)?;
             Ok(Value::Null)
         }
         "git.pull" => {
@@ -1503,7 +1546,7 @@ pub async fn handle_with_scope(
                     invalid("Current branch has no upstream configured. Push with upstream first.")
                 })?;
                 let out = saint_git::git_pull_with_env(cwd_path, Some(&gitlab_env))
-                    .map_err(|e| RpcError::exception("Error", e.to_string()))?;
+                    .map_err(|e| RpcError::exception("Error", checkout::pull_error(e)))?;
                 Ok::<_, RpcError>((branch, upstream, out))
             })
             .await
@@ -1768,29 +1811,11 @@ pub async fn handle_with_scope(
             if branch.starts_with('-') {
                 return Err(RpcError::new("Invalid branch name."));
             }
-            let marker = format!("saint-auto-stash-{}", uuid::Uuid::new_v4());
-            saint_git::git_stash_push(cwd, Some(&marker))
-                .map_err(|e| RpcError::new(e.to_string()))?;
-            let stashes = || {
-                saint_git::run_git_with_env(cwd, &["stash", "list", "--format=%H %gs"], None)
-                    .map_err(|e| RpcError::new(e.to_string()))
-            };
-            let list = stashes()?;
-            let created = list.lines().find(|line| line.ends_with(&marker));
-            let checkout = checkout_branch(cwd, branch);
-            // Restore on either branch. Never apply or drop a pre-existing stash.
-            if let Some((hash, _)) = created.and_then(|line| line.split_once(' ')) {
-                saint_git::run_git_with_env(cwd, &["stash", "apply", hash], None)
-                    .map_err(|e| RpcError::new(format!("Could not restore changes. Stash {hash} retained: {e}")))?;
-                if stashes()?.lines().next() == created {
-                    saint_git::git_stash_drop(cwd, Some("stash@{0}"))
-                        .map_err(|e| RpcError::new(e.to_string()))?;
-                }
-            }
-            checkout?;
+            checkout::stash_and_checkout(cwd, branch)?;
             Ok(Value::Null)
         }
         "git.createWorktree" => {
+            refuse_multi_folder_worktree(&state, req_str(&payload, "cwd")?)?;
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
             let new_branch_name = payload
@@ -1858,222 +1883,73 @@ pub async fn handle_with_scope(
         }
         "git.handoffThread" => {
             let thread_id = req_str(&payload, "threadId")?.to_string();
-            let cwd = req_str(&payload, "cwd")?.to_string();
             let target_mode = req_str(&payload, "targetMode")?.to_string();
-            let current_branch = payload
-                .get("currentBranch")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let existing_wt = payload
-                .get("worktreePath")
-                .and_then(Value::as_str)
-                .filter(|path| !path.trim().is_empty())
-                .map(ToString::to_string);
-            if target_mode == "local" && existing_wt.is_none() {
-                return Err(RpcError::exception("Error", "Git manager failed in handoffThread: Cannot hand off to Local because this thread does not have a materialized worktree."));
-            }
-            let assoc_wt = payload
-                .get("associatedWorktreePath")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let assoc_branch = payload
-                .get("associatedWorktreeBranch")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let assoc_ref = payload
-                .get("associatedWorktreeRef")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let preferred_local_branch = payload
-                .get("preferredLocalBranch")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let preferred_base = payload
-                .get("preferredWorktreeBaseBranch")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let preferred_wt_name = payload
-                .get("preferredNewWorktreeName")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let command_id = payload
-                .get("commandId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("handoff-{}", uuid::Uuid::new_v4()));
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    if let Ok(Some((phase, _, Some(res_json)))) =
-                        db.get_git_handoff_operation(&command_id)
-                    {
-                        if phase == "completed" {
-                            if let Ok(val) = serde_json::from_str::<Value>(&res_json) {
-                                return Ok(val);
-                            }
-                        }
+            let text = |key: &str| {
+                let value = payload.get(key).and_then(Value::as_str).map(str::trim);
+                value.filter(|value| !value.is_empty()).map(ToString::to_string)
+            };
+            let request = super::git_actions::ThreadHandoff {
+                cwd: req_str(&payload, "cwd")?.to_string(),
+                to_local: target_mode == "local",
+                current_branch: text("currentBranch"),
+                worktree_path: text("worktreePath"),
+                associated_path: text("associatedWorktreePath"),
+                associated_branch: text("associatedWorktreeBranch"),
+                associated_ref: text("associatedWorktreeRef"),
+                preferred_local_branch: text("preferredLocalBranch"),
+                preferred_base: text("preferredWorktreeBaseBranch"),
+                preferred_name: text("preferredNewWorktreeName"),
+            };
+            let command_id =
+                text("commandId").unwrap_or_else(|| format!("handoff-{}", uuid::Uuid::new_v4()));
+            let save = |phase: &str, result: Option<&str>| -> Result<(), RpcError> {
+                let Some(db) = &state.db else { return Ok(()) };
+                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let input = payload.to_string();
+                db.upsert_git_handoff_operation(&command_id, &thread_id, &input, phase, result)
+                    .map_err(|e| RpcError::new(e.to_string()))
+            };
+            let known = state.db.as_ref().and_then(|db| {
+                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                db.get_git_handoff_operation(&command_id).ok().flatten()
+            });
+            if let Some((phase, _, Some(result))) = known {
+                if phase == "completed" {
+                    if let Ok(result) = serde_json::from_str::<Value>(&result) {
+                        return Ok(result);
                     }
-                    let _ = db.upsert_git_handoff_operation(
-                        &command_id,
-                        &thread_id,
-                        &payload.to_string(),
-                        "pending",
-                        None,
-                    );
                 }
+            }
+            save("pending", None)?;
+            // An idle Claude process in the worktree would keep its folder in use on Windows.
+            if let Some(path) = request.worktree_path.as_ref().filter(|_| request.to_local) {
+                state.claude_processes.release_dir(Path::new(path)).await;
             }
             let worktrees_dir = state.config.worktrees_dir.clone();
-
-            let target_mode_for_task = target_mode.clone();
-            let (
-                out_branch,
-                out_wt,
-                out_assoc_wt,
-                out_assoc_branch,
-                out_assoc_ref,
-                transferred,
-                conflicts,
-                message,
-            ) = tokio::task::spawn_blocking(move || -> Result<_, RpcError> {
-                let root = Path::new(&cwd);
-                if target_mode_for_task == "worktree" {
-                    // Reuse existing associated worktree if present on disk, otherwise create one.
-                    if let Some(ref existing) = assoc_wt {
-                        if Path::new(existing).is_dir() {
-                            let br = saint_git::git_status(Path::new(existing))
-                                .ok()
-                                .and_then(|s| s.branch)
-                                .or_else(|| assoc_branch.clone())
-                                .or_else(|| current_branch.clone());
-                            return Ok((
-                                br.clone(),
-                                Some(existing.clone()),
-                                Some(existing.clone()),
-                                br,
-                                assoc_ref.clone(),
-                                false,
-                                false,
-                                None::<String>,
-                            ));
-                        }
-                    }
-                    let base_ref = preferred_base
-                        .clone()
-                        .or_else(|| current_branch.clone())
-                        .or_else(|| saint_git::git_status(root).ok().and_then(|s| s.branch))
-                        .unwrap_or_else(|| "HEAD".to_string());
-                    let short = &uuid::Uuid::new_v4().to_string()[..8];
-                    let slug = preferred_wt_name
-                        .as_deref()
-                        .map(sanitize_branch_slug)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("thread-{short}"));
-                    let new_branch = format!("saint/{slug}");
-                    let wt_path = default_worktree_path(&worktrees_dir, root, &slug);
-                    if let Some(parent) = Path::new(&wt_path).parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    saint_git::git_create_detached_worktree(
-                        root,
-                        &wt_path,
-                        &base_ref,
-                        Some(&new_branch),
-                        None,
-                    )
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-                    let transferred = copy_working_tree_changes(root, Path::new(&wt_path));
-                    let head_sha = saint_git::git_current_head_sha(Path::new(&wt_path));
-                    Ok((
-                        Some(new_branch.clone()),
-                        Some(wt_path.clone()),
-                        Some(wt_path),
-                        Some(new_branch),
-                        head_sha,
-                        transferred,
-                        false,
-                        None,
-                    ))
-                } else {
-                    // Target mode: local checkout in project root.
-                    let source_wt = existing_wt.as_deref().or(assoc_wt.as_deref());
-                    let mut transferred = false;
-                    let mut conflicts = false;
-                    if let Some(src) = source_wt {
-                        if Path::new(src).is_dir() && Path::new(src) != root {
-                            transferred = copy_working_tree_changes(Path::new(src), root);
-                            if let Ok(st) = saint_git::git_status(root) {
-                                conflicts = st.entries.iter().any(|e| e.status.contains('U'));
-                            }
-                        }
-                    }
-                    let target_branch = preferred_local_branch
-                        .or_else(|| saint_git::git_status(root).ok().and_then(|s| s.branch))
-                        .or(current_branch);
-                    if let Some(ref br) = target_branch {
-                        let cur = saint_git::git_status(root).ok().and_then(|s| s.branch);
-                        if cur.as_deref() != Some(br.as_str()) {
-                            let _ = saint_git::git_checkout(root, br);
-                        }
-                    }
-                    Ok((
-                        target_branch,
-                        None,
-                        assoc_wt,
-                        assoc_branch,
-                        assoc_ref,
-                        transferred,
-                        conflicts,
-                        None,
-                    ))
-                }
+            let result = tokio::task::spawn_blocking(move || {
+                super::git_actions::handoff_thread(&request, &worktrees_dir)
             })
             .await
-            .map_err(|e| RpcError::new(e.to_string()))??;
-
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    let _ = db.upsert_git_handoff_operation(
-                        &command_id,
-                        &thread_id,
-                        &payload.to_string(),
-                        "git_applied",
-                        None,
-                    );
-                }
-            }
-            let _ = crate::rpc::orchestration::dispatch_command(
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .map_err(|message| RpcError::exception("Error", message))?;
+            save("git_applied", None)?;
+            // The thread has to follow its files, or its next turn runs in the wrong folder.
+            crate::rpc::orchestration::dispatch_command(
                 state.clone(),
                 json!({
                     "type": "thread.meta.update",
                     "threadId": thread_id,
-                    "branch": out_branch,
-                    "worktreePath": out_wt,
+                    "branch": result["branch"],
+                    "worktreePath": result["worktreePath"],
                     "envMode": target_mode,
+                    "associatedWorktreePath": result["associatedWorktreePath"],
+                    "associatedWorktreeBranch": result["associatedWorktreeBranch"],
+                    "associatedWorktreeRef": result["associatedWorktreeRef"],
                 }),
             )
-            .await;
-            let result_val = json!({
-                "targetMode": target_mode,
-                "branch": out_branch,
-                "worktreePath": out_wt,
-                "associatedWorktreePath": out_assoc_wt,
-                "associatedWorktreeBranch": out_assoc_branch,
-                "associatedWorktreeRef": out_assoc_ref,
-                "changesTransferred": transferred,
-                "conflictsDetected": conflicts,
-                "message": message,
-            });
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    let _ = db.upsert_git_handoff_operation(
-                        &command_id,
-                        &thread_id,
-                        &payload.to_string(),
-                        "completed",
-                        Some(&result_val.to_string()),
-                    );
-                }
-            }
-            Ok(result_val)
+            .await?;
+            save("completed", Some(&result.to_string()))?;
+            Ok(result)
         }
         "git.preparePullRequestThread" => {
             super::git_actions::prepare_pull_request_thread(&state, &payload, scope_ref).await
@@ -2817,22 +2693,35 @@ async fn run_create_detached_worktree_stream(
         ))
         .await;
 
+    if let Err(error) = refuse_multi_folder_worktree(&state, &cwd) {
+        let _ = out_tx.send(encode_exit_err(&request_id, &error)).await;
+        return;
+    }
+
     let cwd_c = cwd.clone();
     let wt_c = wt_path.clone();
     let ref_c = target_ref.clone();
     let nb_c = new_branch.clone();
     let env_c = gitlab_env.clone();
-    let copy_src_c = copy_changes_from.clone();
+    let (copying_tx, copying_request) = (out_tx.clone(), request_id.clone());
+    let copying = json!({
+        "progressId": progress_id,
+        "kind": "phase_started",
+        "phase": "copy-changes",
+    });
     let create_res = tokio::task::spawn_blocking(move || {
-        create_detached_worktree_sync(
-            Path::new(&cwd_c),
-            &wt_c,
-            &ref_c,
-            nb_c.as_deref(),
-            copy_src_c.as_deref(),
+        let new = NewWorktree {
+            root: Path::new(&cwd_c),
+            path: Path::new(&wt_c),
+            target_ref: &ref_c,
+            new_branch: nb_c.as_deref(),
+            copy_changes_from: copy_changes_from.as_deref().map(Path::new),
             start_from_upstream,
-            &env_c,
-        )
+            env: &env_c,
+        };
+        new_worktree::create(&new, || {
+            let _ = copying_tx.blocking_send(encode_chunk(&copying_request, copying));
+        })
     })
     .await;
 
@@ -2852,24 +2741,6 @@ async fn run_create_detached_worktree_stream(
             return;
         }
     };
-
-    if let Some(src_dir) = copy_changes_from {
-        let _ = out_tx
-            .send(encode_chunk(
-                &request_id,
-                json!({
-                    "progressId": progress_id,
-                    "kind": "phase_started",
-                    "phase": "copy-changes",
-                }),
-            ))
-            .await;
-        let wt_c = wt_path.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            copy_working_tree_changes(Path::new(&src_dir), Path::new(&wt_c));
-        })
-        .await;
-    }
 
     if let Some(scope) = crate::client_access::ownership_scope(&state, scope_ref) {
         // Git runs on the fresh worktree before a thread records it; until then only its
@@ -3063,59 +2934,6 @@ fn sanitize_branch_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// Creates a worktree at `wt_path` from `target_ref` and returns the commit it starts at
-/// (TypeScript `GitCore.createDetachedWorktree`). The ref is resolved to a commit first, and
-/// copied checkout edits only apply when that commit is the source's HEAD; the edits
-/// themselves are copied by the caller with [`copy_working_tree_changes`].
-pub(crate) fn create_detached_worktree_sync(
-    root: &Path,
-    wt_path: &str,
-    target_ref: &str,
-    new_branch: Option<&str>,
-    copy_changes_from: Option<&str>,
-    start_from_upstream: bool,
-    env: &std::collections::HashMap<String, String>,
-) -> Result<String, String> {
-    let resolve_commit = |dir: &Path, rev: &str| {
-        saint_git::run_git_with_env(
-            dir,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{rev}^{{commit}}"),
-            ],
-            None,
-        )
-        .map(|out| out.trim().to_string())
-        .map_err(|e| e.to_string())
-    };
-    let local_commit = resolve_commit(root, target_ref)?;
-    if let Some(src) = copy_changes_from {
-        if resolve_commit(Path::new(src), "HEAD")? != local_commit {
-            return Err("Cannot copy checkout changes because the selected ref is not that checkout's HEAD.".to_string());
-        }
-    }
-    let mut effective_ref = target_ref.to_string();
-    if start_from_upstream {
-        let _ = saint_git::run_git_with_env(root, &["fetch", "origin", target_ref], Some(env));
-        let candidate = format!("origin/{target_ref}");
-        if saint_git::run_git_with_env(root, &["rev-parse", "--verify", &candidate], None).is_ok() {
-            effective_ref = candidate;
-        }
-    }
-    if let Some(parent) = Path::new(wt_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    saint_git::git_create_detached_worktree(root, wt_path, &effective_ref, new_branch, Some(env))
-        .map_err(|e| e.to_string())?;
-    if effective_ref == target_ref {
-        Ok(local_commit)
-    } else {
-        resolve_commit(root, &effective_ref)
-    }
-}
-
 pub(crate) fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label: &str) -> String {
     let repo_name = repo_cwd
         .file_name()
@@ -3130,34 +2948,6 @@ pub(crate) fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label
         format!("{repo_name}-{slug}-{short}")
     };
     worktrees_dir.join(dir_name).to_string_lossy().to_string()
-}
-
-pub(crate) fn copy_working_tree_changes(src_dir: &Path, dst_dir: &Path) -> bool {
-    let Ok(st) = saint_git::git_status(src_dir) else {
-        return false;
-    };
-    if st.entries.is_empty() {
-        return false;
-    }
-    let mut copied = false;
-    for entry in st.entries {
-        let src_file = src_dir.join(&entry.path);
-        let dst_file = dst_dir.join(&entry.path);
-        if src_file.is_file() {
-            if let Some(parent) = dst_file.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::copy(&src_file, &dst_file).is_ok() {
-                copied = true;
-            }
-        } else if !src_file.exists()
-            && dst_file.is_file()
-            && std::fs::remove_file(&dst_file).is_ok()
-        {
-            copied = true;
-        }
-    }
-    copied
 }
 
 #[cfg(test)]
@@ -3235,6 +3025,62 @@ mod github_inbox_scope_tests {
         config.client_scoped = scoped;
         state.config = Arc::new(config);
         state
+    }
+
+    fn read_scratch(bytes: &[u8], max_bytes: u64) -> std::io::Result<Value> {
+        let file = tempfile_with(bytes);
+        let read = read_text_file(&file, max_bytes);
+        let _ = std::fs::remove_file(&file);
+        read
+    }
+
+    fn tempfile_with(bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("saint-read-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_document_or_archive_is_not_read_as_text() {
+        let refused = |bytes: &[u8]| {
+            let error = read_scratch(bytes, READ_FILE_MAX_BYTES).unwrap_err();
+            error.to_string()
+        };
+        assert_eq!(refused(b"PK\x03\x04\x14\x00\x06\x00word"), "File appears to be binary.");
+        assert_eq!(
+            refused(b"caf\xe9"),
+            "File encoding is not supported for text editing."
+        );
+        let folder = read_text_file(&std::env::temp_dir(), READ_FILE_MAX_BYTES).unwrap_err();
+        assert_eq!(folder.to_string(), "Path is not a file.");
+    }
+
+    #[test]
+    fn a_long_file_is_cut_and_cannot_be_saved_back() {
+        let cut = read_scratch(b"one\ntwo\n", 4).unwrap();
+        assert_eq!(cut["contents"], json!("one\n"));
+        assert_eq!(cut["truncated"], json!(true));
+        assert_eq!(cut["version"], Value::Null);
+        assert_eq!(cut["lineEnding"], Value::Null);
+        let whole = read_scratch(b"one\ntwo\n", 8).unwrap();
+        assert_eq!(whole["truncated"], json!(false));
+        assert!(whole["version"].as_str().unwrap().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn a_text_file_keeps_its_encoding_and_line_endings() {
+        let ending = |bytes: &[u8]| {
+            read_scratch(bytes, READ_FILE_MAX_BYTES).unwrap()["lineEnding"].clone()
+        };
+        assert_eq!(ending(b""), json!("lf"));
+        assert_eq!(ending(b"a\nb"), json!("lf"));
+        assert_eq!(ending(b"a\r\nb\r\n"), json!("crlf"));
+        assert_eq!(ending(b"a\rb"), json!("cr"));
+        assert_eq!(ending(b"a\r\nb\n"), json!("mixed"));
+        assert_eq!(ending(b"a\rb\n"), json!("mixed"));
+        let marked = read_scratch(b"\xef\xbb\xbfa", READ_FILE_MAX_BYTES).unwrap();
+        assert_eq!(marked["encoding"], json!("utf8-bom"));
+        assert_eq!(marked["contents"], json!("a"));
     }
 
     #[test]

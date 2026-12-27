@@ -682,6 +682,52 @@ describe("EventRouter scoped orchestration sync", () => {
     document.body.innerHTML = "";
   });
 
+  it("batches background shell updates in order and applies a removal after them", async () => {
+    const second = {
+      ...fixture.snapshot.threads[0]!,
+      id: OTHER_THREAD_ID,
+      session: null,
+      messages: [],
+    };
+    fixture.snapshot = { ...fixture.snapshot, threads: [...fixture.snapshot.threads, second] };
+    const mounted = await mountApp();
+    const [openShell, otherShell] = createShellSnapshotFromReadModel(fixture.snapshot).threads;
+    const rename = (shell: typeof otherShell, sequence: number) => ({
+      kind: "thread-upserted" as const,
+      sequence,
+      thread: { ...shell!, title: `Title ${sequence}` },
+    });
+    const openTitle = () => useStore.getState().sidebarThreadSummaryById[openShell!.id]?.title;
+    const changes: (string | undefined)[] = [];
+    const unsubscribe = useStore.subscribe((state, previous) => {
+      const next = state.sidebarThreadSummaryById[OTHER_THREAD_ID];
+      if (next !== previous.sidebarThreadSummaryById[OTHER_THREAD_ID]) changes.push(next?.title);
+    });
+    try {
+      for (let sequence = 101; sequence <= 140; sequence += 1) {
+        sendShellEventPush(rename(otherShell, sequence));
+      }
+      await vi.waitFor(() => expect(changes.at(-1)).toBe("Title 140"));
+      expect(changes.length).toBeLessThan(20);
+      expect(changes).toEqual([...changes].toSorted());
+
+      // The open thread is written at once and releases what was waiting before it.
+      sendShellEventPush(rename(otherShell, 141));
+      sendShellEventPush(rename(openShell, 142));
+      await vi.waitFor(() => expect(openTitle()).toBe("Title 142"));
+      expect(changes.at(-1)).toBe("Title 141");
+
+      sendShellEventPush(rename(otherShell, 143));
+      sendShellEventPush({ kind: "thread-removed", sequence: 144, threadId: OTHER_THREAD_ID });
+      await vi.waitFor(() => expect(changes.at(-1)).toBeUndefined());
+      expect(changes.at(-2)).toBe("Title 143");
+      expect(useStore.getState().threadIds).not.toContain(OTHER_THREAD_ID);
+    } finally {
+      unsubscribe();
+      await mounted.cleanup();
+    }
+  });
+
   it("surfaces exhausted shell overflow and retries only the shell subscription", async () => {
     const mounted = await mountApp();
     try {

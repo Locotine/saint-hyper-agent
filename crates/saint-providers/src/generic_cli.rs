@@ -684,7 +684,7 @@ pub fn append_custom_models(models: &mut Vec<ProviderModelInfo>, cfg: Option<&Va
 pub fn default_providers_settings_json() -> Value {
     json!({
         "codex": { "enabled": true, "binaryPath": "codex", "homePath": "", "customModels": [], "accounts": [], "selectedAccountId": "default" },
-        "claudeAgent": { "enabled": true, "binaryPath": "claude", "homePath": "", "launchArgs": "", "enableArtifacts": false, "confirmColdCacheResume": false, "customModels": [] },
+        "claudeAgent": { "enabled": true, "binaryPath": "claude", "homePath": "", "launchArgs": "", "enableArtifacts": false, "confirmColdCacheResume": true, "customModels": [] },
         "antigravity": { "enabled": true, "binaryPath": "agy", "customModels": [] },
         "opencode": { "enabled": true, "binaryPath": "opencode", "serverUrl": "", "serverPasswordConfigured": false, "selfHostedUrl": "", "selfHostedApiKeyConfigured": false, "experimentalWebSockets": false, "customModels": [] }
     })

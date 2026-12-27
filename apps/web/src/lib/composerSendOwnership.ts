@@ -26,6 +26,11 @@ export function hasActiveComposerSend(threadId: ThreadId): boolean {
   return sendsByThreadId.has(threadId);
 }
 
+/** The thread's running send, if any. Resolves to whether the message was accepted. */
+export function getActiveComposerSend(threadId: ThreadId): Promise<boolean> | undefined {
+  return sendsByThreadId.get(threadId);
+}
+
 export function runComposerSendOnce(
   threadId: ThreadId,
   send: () => Promise<boolean>,

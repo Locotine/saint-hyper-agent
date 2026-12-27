@@ -31,7 +31,7 @@ use super::{
     claude_requests::{self, Asker},
     emit_activity, emit_notice, emit_reasoning_activity,
     native_subagents::{ChildConversationStreams, ClaudeAgentIds, NativeSubagentMaterializer},
-    route_claude_line, seal_segment_message, start_woken_turn, subagent_effort,
+    route_claude_line, seal_segment_message, start_woken_turn, claude_hooks,
     turn_tasks::{ClaudeTasks, Outcome, TaskCommand, TaskRequest},
     write_claude_line, FastToolsMcpTurnConfig, LiveTurnRequest,
 };
@@ -311,6 +311,8 @@ pub(super) struct ClaudeUsage {
     /// `message id -> (tokens, cache reads)` counted since the last result.
     requests: HashMap<String, (u64, u64)>,
     previous_requests: HashMap<String, (u64, u64)>,
+    /// The model of the main conversation's last response.
+    main_model: Option<String>,
     turn: TurnUsage,
 }
 
@@ -321,6 +323,26 @@ struct TurnUsage {
     cache_read: u64,
     models: Map<String, Value>,
     cost: Option<f64>,
+    /// The main loop's part of `cost`, an estimate.
+    main_cost: Option<f64>,
+}
+
+/// The price of tokens, counted in input tokens. Claude models share these ratios, so within one
+/// model they split its cost.
+fn price_units(input: f64, cache_read: f64, cache_write: f64, output: f64) -> f64 {
+    input + 0.1 * cache_read + 1.25 * cache_write + 5.0 * output
+}
+
+/// `claude-x[1m]` and `claude-x-20260101` are the model `claude-x`.
+fn same_model(a: &str, b: &str) -> bool {
+    let bare = |model: &str| model.split('[').next().unwrap_or_default().to_owned();
+    let (a, b) = (bare(a), bare(b));
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let dated = |rest: &str| {
+        let date = rest.strip_prefix('-');
+        date.is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+    };
+    long.strip_prefix(&short).is_some_and(|rest| rest.is_empty() || dated(rest))
 }
 
 fn count(value: &Value) -> f64 {
@@ -363,6 +385,9 @@ impl ClaudeUsage {
         let Some(id) = line.pointer("/message/id").and_then(Value::as_str) else {
             return;
         };
+        if let Some(model) = line["message"]["model"].as_str() {
+            self.main_model = Some(model.to_owned());
+        }
         let usage = &line["message"]["usage"];
         let total = usage_total(usage);
         if total == 0 || self.previous_requests.contains_key(id) {
@@ -432,6 +457,7 @@ impl ClaudeUsage {
                 now
             }
         };
+        let (mut all_units, mut main_model) = (0.0, None);
         for (model, usage) in result["modelUsage"].as_object().into_iter().flatten() {
             let previous = &before["modelUsage"][model];
             let part = |key: &str| delta(&usage[key], &previous[key]).round() as u64;
@@ -443,6 +469,17 @@ impl ClaudeUsage {
             let output = part("outputTokens");
             if input + output == 0 {
                 continue;
+            }
+            let units = price_units(
+                (input - read - created) as f64,
+                read as f64,
+                created as f64,
+                output as f64,
+            );
+            all_units += units;
+            let main = self.main_model.as_deref();
+            if usage["costUSD"].is_number() && main.is_some_and(|main| same_model(main, model)) {
+                main_model = Some((units, delta(&usage["costUSD"], &previous["costUSD"])));
             }
             // TypeScript `compactTurnModelUsage`: input includes cache, and a cache counter
             // Claude did not report stays unknown.
@@ -466,6 +503,19 @@ impl ClaudeUsage {
         {
             let cost = delta(&result["total_cost_usd"], &before["total_cost_usd"]);
             self.turn.cost = Some(self.turn.cost.unwrap_or(0.0) + cost);
+            // Without the model's own cost, the split assumes one price for all models.
+            let (units, spent) = main_model.unwrap_or((all_units, cost));
+            let usage = |key: &str| count(&result["usage"][key]);
+            let main_units = price_units(
+                usage("input_tokens"),
+                usage("cache_read_input_tokens"),
+                usage("cache_creation_input_tokens"),
+                usage("output_tokens"),
+            );
+            if units > 0.0 && main_units > 0.0 {
+                let main = (spent * (main_units / units).min(1.0)).min(cost);
+                self.turn.main_cost = Some(self.turn.main_cost.unwrap_or(0.0) + main);
+            }
         }
     }
 
@@ -486,6 +536,9 @@ impl ClaudeUsage {
         }
         if let Some(cost) = turn.cost {
             fields["totalCostUsd"] = json!(cost);
+            if let Some(main) = turn.main_cost {
+                fields["mainLoopCostUsd"] = json!(main);
+            }
         }
         fields
     }
@@ -510,6 +563,31 @@ where
     control_request_among(pipe, lines, &mut VecDeque::new(), request, timeout).await
 }
 
+/// Gives a new process its MCP servers and waits until they are connected. Returns whether this
+/// Claude does not know the request; one that answers late still gets the servers.
+pub(super) async fn refuses_mcp_servers<W, R>(
+    pipe: &mut W,
+    lines: &mut Lines<R>,
+    skipped: &mut VecDeque<String>,
+    servers: Value,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin,
+{
+    let request = json!({ "subtype": super::SET_MCP_SERVERS, "servers": servers });
+    match control_answer(pipe, lines, skipped, request, CONTROL_TIMEOUT).await {
+        Some(Some(answer)) => {
+            for (server, error) in answer["errors"].as_object().into_iter().flatten() {
+                tracing::warn!(%server, %error, "Claude could not connect an MCP server");
+            }
+            false
+        }
+        Some(None) => true,
+        None => false,
+    }
+}
+
 /// Like [`control_request`], but keeps the other output in `skipped`.
 pub(super) async fn control_request_among<W, R>(
     pipe: &mut W,
@@ -522,6 +600,22 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncBufRead + Unpin,
 {
+    let answer = control_answer(pipe, lines, skipped, request, timeout).await;
+    answer.flatten()
+}
+
+/// `Some(None)` is a refusal, `None` no answer.
+async fn control_answer<W, R>(
+    pipe: &mut W,
+    lines: &mut Lines<R>,
+    skipped: &mut VecDeque<String>,
+    request: Value,
+    timeout: Duration,
+) -> Option<Option<Value>>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin,
+{
     let exchange = async {
         let request_id = write_control_request(pipe, request).await?;
         loop {
@@ -530,7 +624,7 @@ where
                 continue;
             };
             if let Some(response) = control_response(&val, &request_id) {
-                return response;
+                return Some(response);
             }
             skipped.push_back(line);
         }
@@ -741,7 +835,7 @@ impl Background {
                     calls: &mut self.calls,
                     agents: &mut self.agents,
                 };
-                if let Some(answer) = subagent_effort::answer(&self.turn, &mut work, &line) {
+                if let Some(answer) = claude_hooks::answer(&self.turn, &mut work, &line) {
                     return Heard::Reply(answer);
                 }
                 let turn = &self.turn;

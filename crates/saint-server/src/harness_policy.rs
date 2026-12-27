@@ -8,14 +8,14 @@
 
 use serde_json::{json, Map, Value};
 
-pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-23.1";
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-27.1";
 
-const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or re-summarize files you just read; when facts are missing, call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
+const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
 
 /// Models with their own file tools (Claude above all) never call Saint's unless a rule names the
 /// built-in tool each one replaces. Only for a full-access session: elsewhere each Saint tool may
 /// ask the user first, while the provider's own reads do not.
-pub(crate) const WORKSPACE_FILE_RULE: &str = "Workspace files: use Saint's tools in place of your built-in ones, from the first call of the turn and also for small edits; a shell command that prints or writes files (cat, heredoc, >>) is not a shortcut around them. Orient: saint_repo_map. Read: saint_code_read, not Read/cat/sed/Get-Content. Search: saint_code_search, not Grep/Glob/rg. Edit: saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed. New file: saint_write_file, not Write. Tests, type checks, lint, and builds: saint_run_check, not Bash. Several steps at once, such as reading two files or an edit and its check: one saint_batch. Use a built-in tool for workspace files only for what Saint's cannot do (images, PDFs, notebooks, paths outside the workspace, git and other shell commands) or after the Saint tool returned an error you cannot correct.";
+const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call and for small edits too, use Saint's tools, not your built-in ones or a shell command that prints or writes files. Search: saint_code_search, not Grep/Glob/rg. Read: saint_code_read, not Read/cat/sed/Get-Content; in a long file, only the symbol or lines the search named. Edit: saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed. New file: saint_write_file, not Write or heredoc. Tests, type checks, lint, builds: saint_run_check, not Bash. Several steps at once, such as an edit and its check: one saint_batch. saint_repo_map only to orient in an unfamiliar workspace. Use a built-in tool only for what Saint's cannot do (images, PDFs, notebooks, paths outside the workspace, git, other shell commands) or after a Saint tool returned an error you cannot correct.";
 
 /// What a provider session can reach (TypeScript `SaintHarnessCapabilities`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,28 +41,26 @@ impl HarnessCapabilities {
 /// this server serves.
 fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
     let mut lines = vec![
-        "Use the saint_* tools for Saint threads, projects, automations, and coordination. Detailed rules live in each tool description.",
+        "Use saint_* tools for Saint threads, projects, automations, and coordination; each tool's description holds its rules.",
     ];
     if workspace_write {
         lines.push(WORKSPACE_FILE_RULE);
     }
     // Every session gets grouped tool disclosure (TypeScript's default).
-    lines.push("Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.");
+    lines.push("Hidden tool groups: read schemas with saint_tools {group}, then call saint_tool_call {name, arguments}.");
     lines.extend([
-        "For multi-step queries, joins, or api.connectors.*, call saint_api_execute directly via its inline API index (use saint_api_search only if unlisted).",
-        "Give a completion report: outcome, checks, limitations. Inspect browser_screenshot({kind:'proof'}); embed artifactPath as ![Result description](/absolute/path.png), also for generated images. No secrets or invented proof; skip open-only proof.",
-        "When explicitly asked for E2E/end-to-end tests, call saint_e2e_review. Do not load it for unrelated work.",
-        "For any-language requests involving Saint's integrated, embedded, or in-app browser, use browser_* autonomously as its canonical, complete control surface; never substitute Chrome, Computer Use, Playwright, OS-automation tools/skills, or change the user's active chat. Detailed rules live in each tool description.",
-        "Diagnose threads with saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs.",
-        "After creating a pull request for the current thread's own deliverable, call saint_set_thread_pull_request; never for one the thread only reviews, references, or discusses.",
-        "Provider-native subagent or Task tools do not create Saint threads and must not substitute for an explicit request to create Saint threads.",
-        "Hub roles come from the server: the coordinator routes assigned hub work and owns hub automations; workers do their assigned work and cannot create threads or message other threads. Other conversations retain ordinary thread tools.",
-        "For a plural thread request, submit one exact saint_create_threads plan whose array length is the requested count. If it fails before returning an operationId, correct the plan and reuse its requestId; after an operationId, retry the same requestId and exact plan. No replacement threads without a new user request.",
-        "Select provider, model, and options only from saint_capabilities.targetConstruction; never guess a slug or silently substitute. Codex options.reasoningEffort and Claude Agent options.effort are not interchangeable.",
+        "For multi-step queries, joins, or api.connectors.*, call saint_api_execute; saint_api_search only for what its index does not list.",
+        "Give a completion report: outcome, checks, limitations. Embed generated images, and an inspected browser_screenshot({kind:'proof'}) of a completed flow, as ![Result description](/absolute/path.png). No secrets or invented proof.",
+        "Call saint_e2e_review only when explicitly asked for E2E tests.",
+        "For Saint's integrated, embedded, or in-app browser, named in any language, use browser_* on your own; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",
+        "Diagnose threads with saint_diagnose_thread and the saint_read_thread* tools before SQLite or process logs.",
+        "After creating a pull request for this thread's own deliverable, call saint_set_thread_pull_request.",
+        "Provider-native subagent or Task tools do not create Saint threads; never substitute them when the user asks for Saint threads.",
+        "In a Hub, the coordinator routes work and owns automations; workers cannot create or message threads.",
+        "For several threads, submit one saint_create_threads plan with exactly the requested count. If it fails before returning an operationId, correct it and reuse its requestId; after an operationId, retry the same requestId and exact plan. No replacement threads without a new user request.",
+        "Take provider, model, and options only from saint_capabilities; never guess or silently substitute.",
         "For results, repeat saint_wait_for_threads with runIds until allTerminal, then synthesize. Await native subagents.",
         "When a chart, table, or comparison says more than prose, call saint_show_visual and place its block in your reply.",
-        "Prefer saint_create_automation with suggested: true unless the user explicitly asked to create one.",
-        "An automation-dispatched turn carries a run envelope in the current user message only, never in a later manual follow-up such as \"continue\". Such a turn saves durable context with saint_update_automation_memory and must finish with saint_report_automation_result (\"silent\" only for a successful run needing no attention). Never call this tool for a manual follow-up turn.",
     ]);
     lines
 }
@@ -71,10 +69,11 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
 pub fn render_saint_harness_policy(capabilities: HarnessCapabilities) -> String {
     let mut lines = vec![
         format!("[Saint harness policy {SAINT_HARNESS_POLICY_VERSION}]"),
-        "You are running inside Saint. Saint is the host and harness for this session.".to_string(),
-        "For known local files in user-facing Markdown, use readable labels and absolute file URLs, such as [config.ts](file:///absolute/path/config.ts). Relative links are only for the session working directory; otherwise use plain text and never invent a path.".to_string(),
-        "Saint collapses progress and tools under \"Worked for...\". Final responses must restate every needed scope, plan, decision, result, caveat, instruction, or question. Never request approval using \"this\", \"the above\", or another referent available only in collapsed content.".to_string(),
-        "When a structured user-input tool is available for a genuine decision, prefer it and include all decision context in its question or card.".to_string(),
+        "You are running inside Saint, the host and harness of this session.".to_string(),
+        "Link known local files with a readable label and absolute file URL, such as [config.ts](file:///absolute/path/config.ts); relative links only for the working directory. Otherwise use plain text; never invent a path.".to_string(),
+        "Use a ```mermaid fence when a flow, sequence, state machine, or architecture is clearer as a diagram (at most 50,000 characters and 500 edges).".to_string(),
+        "Saint collapses progress and tools under \"Worked for...\", so the final response must restate every needed scope, plan, decision, result, caveat, instruction, or question. Never request approval of \"this\" or \"the above\".".to_string(),
+        "For a genuine decision, prefer a structured user-input tool when available, with all decision context in its question or card.".to_string(),
         "Think in the user's language.".to_string(),
         FOCUS_CONTRACT.to_string(),
     ];
@@ -124,16 +123,19 @@ const CODEX_TOOL_ROUTING: &str = "## Saint tool routing\n\nEvery saint_* tool na
 
 const CODEX_WRITE_ARGUMENTS: &str = "Arguments of the tools that change files: saint_patch_lines({path, edits: [{start: \"42#a3\", end?: \"44#k2\", content}]}) replaces lines, with after or before instead of start it inserts; saint_patch_symbol({path, symbol, content}); saint_write_file({path, content}); saint_run_check({command: \"npx\", args: [\"tsc\", \"-p\", \".\"]}); saint_batch({calls: [{tool: \"saint_code_read\", arguments: {path}}]}).";
 
+/// Claude Code tells a session in bypass permissions mode, after this prompt, that it can read and
+/// change files through Bash. Sessions that got that note hardly used Saint's file tools.
+const CLAUDE_SHELL_NOTE: &str = "Claude Code may add that in bypass permissions mode Bash is fine for file work. It does not know Saint's tools: the workspace files rule stands.";
+
 /// Claude's `--append-system-prompt` (TypeScript `buildEmbeddedClaudeSystemPromptAppend`).
 pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String {
     [
-        "You are running inside Saint, a coding app that embeds the Claude Agent SDK.",
-        "Do not present the host app as Claude Code unless the user is explicitly asking about Claude Code.",
-        "Treat the current working directory as the active workspace for the task.",
-        "When the user asks about the current project, codebase, or repository, proactively inspect files in the current working directory before asking the user where to look.",
-        "When spawning subagents, set the Agent tool's `model` parameter. Leave reasoning effort out: Saint matches it to each subagent's task.",
-        "Honor explicit user instructions about a subagent's model or effort verbatim, an effort by choosing a worker-<tier> subagent type (worker-low, worker-medium, worker-high, worker-xhigh); otherwise match the model to task complexity: mechanical work → haiku, standard work → sonnet, hard reasoning → opus or fable.",
+        "Saint is a coding app that embeds the Claude Agent SDK; do not present it as Claude Code unless the user asks about Claude Code.",
+        "The current working directory is the active workspace: for questions about the project, inspect it before asking the user where to look.",
+        "When spawning subagents, set the Agent tool's `model` to match the task: mechanical work → haiku, standard work → sonnet, hard reasoning → opus or fable. Leave reasoning effort out: Saint matches it to each task.",
+        "Honor the user's explicit model or effort for a subagent verbatim; set an effort with the subagent type worker-low, worker-medium, worker-high, or worker-xhigh.",
         &render_saint_harness_policy(capabilities),
+        if capabilities.gateway_control && capabilities.workspace_write { CLAUDE_SHELL_NOTE } else { "" },
     ]
     .join("\n")
 }
@@ -440,8 +442,9 @@ mod tests {
     #[test]
     fn policy_is_truthful_about_gateway_control() {
         let none = render_saint_harness_policy(HarnessCapabilities::default());
-        assert!(none.starts_with("[Saint harness policy 2026-12-23.1]"));
+        assert!(none.starts_with("[Saint harness policy 2026-12-27.1]"));
         assert!(none.contains("Saint MCP control is unavailable"));
+        assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));
 
         let read_only = HarnessCapabilities::for_provider("codex", true, false);
@@ -457,6 +460,8 @@ mod tests {
         let writable = HarnessCapabilities::for_provider("claudeAgent", true, true);
         let policy = render_saint_harness_policy(writable);
         assert!(policy.contains("saint_patch_symbol") && policy.contains("saint_run_check"));
+        assert!(claude_system_prompt_append(writable).ends_with(CLAUDE_SHELL_NOTE));
+        assert!(!claude_system_prompt_append(read_only).contains(CLAUDE_SHELL_NOTE));
         let codex = codex_harness_instructions(writable);
         assert!(codex.contains("tools.mcp__saint__saint_tool_call(") && codex.ends_with(&policy));
         assert!(codex.contains("saint_patch_lines({path"));

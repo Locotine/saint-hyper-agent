@@ -28,7 +28,12 @@ export default function ProviderSignInDialog(props: {
   provider: ProviderKind;
   instanceId: string;
   accountLabel: string;
-  onClose: () => void;
+  /**
+   * The saved login expired but still reads as authenticated, so only a finished login
+   * command proves a new one.
+   */
+  savedLoginExpired?: boolean;
+  onClose: (signedIn: boolean) => void;
 }) {
   const [session] = useState(() => ({
     threadId: ThreadId.makeUnsafe(`provider-auth-${crypto.randomUUID()}`),
@@ -46,8 +51,10 @@ export default function ProviderSignInDialog(props: {
   const [result, setResult] = useState<string | null>(null);
   const [optionsSent, setOptionsSent] = useState(false);
   const alive = useRef(true);
+  const signedIn = useRef(false);
   const checkInFlight = useRef(false);
   const method = PROVIDER_AUTHENTICATION[props.provider];
+  const savedLoginExpired = props.savedLoginExpired === true;
   const interactiveCommand = "interactiveCommand" in method ? method.interactiveCommand : null;
 
   const checkStatus = useCallback(async () => {
@@ -61,6 +68,7 @@ export default function ProviderSignInDialog(props: {
     const status = statuses?.find(
       (entry) => (entry.instanceId ?? entry.provider) === props.instanceId,
     );
+    if (!savedLoginExpired) signedIn.current = status?.authStatus === "authenticated";
     setResult(
       status?.authStatus === "authenticated"
         ? props.provider === "claudeAgent"
@@ -73,7 +81,18 @@ export default function ProviderSignInDialog(props: {
     // Native account preparation can save its isolated roots server-side.
     void queryClient.invalidateQueries({ queryKey: serverQueryKeys.settings() });
     void queryClient.invalidateQueries({ queryKey: serverQueryKeys.allProviderUsage() });
-  }, [props.instanceId, props.provider, queryClient]);
+  }, [props.instanceId, props.provider, queryClient, savedLoginExpired]);
+
+  useEffect(() => {
+    if (!savedLoginExpired) return;
+    return ensureLocalNativeApi().terminal.onEvent((event) => {
+      if (event.threadId !== session.threadId || event.terminalId !== session.terminalId) return;
+      if (event.type !== "exited") return;
+      signedIn.current = event.exitCode === 0;
+      if (signedIn.current) void checkStatus();
+      else setResult("The sign-in stopped before it finished. Close this window and try again.");
+    });
+  }, [checkStatus, savedLoginExpired, session]);
 
   useEffect(() => {
     alive.current = true;
@@ -109,7 +128,7 @@ export default function ProviderSignInDialog(props: {
         requireStructuredClose: true,
       });
       await queryClient.invalidateQueries({ queryKey: serverQueryKeys.settings() });
-      if (alive.current) props.onClose();
+      if (alive.current) props.onClose(signedIn.current);
     } catch (error) {
       if (alive.current)
         setResult(
@@ -156,7 +175,9 @@ export default function ProviderSignInDialog(props: {
               cwd={config.data.cwd}
               providerAuthInstanceId={props.instanceId}
               terminalLabel={`Sign in · ${props.accountLabel}`}
-              onSessionExited={() => void checkStatus()}
+              onSessionExited={() => {
+                if (!savedLoginExpired) void checkStatus();
+              }}
               onRuntimeStatusChange={setRuntimeStatus}
               onTerminalMetadataChange={ignoreMetadata}
               onTerminalActivityChange={ignoreMetadata}
@@ -186,13 +207,15 @@ export default function ProviderSignInDialog(props: {
               Sign-in options
             </Button>
           ) : null}
-          <Button
-            variant="outline"
-            disabled={closing || checking || runtimeStatus === "connecting"}
-            onClick={() => void checkStatus()}
-          >
-            {checking ? "Checking…" : "Check authentication"}
-          </Button>
+          {savedLoginExpired ? null : (
+            <Button
+              variant="outline"
+              disabled={closing || checking || runtimeStatus === "connecting"}
+              onClick={() => void checkStatus()}
+            >
+              {checking ? "Checking…" : "Check authentication"}
+            </Button>
+          )}
           <Button disabled={closing} onClick={() => void close()}>
             {closing ? "Closing…" : runtimeStatus === "exited" ? "Close" : "Cancel / close"}
           </Button>

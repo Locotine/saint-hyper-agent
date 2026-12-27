@@ -425,3 +425,160 @@ it.each([330, 470])("keeps the name and the state of a subagent apart at %i px",
     stop.getBoundingClientRect().left + 1,
   );
 });
+
+it.each(["running", "failed", "stopped"] as const)(
+  "does not call the last words of a %s subagent delivered",
+  async (statusKind) => {
+    const subagentThread = {
+      parentThreadId: parent,
+      parentTitle: "Parallel checks",
+      role: null,
+      modelLabel: null,
+      provider: "claudeAgent" as const,
+      statusKind,
+      startedAt: launchedAt,
+      endedAt: null,
+    };
+    const again = { ...brief, id: MessageId.makeUnsafe("again"), text: "Count again." };
+    const later = { ...answer, id: MessageId.makeUnsafe("later"), text: "Counting." };
+    const screen = await render(
+      <div style={{ width: 850, height: 500 }}>
+        <Timeline
+          subagentThread={subagentThread}
+          timelineEntries={[brief, answer, again, later].map((message) => ({
+            id: message.id,
+            kind: "message" as const,
+            createdAt: message.createdAt,
+            message: {
+              ...message,
+              turnId:
+                message === answer
+                  ? TurnId.makeUnsafe("t0")
+                  : message === later
+                    ? entry.turnId!
+                    : null,
+            },
+          }))}
+        />
+      </div>,
+    );
+    await expect.element(screen.getByText("Counting.", { exact: true })).toBeVisible();
+    // The answer to the first brief did go back.
+    expect(
+      screen.container.querySelectorAll('[data-testid="subagent-delivered-note"]'),
+    ).toHaveLength(1);
+  },
+);
+
+it.each([300, 380, 470, 560, 620, 700, 780, 900])(
+  "keeps every part of a busy row apart at %i px, hovered or not",
+  async (width) => {
+    const value = context();
+    const [running, ...others] = value.threads;
+    const activity = (id: string, kind: string, payload: unknown) =>
+      ({
+        id,
+        kind,
+        payload,
+        tone: kind.startsWith("tool") ? "tool" : "info",
+        summary: "Command",
+        turnId: entry.turnId,
+        createdAt: launchedAt,
+      }) as unknown as SubagentRunContextValue["threads"][number]["activities"][number];
+    const busy = {
+      ...running!,
+      session: { status: "running" } as SubagentRunContextValue["threads"][number]["session"],
+      activities: [
+        activity("usage", "context-window.updated", { usedTokens: 147_900 }),
+        activity("tool", "tool.started", {
+          itemType: "command_execution",
+          status: "inProgress",
+          detail: "bunx vitest run src/components/EventRouter.browser.tsx --config vitest.browser",
+          data: { command: "bunx vitest run src/components/EventRouter.browser.tsx" },
+        }),
+      ],
+    };
+    const name = "Port sidebar and kanban changes from upstream";
+    const workEntry: WorkLogEntry = {
+      ...entry,
+      subagents: [
+        {
+          ...entry.subagents![0]!,
+          nickname: name,
+          role: "general-purpose",
+          model: "claude-opus-5-6",
+          effort: "high",
+          background: true,
+        },
+      ],
+    };
+    const screen = await render(
+      <div style={{ width }}>
+        <SubagentRunContext.Provider
+          value={{
+            ...value,
+            threads: [busy, ...others],
+            backgroundedProviderThreadIds: new Set(["outer"]),
+          }}
+        >
+          <SubagentRunCard workEntry={workEntry} />
+        </SubagentRunContext.Provider>
+      </div>,
+    );
+    await userEvent.click(
+      screen.getByTestId("subagent-run-card").element().querySelector("button")!,
+    );
+    const row = screen.getByTestId("subagent-run-row").first().element().firstElementChild!;
+    const check = () => {
+      const open = row.querySelector<HTMLElement>("button")!;
+      // Text nodes as they are painted, cut where a parent hides them.
+      const texts: DOMRect[] = [];
+      const walker = document.createTreeWalker(open, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const range = document.createRange();
+        range.selectNodeContents(walker.currentNode);
+        const box = range.getBoundingClientRect();
+        let [left, right] = [box.left, box.right];
+        for (
+          let parentElement = walker.currentNode.parentElement;
+          parentElement && parentElement !== open;
+          parentElement = parentElement.parentElement
+        ) {
+          if (getComputedStyle(parentElement).overflowX === "visible") continue;
+          const clip = parentElement.getBoundingClientRect();
+          left = Math.max(left, clip.left);
+          right = Math.min(right, clip.right);
+        }
+        if (right > left) texts.push(new DOMRect(left, box.top, right - left, box.height));
+      }
+      const controls = [...row.children]
+        .slice(1)
+        .map((element) => element.getBoundingClientRect())
+        .filter((box) => box.width > 0);
+      const boxes = [...texts, ...controls];
+      const overlaps = boxes.flatMap((a, i) =>
+        boxes
+          .slice(i + 1)
+          .filter(
+            (b) =>
+              Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+              Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 4,
+          )
+          .map((b) => [a.toJSON(), b.toJSON()]),
+      );
+      expect(overlaps).toEqual([]);
+      const edge = row.getBoundingClientRect().right;
+      expect(Math.max(...boxes.map((box) => box.right))).toBeLessThanOrEqual(edge + 1);
+    };
+    check();
+    await userEvent.hover(row);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    check();
+    if (width >= 380) {
+      const label = screen.getByText(name, { exact: true }).first().element();
+      expect(label.clientWidth).toBeGreaterThanOrEqual(
+        Math.min(label.scrollWidth, width < 470 ? 140 : 180),
+      );
+    }
+  },
+);

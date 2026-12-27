@@ -533,7 +533,11 @@ pub fn issue_startup_pairing_url(state: &AppState) -> Option<String> {
         revoked_at: None,
     };
     if let Some(db) = state.db.as_ref().and_then(|m| m.lock().ok()) {
-        let _ = db.insert_pairing_link(&row);
+        // A link that was not saved cannot be used, so none is shown.
+        if let Err(error) = db.insert_pairing_link(&row) {
+            tracing::error!(%error, "Could not create the startup pairing link");
+            return None;
+        }
     }
     let base = state.config.public_url.clone().unwrap_or_else(|| {
         if is_wildcard_host(&state.config.host) {
@@ -919,7 +923,10 @@ pub async fn post_logout(State(state): State<Arc<AppState>>, headers: HeaderMap)
         );
     }
     if let Some(db) = &state.db {
-        let _ = db.lock().unwrap().revoke_auth_session(&sess.session_id);
+        let revoked = db.lock().unwrap().revoke_auth_session(&sess.session_id);
+        if let Err(error) = revoked {
+            return database_error(&error, &headers);
+        }
     }
     state.auth.revoke_tickets_for_session(&sess.session_id);
     let secure_flag = cookie_secure_flag(&state.config);
@@ -981,6 +988,16 @@ pub async fn get_pairing_links(State(state): State<Arc<AppState>>, headers: Head
     resp
 }
 
+/// Access that could not be revoked still works, so the answer must not read as done.
+fn database_error(error: &dyn std::fmt::Display, headers: &HeaderMap) -> Response {
+    tracing::error!(%error, "Could not change who has access");
+    error_with_cors(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Saint could not save the change. Try again.",
+        headers,
+    )
+}
+
 #[derive(Deserialize)]
 pub struct RevokePairingLinkInput {
     pub id: String,
@@ -1015,8 +1032,12 @@ pub async fn post_revoke_pairing_link(
     let revoked = state
         .db
         .as_ref()
-        .and_then(|db| db.lock().ok()?.revoke_pairing_link(&input.id).ok())
-        .unwrap_or(false);
+        .map(|db| db.lock().unwrap().revoke_pairing_link(&input.id))
+        .unwrap_or(Ok(false));
+    let revoked = match revoked {
+        Ok(revoked) => revoked,
+        Err(error) => return database_error(&error, &headers),
+    };
     let mut resp = Json(json!({ "revoked": revoked })).into_response();
     crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
     resp
@@ -1152,8 +1173,12 @@ pub async fn post_revoke_client(
     let revoked = state
         .db
         .as_ref()
-        .and_then(|db| db.lock().ok()?.revoke_auth_session(&input.session_id).ok())
-        .unwrap_or(false);
+        .map(|db| db.lock().unwrap().revoke_auth_session(&input.session_id))
+        .unwrap_or(Ok(false));
+    let revoked = match revoked {
+        Ok(revoked) => revoked,
+        Err(error) => return database_error(&error, &headers),
+    };
     state.auth.revoke_tickets_for_session(&input.session_id);
     let mut resp = Json(json!({ "revoked": revoked })).into_response();
     crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
@@ -1188,13 +1213,15 @@ pub async fn post_revoke_other_clients(
     let count = state
         .db
         .as_ref()
-        .and_then(|db| {
-            db.lock()
-                .ok()?
-                .revoke_other_auth_sessions(&sess.session_id)
-                .ok()
+        .map(|db| {
+            let db = db.lock().unwrap();
+            db.revoke_other_auth_sessions(&sess.session_id)
         })
-        .unwrap_or(0);
+        .unwrap_or(Ok(0));
+    let count = match count {
+        Ok(count) => count,
+        Err(error) => return database_error(&error, &headers),
+    };
     state.auth.close_other_ws_sessions(&sess.session_id);
     let mut resp = Json(json!({ "revokedCount": count })).into_response();
     crate::http_native::attach_dev_cors_headers(&mut resp, &headers);

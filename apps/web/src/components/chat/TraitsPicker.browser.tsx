@@ -343,7 +343,7 @@ describe("TraitsPicker (Claude)", () => {
     },
   );
 
-  it("keeps the Claude auto-compact budget per-thread instead of sticky", async () => {
+  it("remembers the Claude context window for new chats", async () => {
     await using _ = await mountClaudePicker({
       model: "claude-opus-4-6",
       options: { autoCompactWindow: "200k" },
@@ -353,11 +353,9 @@ describe("TraitsPicker (Claude)", () => {
     await page.getByRole("button").click();
     await page.getByRole("menuitemradio", { name: "1M" }).click();
 
-    // A 1M thread can grow far beyond the normal compaction point: keep the explicit
-    // thread choice, but never leak it into sticky defaults for future threads.
     const sticky = useComposerDraftStore.getState().stickyModelSelectionByProvider.claudeAgent;
     expect(sticky?.provider === "claudeAgent" ? sticky.options?.autoCompactWindow : undefined).toBe(
-      undefined,
+      "1m",
     );
   });
 });

@@ -213,11 +213,20 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
     let name = ["name", "group"]
         .into_iter()
         .filter_map(|key| args.get(key).and_then(Value::as_str))
-        .find(|value| !SAINT_TOOL_GROUPS.contains(value));
+        .find(|value| known_group(value).is_none());
     if let Some(name) = name {
         let own = own_name(name);
-        if let Some(tool) = permitted.iter().find(|tool| tool.name() == own) {
-            return text_result(&json!({ "group": group_for(own), "tools": [describe(tool)] }));
+        let full = format!("saint_{own}");
+        let tool = permitted
+            .iter()
+            .find(|tool| tool.name() == own || tool.name() == full);
+        if let Some(tool) = tool {
+            let group = group_for(tool.name());
+            let mut found = json!({ "group": group, "tools": [describe(tool)] });
+            if group.is_none() {
+                found["next"] = json!(DIRECT_CALL);
+            }
+            return text_result(&found);
         }
         if args.get("name").is_some_and(|value| value == name) {
             return error_result(&format!(
@@ -225,7 +234,10 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
             ));
         }
     }
-    let Some(requested) = args.get("group").filter(|g| !g.is_null()) else {
+    let requested = args
+        .get("group")
+        .filter(|g| !g.is_null() && !g.as_str().is_some_and(|g| matches!(g.trim(), "" | "all" | "*")));
+    let Some(requested) = requested else {
         let groups: Vec<Value> = SAINT_TOOL_GROUPS
             .into_iter()
             .filter_map(|group| {
@@ -240,10 +252,18 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
             "next": format!("Call {SAINT_TOOLS_INDEX_TOOL} with {{group}} for exact schemas, then {SAINT_TOOL_DISPATCH_TOOL} {{name, arguments}}."),
         }));
     };
-    let Some(group) = requested
-        .as_str()
-        .and_then(|g| SAINT_TOOL_GROUPS.into_iter().find(|known| *known == g))
-    else {
+    let Some(group) = requested.as_str().and_then(known_group) else {
+        // A subject whose tools are in no group, such as "threads".
+        let subject = singular(requested.as_str().unwrap_or_default());
+        let direct: Vec<&str> = permitted
+            .iter()
+            .map(|tool| tool.name())
+            .filter(|name| group_for(name).is_none())
+            .filter(|name| name.split('_').any(|word| singular(word) == subject))
+            .collect();
+        if !direct.is_empty() {
+            return text_result(&json!({ "group": null, "tools": direct, "next": DIRECT_CALL }));
+        }
         return error_result(&format!(
             "Unknown group. Use one of: {}. To look up one tool, pass its exact name as \"name\". Tools for threads, projects, files, and code are in no group: call them directly.",
             SAINT_TOOL_GROUPS.join(", ")
@@ -251,6 +271,21 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
     };
     let tools: Vec<Value> = in_group(group).map(describe).collect();
     text_result(&json!({ "group": group, "tools": tools }))
+}
+
+const DIRECT_CALL: &str = "In no group: call it directly by name, without saint_tool_call.";
+
+fn singular(word: &str) -> String {
+    let word = word.trim().to_lowercase();
+    word.strip_suffix('s').map(str::to_string).unwrap_or(word)
+}
+
+/// The group a model means, also written as a plural ("todos").
+fn known_group(requested: &str) -> Option<&'static str> {
+    let wanted = singular(requested);
+    SAINT_TOOL_GROUPS
+        .into_iter()
+        .find(|known| singular(known) == wanted)
 }
 
 /// The tool a model means when it writes the name its own client shows: Claude and Codex put
@@ -295,6 +330,59 @@ pub(crate) fn unwrap_dispatch(args: &Value) -> Result<(String, Value), Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_near_miss_finds_the_group_or_the_tool() {
+        let every: Vec<&GatewayTool> = super::super::tools().iter().collect();
+        let ask = |args: Value| {
+            let result = describe_tools(&args, &every);
+            let text = result["content"][0]["text"].as_str().unwrap().to_string();
+            (result["isError"] == true, text)
+        };
+        let answer = |group: &str| {
+            let (failed, text) = ask(json!({ "group": group }));
+            assert!(!failed, "{group}: {text}");
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        // What models sent and got "Unknown group" for.
+        for (sent, group) in [
+            ("todos", "todo"),
+            ("automations", "automation"),
+            ("Flows", "flow"),
+            ("diagnostic", "diagnostics"),
+        ] {
+            let found = answer(sent);
+            assert_eq!(found["group"], group);
+            assert_eq!(found, answer(group));
+        }
+        for (sent, group, tool) in [
+            ("flow_templates", "flow", "saint_flow_templates"),
+            ("diagnose_thread", "diagnostics", "saint_diagnose_thread"),
+            ("show_visual", "visual", "saint_show_visual"),
+            ("e2e_review", "e2e", "saint_e2e_review"),
+        ] {
+            let found = answer(sent);
+            assert_eq!(found["group"], group);
+            assert_eq!(found["tools"][0]["name"], tool);
+            assert_eq!(found["tools"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(answer("all"), serde_json::from_str::<Value>(&ask(json!({})).1).unwrap());
+
+        // Tools in no group: said to be called directly.
+        let one = answer("saint_list_threads");
+        assert_eq!((&one["group"], &one["next"]), (&Value::Null, &json!(DIRECT_CALL)));
+        assert_eq!(one["tools"][0]["name"], "saint_list_threads");
+        let threads = answer("threads");
+        assert_eq!(threads["next"], DIRECT_CALL);
+        let names = threads["tools"].as_array().unwrap();
+        assert!(names.contains(&json!("saint_list_threads")) && names.contains(&json!("saint_create_thread")));
+        assert!(!names.contains(&json!("saint_diagnose_thread")));
+
+        let (failed, text) = ask(json!({ "group": "nonsense" }));
+        assert!(failed && text.starts_with("Unknown group."), "{text}");
+        assert!(ask(json!({ "name": "nonsense" })).0);
+        assert!(ask(json!({ "group": "" , "name": "nonsense" })).0);
+    }
 
     #[test]
     fn groups_match_typescript() {

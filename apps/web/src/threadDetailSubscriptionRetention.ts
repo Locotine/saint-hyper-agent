@@ -6,6 +6,7 @@
 import { WS_STREAM_LIMITS, type ThreadId } from "@saint/contracts";
 import { estimateJsonChars } from "@saint/shared/schemaJson";
 import { useSyncExternalStore } from "react";
+import { registerIdleCacheReclaimer } from "./lib/rendererIdleCacheRegistry";
 import { useStore } from "./store";
 import type { AppState } from "./storeState";
 
@@ -22,6 +23,9 @@ export const MAX_CACHED_THREAD_DETAIL_BYTES = 48 * 1024 * 1024;
 const RETAINED_MESSAGE_OVERHEAD_BYTES = 640;
 const RETAINED_ACTIVITY_OVERHEAD_BYTES = 480;
 const RETAINED_PROPOSED_PLAN_OVERHEAD_BYTES = 480;
+const RETAINED_ATTACHMENT_OVERHEAD_BYTES = 256;
+const RETAINED_TURN_DIFF_OVERHEAD_BYTES = 320;
+const RETAINED_TURN_DIFF_FILE_BYTES = 160;
 const UTF16_BYTES_PER_CHARACTER = 2;
 let retentionByteBudget = MAX_CACHED_THREAD_DETAIL_BYTES;
 
@@ -39,6 +43,15 @@ function estimateThreadDetailBytes(state: AppState, threadId: ThreadId): number 
     for (const message of Object.values(messages)) {
       if (bytes > retentionByteBudget) return bytes;
       bytes += RETAINED_MESSAGE_OVERHEAD_BYTES + message.text.length * UTF16_BYTES_PER_CHARACTER;
+      for (const segment of message.textSegments ?? []) {
+        bytes += segment.text.length * UTF16_BYTES_PER_CHARACTER;
+      }
+      for (const attachment of message.attachments ?? []) {
+        const previewUrl = "previewUrl" in attachment ? attachment.previewUrl : undefined;
+        bytes +=
+          RETAINED_ATTACHMENT_OVERHEAD_BYTES +
+          (previewUrl?.length ?? 0) * UTF16_BYTES_PER_CHARACTER;
+      }
     }
   }
   const activities = state.activityByThreadId?.[threadId];
@@ -59,6 +72,14 @@ function estimateThreadDetailBytes(state: AppState, threadId: ThreadId): number 
       bytes +=
         RETAINED_PROPOSED_PLAN_OVERHEAD_BYTES +
         plan.planMarkdown.length * UTF16_BYTES_PER_CHARACTER;
+    }
+  }
+  const turnDiffs = state.turnDiffSummaryByThreadId?.[threadId];
+  if (turnDiffs) {
+    for (const diff of Object.values(turnDiffs)) {
+      if (bytes > retentionByteBudget) return bytes;
+      bytes +=
+        RETAINED_TURN_DIFF_OVERHEAD_BYTES + diff.files.length * RETAINED_TURN_DIFF_FILE_BYTES;
     }
   }
   return bytes;
@@ -209,6 +230,10 @@ export function setVisibleThreadDetailIds(threadIds: readonly ThreadId[]): void 
   reconcileRetentionEntries();
 }
 
+export function isThreadDetailVisible(threadId: ThreadId): boolean {
+  return visibleThreadIds.has(threadId);
+}
+
 function clearEvictionTimeout(entry: RetainedThreadEntry): void {
   if (entry.evictionTimeout === null) {
     return;
@@ -333,6 +358,8 @@ useStore.subscribe((current, previous) => {
     evictIdleEntriesToCapacity();
   }
 });
+
+registerIdleCacheReclaimer(evictIdleEntriesToCapacity);
 
 export function retainThreadDetailSubscription(threadId: ThreadId): () => void {
   let released = false;

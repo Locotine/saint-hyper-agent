@@ -63,6 +63,7 @@ function makeDraft(overrides: Partial<GroupSettingsDraft> = {}): GroupSettingsDr
     workerModelSelection: codexSelection,
     workerEnvironment: "local",
     maxConcurrentWorkers: 4,
+    pauseAtUsagePercent: null,
     autoMemoryEnabled: true,
     libraryPath: "",
     libraryRemoteUrl: "",
@@ -146,6 +147,9 @@ describe("groupSettingsDirtySections", () => {
 
   it("marks general for name, icon, goal, and either model selection", () => {
     expect(groupSettingsDirtySections(makeDraft({ maxConcurrentWorkers: 2 }), baseline)).toEqual(
+      new Set(["general"]),
+    );
+    expect(groupSettingsDirtySections(makeDraft({ pauseAtUsagePercent: 90 }), baseline)).toEqual(
       new Set(["general"]),
     );
     expect(groupSettingsDirtySections(makeDraft({ name: "beta" }), baseline)).toEqual(
@@ -388,6 +392,20 @@ describe("buildGroupConfigureInput", () => {
       maxRepairRoundsPerTask: 2,
     });
     expect(input.captureEnabled).toBe(true);
+  });
+
+  it("saves the quota limit and removes it when it is turned off", () => {
+    const limited = { ...baseConfig, limits: { ...baseConfig.limits, pauseAtUsagePercent: 90 } };
+    const build = (pauseAtUsagePercent: number | null) =>
+      buildGroupConfigureInput({
+        projectId,
+        requestId: "req",
+        mode: "edit",
+        draft: makeDraft({ pauseAtUsagePercent }),
+        baseline: makeBaseline({}, limited),
+      }).limits;
+    expect(build(95)).toMatchObject({ pauseAtUsagePercent: 95 });
+    expect(JSON.parse(JSON.stringify(build(null)))).toEqual(baseConfig.limits);
   });
 
   it("names the coordinator after the hub only when general is dirty or onboarding", () => {

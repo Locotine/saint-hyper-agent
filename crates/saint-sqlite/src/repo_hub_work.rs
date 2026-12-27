@@ -249,11 +249,12 @@ impl SqliteStore {
     }
 
     /// TypeScript `claimNext`: starts the oldest queued item of an active Hub whose target is
-    /// linked, while a worker slot is free.
+    /// linked, while a worker slot is free. Items in `held` stay queued.
     pub fn claim_next_hub_work(
         &self,
         project_id: &str,
         now: &str,
+        held: &[String],
     ) -> Result<Option<Value>, SqliteStoreError> {
         self.hub_work_row(
             &format!(
@@ -266,11 +267,12 @@ impl SqliteStore {
                    JOIN project_agent_configs config ON config.project_id = queued.project_id
                    WHERE queued.project_id = ?1 AND queued.state = 'queued' AND {HUB_ACTIVE}
                      AND {TARGET_LINKED} AND {AVAILABLE_CAPACITY}
+                     AND queued.work_item_id NOT IN (SELECT value FROM json_each(?3))
                    ORDER BY queued.sequence LIMIT 1
                  )
                  RETURNING record_json"
             ),
-            &[&project_id, &now],
+            &[&project_id, &now, &serde_json::json!(held).to_string()],
         )
     }
 
@@ -589,12 +591,18 @@ mod tests {
         );
 
         // One slot: the first claim takes it, the second waits.
-        let claimed = store.claim_next_hub_work("hub", "t1").unwrap().unwrap();
+        let claimed = store
+            .claim_next_hub_work("hub", "t1", &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(claimed["id"], "w-1");
         assert_eq!(claimed["state"], "starting");
         assert_eq!(claimed["slotHeld"], true);
         assert_eq!(claimed["revision"], 1);
-        assert!(store.claim_next_hub_work("hub", "t2").unwrap().is_none());
+        assert!(store
+            .claim_next_hub_work("hub", "t2", &[])
+            .unwrap()
+            .is_none());
 
         let mut working = claimed.clone();
         working["workerThreadId"] = json!("worker-1");

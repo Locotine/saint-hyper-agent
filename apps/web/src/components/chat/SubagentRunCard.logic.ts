@@ -538,8 +538,8 @@ function directRowPhase(input: {
   if (member?.failure) {
     return "failed";
   }
-  // A background launch ends the child's first turn at once; until its task
-  // completes, it is still at work.
+  // Transcripts from before children kept their own turn ended a background
+  // one's at launch; until its task completes, it is still at work.
   if (background) {
     return "running";
   }
@@ -549,17 +549,16 @@ function directRowPhase(input: {
   if (threadPhase) {
     return threadPhase;
   }
-  // Its thread exists, so it started; Codex children have no session or
-  // closing turn to say more while the launching turn runs.
+  // Its thread exists, so it started. Children from before they had a session
+  // of their own say no more while the launching turn runs.
   if (rawKind === "running" || (launchTurnLive && thread !== undefined)) {
     return "running";
   }
   if (rawKind === "queued") {
     return "starting";
   }
-  // Codex children report no end of their own: once the launching turn is
-  // over with nothing else known, the launch call having completed is all
-  // there is to go on.
+  // Nor did those report an end: once the launching turn is over with nothing
+  // else known, the launch call having completed is all there is to go on.
   return launchTurnLive ? null : "done";
 }
 

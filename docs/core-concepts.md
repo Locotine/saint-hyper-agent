@@ -34,8 +34,8 @@ decoration pauses while its chat is hidden.
 ## The main surfaces
 
 - **Sidebar** — projects, spaces, tasks, and activity requiring attention. The rail
-  is a fixed column of icon tabs for Home, Spaces, Tasks, Code review, Automations, Learn, Hubs, and
-  Settings, with the thread panel beside it and the route shown as a card inset from the window.
+  is a fixed column of icon tabs for Home, Spaces, Tasks, Code review, Automations, Learn, Library, Hubs,
+  and Settings, with the thread panel beside it and the route shown as a card inset from the window.
   The Activity view (the bell, `mod+alt+u`) leads with **Priority**: every chat waiting on an
   answer, then unseen finished or failed work, then running chats, with no cap. Rows keep their
   place while you work through them, and read rows stay until **Clear read from Priority** in
@@ -91,6 +91,11 @@ decoration pauses while its chat is hidden.
   and the progress files live in `Documents/Saint/Learning`; edit the guide to change how it
   teaches. Other tutor skills on the computer are left alone. Lessons work with every provider.
   They run on this computer, not on a connected host.
+- **Library** — the images, PDFs and other files of every chat on this computer, newest first: what
+  you attached, and what an agent's reply links to or names in code and is still on disk. Filter by
+  type, or search by file name or chat title. Images and PDFs open in place; other files open in
+  their folder, or lead to their chat in a browser. Links to source code are left out, and nothing
+  is copied or stored for the page. A Hub's own Library is a separate, versioned folder.
 - **Conversation** — user messages, agent responses, plans, tools, approvals, and subagent activity.
   The standalone Rust server keeps approvals and questions tied to the turn that requested
   them. Reconnecting shows outstanding requests. Restarting closes requests whose provider
@@ -613,6 +618,11 @@ complete current list.
 File and explorer panels can expand across the chat area. Restore returns to the
 split layout; closing the last maximized panel returns to the chat. Closing the
 last panel in the ordinary split layout keeps the panel launcher open.
+
+Word (`.docx`), Excel (`.xlsx`, `.xlsm`), PowerPoint (`.pptx`), and PDF files open as pages, sheets,
+and slides, read-only, on this computer and on a connected host. Older `.doc`, `.xls`, and `.ppt`
+files and damaged ones show why they cannot open. Saint asks before it loads a document over
+50 MB, and shows only part of a very large workbook.
 
 Editable workspace files autosave after a 400 ms pause in typing. Save or
 Cmd/Ctrl+S saves immediately. The file editor, diff editor, and explorer share

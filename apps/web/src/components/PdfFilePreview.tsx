@@ -35,6 +35,8 @@ export function PdfFilePreview(props: {
   filePath: string;
   cwd: string | null | undefined;
   previewGrant?: string | null | undefined;
+  /** Loads the file from here instead, as for an attachment. */
+  previewUrl?: string | undefined;
   cacheKey?: string | number | undefined;
   /** Pre-resolved target for the "Open in editor" control in the toolbar. */
   openInTarget: string | null;
@@ -47,13 +49,15 @@ export function PdfFilePreview(props: {
   const hostId = useHostId();
   const hostExplicitUrl = useHostExplicitUrl(hostId);
   void hostExplicitUrl;
-  const previewUrl = buildLocalImageUrlOrNull({
-    src: props.filePath,
-    cwd: props.cwd ?? undefined,
-    grant: props.previewGrant,
-    cacheKey: props.cacheKey,
-    hostId,
-  });
+  const previewUrl =
+    props.previewUrl ??
+    buildLocalImageUrlOrNull({
+      src: props.filePath,
+      cwd: props.cwd ?? undefined,
+      grant: props.previewGrant,
+      cacheKey: props.cacheKey,
+      hostId,
+    });
   const fileName = basenameOfPath(props.filePath);
   const doc = usePdfDocument(previewUrl);
 

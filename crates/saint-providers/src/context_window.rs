@@ -26,8 +26,32 @@ pub fn tokens(id: &str) -> Option<u64> {
     number.checked_mul(unit).filter(|tokens| *tokens > 0)
 }
 
+/// Sizes worth offering between the smallest one Claude Code accepts and the model's largest.
+const STEPS: [u64; 7] = [100_000, 200_000, 300_000, 400_000, 500_000, 750_000, 1_000_000];
+
+/// The sizes to choose from for a model whose largest window is `largest`, smallest first:
+/// round steps below it, and the sizes the provider itself `names`.
+pub fn choices(names: &[u64], largest: u64) -> Vec<u64> {
+    let mut sizes: Vec<u64> = STEPS.iter().chain(names).copied().collect();
+    sizes.push(largest);
+    sizes.retain(|size| *size > 0 && *size <= largest);
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn choices_end_at_the_largest_window() {
+        assert_eq!(super::choices(&[], 200_000), [100_000, 200_000]);
+        assert_eq!(super::choices(&[64_000], 64_000), [64_000]);
+        assert_eq!(
+            super::choices(&[272_000, 1_000_000], 872_000),
+            [100_000, 200_000, 272_000, 300_000, 400_000, 500_000, 750_000, 872_000]
+        );
+    }
+
     #[test]
     fn ids_name_sizes() {
         for (size, id, label) in [

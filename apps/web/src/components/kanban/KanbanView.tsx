@@ -13,6 +13,7 @@ import { FilterPillGroup } from "~/components/FilterPillGroup";
 import { RouteInsetSurface } from "../RouteInsetSurface";
 import { useNowMs } from "~/hooks/useNowMs";
 import { useThreadPullRequests } from "~/hooks/useThreadPullRequests";
+import { useWindowedList } from "~/hooks/useWindowedList";
 import { ArrowLeftIcon } from "~/lib/icons";
 import { isNewTaskShortcut } from "~/lib/newTaskShortcut";
 
@@ -53,12 +54,24 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
 
   // PR badges resolve like the sidebar's: live git status per checkout validates the
   // persisted PR instead of trusting stale lastKnownPr metadata. Scoped to the cards the
-  // current surface renders (one board, or each overview column's capped list).
+  // current surface renders (one board, or the capped list of each overview column near the
+  // viewport).
   const allProjects = useStore((state) => state.projects);
   const projectCwdById = useMemo(
     () => new Map(allProjects.map((project) => [project.id, project.cwd] as const)),
     [allProjects],
   );
+  // Projects without any cards are pure noise on the overview; their boards stay
+  // reachable through /kanban/$projectId if linked directly.
+  const overviewProjects = useMemo(
+    () => (projectBoard ? [] : board.projects.filter((candidate) => candidate.totalCount > 0)),
+    [board.projects, projectBoard],
+  );
+  const overviewColumns = useWindowedList(
+    overviewProjects.map((candidate) => candidate.projectId),
+    "horizontal",
+  );
+  const mountedColumnIds = overviewColumns.mounted;
   const renderedCardThreads = useMemo(() => {
     const isV2 = kanbanViewMode === "v2";
     const cards = projectBoard
@@ -68,11 +81,13 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
           ...projectBoard.draft,
           ...projectBoard.done,
         ]
-      : board.projects.flatMap(
-          (candidate) => overviewVisibleKanbanCards(candidate, isV2).visibleCards,
+      : overviewProjects.flatMap((candidate) =>
+          mountedColumnIds === null || mountedColumnIds.has(candidate.projectId)
+            ? overviewVisibleKanbanCards(candidate, isV2).visibleCards
+            : [],
         );
     return cards.flatMap((card) => (card.thread ? [card.thread] : []));
-  }, [board.projects, kanbanViewMode, projectBoard]);
+  }, [kanbanViewMode, mountedColumnIds, overviewProjects, projectBoard]);
   const prByThreadId = useThreadPullRequests({
     threads: renderedCardThreads,
     projectCwdById,
@@ -202,7 +217,8 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
             />
           ) : (
             <KanbanOverview
-              board={board}
+              visibleProjects={overviewProjects}
+              columns={overviewColumns}
               onOpenProject={handleOpenProject}
               onOpenCard={handleOpenCard}
               onCardContextMenu={onCardContextMenu}

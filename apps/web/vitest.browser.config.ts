@@ -9,7 +9,9 @@ const srcPath = fileURLToPath(new URL("./src", import.meta.url));
 
 function resolvePlaywrightProvider() {
   const launchOptions = resolvePlaywrightChromiumLaunchOptions();
-  return launchOptions ? playwright({ launchOptions }) : playwright();
+  // Without this, a computer with animations turned off fails every test about motion.
+  const contextOptions = { reducedMotion: "no-preference" } as const;
+  return playwright(launchOptions ? { launchOptions, contextOptions } : { contextOptions });
 }
 
 export default mergeConfig(
@@ -20,7 +22,22 @@ export default mergeConfig(
       : {}),
     // Prebundle direct hook dependencies so restored caches cannot reload tests mid-run.
     optimizeDeps: {
-      include: ["react-dom/client", "zustand/vanilla/shallow", "@lexical/react/useLexicalEditable"],
+      include: [
+        "react-dom/client",
+        "zustand/vanilla/shallow",
+        "@lexical/react/useLexicalEditable",
+        // Loaded by the Office viewers and their workers once a document is open.
+        "@betteroffice/docx/editor",
+        "@betteroffice/docx/layout",
+        "@betteroffice/docx/layout/render",
+        "@betteroffice/docx/yrs",
+        "@betteroffice/fonts",
+        "@betteroffice/pptx",
+        "@betteroffice/xlsx",
+        "@betteroffice/xlsx/headless",
+        "jszip",
+        "saxes",
+      ],
     },
     resolve: {
       alias: {

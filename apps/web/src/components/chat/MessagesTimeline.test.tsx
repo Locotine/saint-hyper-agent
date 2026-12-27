@@ -284,6 +284,39 @@ describe("MessagesTimeline", () => {
     expect(markup.match(/data-turn-header="live"/g)).toHaveLength(1);
   });
 
+  it("shows what the turn cost beside the time of its answer", async () => {
+    const { MessagesTimeline } = await import("./MessagesTimeline");
+    const turnId = TurnId.makeUnsafe("priced-turn");
+    const startedAt = "2026-03-17T19:12:00.000Z";
+    const completedAt = "2026-03-17T19:12:04.000Z";
+    const cost = { usd: 0.12, mainUsd: null, suggestionUsd: null, tokens: null };
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...makeTimelineBaseProps()}
+        timelineEntries={[
+          {
+            id: "answer",
+            kind: "message",
+            createdAt: startedAt,
+            message: {
+              id: MessageId.makeUnsafe("answer"),
+              role: "assistant",
+              text: "Done.",
+              createdAt: startedAt,
+              completedAt,
+              streaming: false,
+              turnId,
+            },
+          },
+        ]}
+        turnTimingByTurnId={
+          new Map([[turnId, { startedAt, completedAt, interrupted: false, cost }]])
+        }
+      />,
+    );
+    expect(markup).toContain(">$0.12</span>");
+  });
+
   it.each(["stopped", "interrupted"] as const)(
     "renders the %s header after its request when the turn produced no content",
     async (outcome) => {
@@ -1734,7 +1767,7 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain(">File Change<");
   });
 
-  it("renders a collapsible changed files header with ui-font filenames", async () => {
+  it("renders the changed files card with ui-font filenames", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const assistantMessageId = MessageId.makeUnsafe("message-assistant-diff");
     const markup = renderToStaticMarkup(
@@ -1780,8 +1813,8 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain("Edited 1 file");
     expect(markup).toContain("Undo");
-    expect(markup).toContain("Review");
-    expect(markup).toContain('aria-expanded="true"');
+    expect(markup).toContain("View changes");
+    expect(markup).not.toContain("more file");
     expect(markup).toContain('data-edited-file-row="true"');
     expect(markup).toContain('aria-label="Open apps/web/src/components/Sidebar.tsx options"');
     expect(markup).toContain("apps/web/src/components/Sidebar.tsx");

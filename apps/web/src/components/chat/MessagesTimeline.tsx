@@ -97,6 +97,7 @@ import { LiveStatusSpinner } from "../ui/spinner";
 import { composerOverlayScrollFadeVars } from "./composerOverlay";
 import { CrossTaskOriginLabel, type CrossTaskOrigin } from "./CrossTaskOriginLabel";
 import { ForkSourceDivider, type ForkSourceReference } from "./ForkSourceDivider";
+import { ClaudeLoginExpiredDivider } from "./ClaudeLoginExpiredDivider";
 import { ProviderHandoffDivider } from "./ProviderHandoffDivider";
 import { ThreadErrorBanner } from "./ThreadErrorBanner";
 import { SaintThreadCreationCard } from "./SaintThreadCreationCard";
@@ -164,6 +165,7 @@ import { summarizeToolCallGroup } from "./toolCallGroup.logic";
 import { ToolCallGroupSummaryRow } from "./ToolCallGroupSummaryRow";
 import { BackgroundTaskGroupRow } from "./BackgroundTaskGroupRow";
 import { BackgroundTaskStopContext } from "./BackgroundTaskRow";
+import { TurnCostLabel } from "./TurnCostLabel";
 import { TurnHeaderLine } from "./TurnHeaderLine";
 import { useTailAnchorScroll } from "./useTailAnchorScroll";
 import { useTimelineRowOverlapGuard } from "./useTimelineRowOverlapGuard";
@@ -232,7 +234,7 @@ const EMPTY_EDITOR_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 const EMPTY_AVAILABLE_EDITORS: ReadonlyArray<EditorId> = [];
 // Changed-files list in the per-turn card is capped so large turns stay compact;
 // the rest are revealed via an inline "Show more" row.
-const MAX_VISIBLE_CHANGED_FILES = 5;
+const MAX_VISIBLE_CHANGED_FILES = 3;
 // The composer overlaps the transcript by design, so the list needs extra tail
 // space beyond the overlap to keep final cards from sitting flush against it.
 const BOTTOM_CONTENT_INSET_PX = 64;
@@ -685,6 +687,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   contentInsetBottomClearancePx,
   findHighlight: findHighlightProp,
 }: MessagesTimelineProps) {
+  const hostId = useHostId();
   // Prop defaults are resolved in the body rather than in the destructuring pattern:
   // an `AssignmentPattern` in the parameter list makes React Compiler bail out on the
   // entire component (silently, since `panicThreshold` is unset), which would drop
@@ -816,9 +819,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       [groupKey]: open,
     }));
   }, []);
-  const [expandedFileChangesByTurnId, setExpandedFileChangesByTurnId] = useState<
-    Record<string, boolean>
-  >({});
   // Tracks which turns have their changed-files list expanded past MAX_VISIBLE_CHANGED_FILES.
   const [expandedFileListByTurnId, setExpandedFileListByTurnId] = useState<Record<string, boolean>>(
     {},
@@ -1050,6 +1050,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   }, [rows]);
   // On a subagent's thread, the answers to its parent's briefs went back to the
   // parent: the terminal answer after an agent-sent message carries that note.
+  // What it wrote last goes back only once it finished, not while it still works
+  // or when it failed or was stopped.
   // Rows change on every streamed flush, so the Set is kept identity-stable while
   // its members are unchanged: it reaches LegendList's `extraData`, and a new
   // identity there re-renders every mounted row instead of just the streaming one.
@@ -1057,13 +1059,20 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (!subagentThread) return EMPTY_MESSAGE_ID_SET;
     const ids = new Set<MessageId>();
     let answeringParent = false;
+    let latestRun: MessageId[] = [];
     for (const row of rows) {
       if (row.kind !== "message") continue;
       if (row.message.role === "user") {
         answeringParent = row.message.dispatchOrigin === "agent";
+        latestRun = [];
       } else if (answeringParent && row.message.role === "assistant") {
         ids.add(row.message.id);
+        latestRun.push(row.message.id);
       }
+    }
+    const { statusKind } = subagentThread;
+    if (statusKind !== null && statusKind !== "completed") {
+      for (const id of latestRun) ids.delete(id);
     }
     return ids;
   }, [rows, subagentThread]);
@@ -1522,12 +1531,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       window.cancelAnimationFrame(frameId);
     };
   }, [emitTrailHighlightsForViewport, onTrailHighlightsChange, resolvedListRef, rows.length]);
-  const toggleFileChangesExpanded = useCallback((turnId: TurnId) => {
-    setExpandedFileChangesByTurnId((current) => ({
-      ...current,
-      [turnId]: !(current[turnId] ?? true),
-    }));
-  }, []);
   const toggleFileListExpanded = useCallback((turnId: TurnId) => {
     setExpandedFileListByTurnId((current) => ({
       ...current,
@@ -1817,19 +1820,29 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         row.groupedEntries.map((entry) =>
           entry.turnFailure ? (
             <div key={entry.id} data-turn-failure={entry.turnId ?? entry.id}>
-              <ThreadErrorBanner
-                title="Task interrupted"
-                error={entry.turnFailure.message}
-                {...(entry.turnId && entry.turnId === recoverableTurnId && onContinueFailedTurn
-                  ? {
-                      onContinue: () => {
-                        void onContinueFailedTurn(entry.turnId!);
-                      },
-                      ...(onChangeRecoveryModel ? { onChangeModel: onChangeRecoveryModel } : {}),
-                    }
-                  : {})}
-                recoveryDisabled={turnRecoveryDisabled ?? false}
-              />
+              {entry.turnFailure.loginExpired && hostId === LOCAL_HOST_ID ? (
+                <ClaudeLoginExpiredDivider
+                  threadId={threadId ? ThreadId.makeUnsafe(threadId) : null}
+                  {...(entry.turnId && entry.turnId === recoverableTurnId && onContinueFailedTurn
+                    ? { onContinue: () => void onContinueFailedTurn(entry.turnId!) }
+                    : {})}
+                  continueDisabled={turnRecoveryDisabled ?? false}
+                />
+              ) : (
+                <ThreadErrorBanner
+                  title={entry.label}
+                  error={entry.turnFailure.message}
+                  {...(entry.turnId && entry.turnId === recoverableTurnId && onContinueFailedTurn
+                    ? {
+                        onContinue: () => {
+                          void onContinueFailedTurn(entry.turnId!);
+                        },
+                        ...(onChangeRecoveryModel ? { onChangeModel: onChangeRecoveryModel } : {}),
+                      }
+                    : {})}
+                  recoveryDisabled={turnRecoveryDisabled ?? false}
+                />
+              )}
             </div>
           ) : null,
         )}
@@ -2800,8 +2813,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   if (conversationOnly || !turnSummary || row.assistantTurnInProgress) return null;
                   const checkpointFiles = turnSummary.files;
                   if (checkpointFiles.length === 0) return null;
-                  const fileChangesExpanded =
-                    expandedFileChangesByTurnId[turnSummary.turnId] ?? true;
                   const fileListExpanded = expandedFileListByTurnId[turnSummary.turnId] ?? false;
                   const fileListHasMounted = Object.hasOwn(
                     expandedFileListByTurnId,
@@ -2830,16 +2841,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     checkpointFiles.length,
                     "file",
                   )}`;
-                  const visibleCheckpointFileCount =
-                    collapsibleHiddenRowCount(checkpointFiles.length, MAX_VISIBLE_CHANGED_FILES) > 0
-                      ? MAX_VISIBLE_CHANGED_FILES
-                      : checkpointFiles.length;
-                  const firstCheckpointFiles = checkpointFiles.slice(0, visibleCheckpointFileCount);
-                  const overflowCheckpointFiles = checkpointFiles.slice(visibleCheckpointFileCount);
-                  const renderCheckpointFileRow = (
-                    file: (typeof checkpointFiles)[number],
-                    withFirstReset: boolean,
-                  ) => {
+                  const firstCheckpointFiles = checkpointFiles.slice(0, MAX_VISIBLE_CHANGED_FILES);
+                  const overflowCheckpointFiles = checkpointFiles.slice(MAX_VISIBLE_CHANGED_FILES);
+                  const renderCheckpointFileRow = (file: (typeof checkpointFiles)[number]) => {
                     // Hoisted out of JSX: a `??` inside an `&&` test makes React Compiler
                     // bail out ("Unexpected terminal kind `logical` for logical test block").
                     const additions = file.additions ?? 0;
@@ -2855,27 +2859,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                         workspaceRoot={workspaceRoot}
                         keybindings={editorKeybindings}
                         availableEditors={installedEditors}
-                        resolvedTheme={resolvedTheme}
                         fontSize={chatTypographyStyle.fontSize}
-                        withFirstReset={withFirstReset}
                         onReview={() => onOpenTurnDiff(turnSummary.turnId, file.path)}
                       />
                     );
                   };
                   return (
-                    <div className="mt-2 mb-1 overflow-hidden rounded-[0.65rem] border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
-                      <div
-                        className={cn(
-                          "flex items-center justify-between gap-3 bg-[color:color-mix(in_srgb,var(--app-user-message-background)_40%,transparent)] px-3 py-1.5",
-                          fileChangesExpanded &&
-                            "border-b border-[color:var(--color-border-light)]",
-                        )}
-                      >
+                    <div className="my-3 overflow-hidden rounded-xl border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
+                      <div className="flex items-center justify-between gap-3 border-b border-[color:var(--color-border-light)] px-2.5 py-2">
                         <div className="flex min-w-0 items-center gap-2.5">
-                          <ChangesIcon className="size-3.5 shrink-0 text-muted-foreground/70" />
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
+                            <ChangesIcon className="size-4 text-muted-foreground" />
+                          </span>
                           <div className="min-w-0">
                             <div
-                              className="truncate font-normal text-foreground/92"
+                              className="truncate font-medium text-foreground"
                               style={{ fontSize: chatTypographyStyle.fontSize }}
                             >
                               {editedFilesLabel}
@@ -2893,77 +2891,55 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                             ) : null}
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="flex shrink-0 items-center gap-3">
                           {canUndo && (
                             <button
                               type="button"
-                              className="flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
+                              className="flex items-center gap-1 text-foreground transition-colors hover:text-muted-foreground"
                               style={{ fontSize: chatTypographyStyle.fontSize }}
                               onClick={() => onUndoTurnFiles(checkpointTurnCounts)}
                             >
                               Undo
-                              <Undo2Icon className="size-3" />
+                              <Undo2Icon className="size-3.5" />
                             </button>
                           )}
                           <ReviewChangesButton
+                            label="View changes"
+                            className="py-1"
                             style={{ fontSize: chatTypographyStyle.fontSize }}
                             onClick={() => onOpenTurnDiff(turnSummary.turnId)}
                           />
-                          <button
-                            type="button"
-                            className="inline-flex items-center justify-center rounded-md p-1 text-muted-foreground/70 transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground/80"
-                            aria-expanded={fileChangesExpanded}
-                            aria-label={
-                              fileChangesExpanded
-                                ? "Collapse changed files list"
-                                : "Expand changed files list"
-                            }
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              if (!fileChangesExpanded && isTailContentRow) {
-                                scrollTailExpansionToEnd();
-                              }
-                              toggleFileChangesExpanded(turnSummary.turnId);
-                            }}
-                            data-scroll-anchor-ignore={isTailContentRow ? true : undefined}
-                          >
-                            <DisclosureChevron
-                              open={fileChangesExpanded}
-                              className="dark:text-muted-foreground/50"
-                            />
-                          </button>
                         </div>
                       </div>
-                      <DisclosureRegion open={fileChangesExpanded}>
-                        {firstCheckpointFiles.map((file) => renderCheckpointFileRow(file, true))}
-                        {overflowCheckpointFiles.length > 0 && fileListHasMounted ? (
-                          <DisclosureRegion open={fileListExpanded}>
-                            {overflowCheckpointFiles.map((file) =>
-                              renderCheckpointFileRow(file, false),
-                            )}
-                          </DisclosureRegion>
-                        ) : null}
-                        {overflowCheckpointFiles.length > 0 ? (
-                          <button
-                            type="button"
-                            className="flex w-full items-center justify-start gap-1.5 border-t border-[color:var(--color-border-light)] bg-transparent px-3 py-2 font-system-ui font-normal text-muted-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground"
-                            style={{ fontSize: chatTypographyStyle.fontSize }}
-                            aria-expanded={fileListExpanded}
-                            onClick={() => toggleFileListExpanded(turnSummary.turnId)}
-                          >
-                            <DisclosureChevron open={fileListExpanded} />
-                            <span>
-                              {fileListExpanded
-                                ? "Show less"
-                                : `Show ${overflowCheckpointFiles.length} more ${pluralize(
-                                    overflowCheckpointFiles.length,
-                                    "file",
-                                  )}`}
-                            </span>
-                          </button>
-                        ) : null}
-                      </DisclosureRegion>
+                      {firstCheckpointFiles.map(renderCheckpointFileRow)}
+                      {overflowCheckpointFiles.length > 0 && fileListHasMounted ? (
+                        <DisclosureRegion open={fileListExpanded}>
+                          {overflowCheckpointFiles.map(renderCheckpointFileRow)}
+                        </DisclosureRegion>
+                      ) : null}
+                      {overflowCheckpointFiles.length > 0 ? (
+                        <button
+                          type="button"
+                          className="flex w-full items-center justify-start gap-1.5 bg-transparent px-2.5 py-1.5 font-system-ui font-normal text-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)]"
+                          style={{ fontSize: chatTypographyStyle.fontSize }}
+                          aria-expanded={fileListExpanded}
+                          onClick={() => toggleFileListExpanded(turnSummary.turnId)}
+                        >
+                          <span>
+                            {fileListExpanded
+                              ? "Show less"
+                              : `Show ${overflowCheckpointFiles.length} more ${pluralize(
+                                  overflowCheckpointFiles.length,
+                                  "file",
+                                )}`}
+                          </span>
+                          <DisclosureChevron
+                            direction="down"
+                            open={fileListExpanded}
+                            className="text-foreground"
+                          />
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })()}
@@ -3009,6 +2985,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     ) : null}
                     {assistantMeta.length > 0 ? (
                       <p className="tabular-nums">{assistantMeta}</p>
+                    ) : null}
+                    {isTerminalAssistantMessage && row.turnCost ? (
+                      <TurnCostLabel cost={row.turnCost} />
                     ) : null}
                     {goalAchievement !== null ? (
                       // Divided off from the actions: the achieved goal is a durable fact
@@ -3146,7 +3125,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       editingUserMessageId,
       enteringMessageRowIds,
       expandedCollapsedWork,
-      expandedFileChangesByTurnId,
       expandedFileListByTurnId,
       expandedUserMessagesById,
       expandedWorkGroupsState,
@@ -3168,7 +3146,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       editingUserMessageId,
       enteringMessageRowIds,
       expandedCollapsedWork,
-      expandedFileChangesByTurnId,
       expandedFileListByTurnId,
       expandedUserMessagesById,
       expandedWorkGroupsState,

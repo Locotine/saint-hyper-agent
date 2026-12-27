@@ -15,10 +15,12 @@
  * Windows comparisons can exercise computer input with SAINT_COMPUTER_BACKEND=fake.
  * Device cases on Windows only check responses for a missing simulator.
  * Comparison exits nonzero on any untested RPC, inconclusive case or observed difference.
- * The default mode exits 1 when any reply does not match its contract.
+ * The default mode exits 1 when a reply does not match its contract, or a call fails in a way
+ * its case did not declare. Only simulators on macOS may fail, as they depend on Xcode.
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { Database } from "bun:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -29,6 +31,7 @@ import * as Contracts from "@saint/contracts";
 import { Exit, Schema } from "effect";
 import { Rpc, RpcSchema } from "effect/unstable/rpc";
 
+import { FAKE_WINDOW_ID, startFakeDesktopHost } from "./lib/desktop-host.ts";
 import { comparableExternalMcpExit } from "./lib/external-mcp-comparison.ts";
 import { comparableFlowExit } from "./lib/flow-comparison.ts";
 import { compareForge, installFakePrograms } from "./lib/forge-comparison.ts";
@@ -61,6 +64,15 @@ const READ_ONLY_METHOD = /\.(get|list|subscribe|status|read|search|describe)[A-Z
 const SKIPPED_METHODS = new Set<string>([]);
 const UNARY_TIMEOUT_MS = 15_000;
 const STREAM_WINDOW_MS = 1_500;
+/** Streams that end by themselves, and the event that says they did their work. */
+const FINITE_STREAMS: Readonly<Record<string, string>> = {
+  "git.createDetachedWorktree": "completed",
+  "git.runStackedAction": "action_finished",
+  "projects.provisionFromGitHub": "completed",
+};
+/** What every simulator call must answer where there is no Xcode. */
+const NO_SIMULATOR =
+  process.platform === "darwin" ? undefined : /^UNSUPPORTED(?:_PLATFORM)?: .*requires macOS/;
 
 type AnyRpc = Rpc.AnyWithProps;
 
@@ -761,6 +773,69 @@ function normalize(home: string, value: unknown): unknown {
   return canonical(value);
 }
 
+/** Puts a security finding and a stuck message in the running server's database. */
+function seedStuckWork(home: string, projectId: string, threadId: string): number {
+  const db = new Database(path.join(home, "userdata", "state.sqlite"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    const now = new Date().toISOString();
+    const consumer = "provider-command-reactor.v1";
+    db.query(
+      `INSERT INTO cyber_security_assessments (assessment_id, project_id, verdict, threshold,
+         inventory_json, categories_json, started_at, finished_at, ingested)
+       VALUES ('conformance-scan', ?1, 'fail', 'high', '{}', '[]', ?2, ?2, 1)`,
+    ).run(projectId, now);
+    db.query(
+      `INSERT INTO cyber_security_findings (finding_id, project_id, assessment_id, title, severity,
+         category, file, line, detail, fix, created_at, updated_at)
+       VALUES ('conformance-finding', ?1, 'conformance-scan', 'Token in source', 'high',
+         'secrets', 'README.md', 1, 'A token is committed.', 'Remove it.', ?2, ?2)`,
+    ).run(projectId, now);
+    db.query(
+      `INSERT OR IGNORE INTO orchestration_consumer_state
+         (consumer_name, last_acked_sequence, created_at, updated_at) VALUES (?1, 0, ?2, ?2)`,
+    ).run(consumer, now);
+    const { sequence } = db
+      .query("SELECT MIN(sequence) AS sequence FROM orchestration_events WHERE stream_id = ?1")
+      .get(threadId) as { sequence: number };
+    db.query(
+      `INSERT OR REPLACE INTO orchestration_event_deliveries (consumer_name, event_sequence,
+         thread_id, state, attempt_count, last_error, updated_at)
+       VALUES (?1, ?2, ?3, 'dead', 3, 'The provider never answered.', ?4)`,
+    ).run(consumer, sequence, threadId, now);
+    return sequence;
+  } finally {
+    db.close();
+  }
+}
+
+/** A checkout one commit behind its remote, with a change of its own to commit. */
+function seedPullFixture(home: string): string {
+  const remote = path.join(home, "pull-remote");
+  const cwd = path.join(home, "pull-work");
+  const git = (where: string, ...gitArgs: string[]) => {
+    const done = spawnSync("git", gitArgs, { cwd: where, encoding: "utf8" });
+    if (done.status !== 0) throw new Error(`git ${gitArgs.join(" ")}: ${done.stderr}`);
+  };
+  const identify = (where: string) => {
+    git(where, "config", "user.name", "t");
+    git(where, "config", "user.email", "t@example.invalid");
+    git(where, "config", "commit.gpgsign", "false");
+  };
+  fs.mkdirSync(remote);
+  git(remote, "init", "-q", "-b", "main");
+  identify(remote);
+  fs.writeFileSync(path.join(remote, "a.txt"), "one\n");
+  git(remote, "add", "-A");
+  git(remote, "commit", "-q", "-m", "one");
+  git(home, "clone", "-q", remote, cwd);
+  identify(cwd);
+  fs.writeFileSync(path.join(remote, "pulled.txt"), "two\n");
+  git(remote, "add", "-A");
+  git(remote, "commit", "-q", "-m", "two");
+  return cwd;
+}
+
 async function run(samples: Sample[], entry?: string, terminalOnly = false): Promise<CaseResult[]> {
   if (!entry && !SKIP_BUILD && !terminalOnly) {
     const build = spawnSync("cargo", ["build", "-p", "saint-server"], {
@@ -805,6 +880,8 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
   for (const key of Object.keys(env))
     if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|HOST_SOCKET|HOST_CAPABILITY)$/i.test(key))
       delete env[key];
+  const desktop = await startFakeDesktopHost(root);
+  Object.assign(env, desktop.env);
   // Fakes shadow the real `gh`, so no case can reach GitHub.
   const fakes = installFakePrograms(home);
   if (fakes) env.PATH = `${fakes}${path.delimiter}${env.PATH ?? ""}`;
@@ -879,8 +956,7 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         };
       }
       const decode = decoders(rpc);
-      const finiteStream =
-        method === "git.createDetachedWorktree" || method === "projects.provisionFromGitHub";
+      const finishedBy = FINITE_STREAMS[method];
       const connection =
         method === "bootstrap.negotiate"
           ? await RpcSocket.open(`ws://127.0.0.1:${port}/ws/bootstrap`, base)
@@ -889,7 +965,7 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         .request(
           method,
           payload,
-          decode.isStream && !finiteStream ? STREAM_WINDOW_MS : UNARY_TIMEOUT_MS,
+          decode.isStream && !finishedBy ? STREAM_WINDOW_MS : UNARY_TIMEOUT_MS,
           decode.isStream,
         )
         .finally(() => {
@@ -948,7 +1024,7 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
       if (exit === undefined) {
         return {
           result:
-            decode.isStream && !finiteStream
+            decode.isStream && !finishedBy
               ? { name, method, outcome: { kind: "ok", detail: `${chunks.length} chunk(s)` } }
               : {
                   name,
@@ -993,14 +1069,14 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
       }
       const rawValue = (exit as { value?: unknown }).value;
       if (
-        finiteStream &&
-        !chunks.flat().some((item) => (item as { kind?: string }).kind === "completed")
+        finishedBy &&
+        !chunks.flat().some((item) => (item as { kind?: string }).kind === finishedBy)
       ) {
         return {
           result: {
             name,
             method,
-            outcome: { kind: "mismatch", detail: "worktree setup did not complete" },
+            outcome: { kind: "mismatch", detail: `no ${finishedBy} event` },
           },
           value: undefined,
         };
@@ -1019,19 +1095,24 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
       method: string,
       payload: unknown,
       expect?: (value: unknown) => string | null,
-      mustSucceed: boolean | string = false,
+      // True, or the failure that is the right answer: its code, or a pattern of "code: message".
+      mustSucceed: boolean | string | RegExp = false,
     ): Promise<CaseResult> => {
       const { result } = await callWithValue(name, method, payload, expect, mustSucceed === true);
-      if (typeof mustSucceed !== "string") return result;
+      if (typeof mustSucceed === "boolean") return result;
       const { outcome } = result;
-      if (outcome.kind === "rpc-error" && outcome.detail.startsWith(mustSucceed + ":"))
+      const isExpected = (detail: string) =>
+        typeof mustSucceed === "string"
+          ? detail.startsWith(mustSucceed + ":")
+          : mustSucceed.test(detail);
+      if (outcome.kind === "rpc-error" && isExpected(outcome.detail))
         return { name, method, outcome: { kind: "ok" } };
       return {
         name,
         method,
         outcome: {
           kind: "mismatch",
-          detail: "Expected " + mustSucceed + ", got " + JSON.stringify(outcome),
+          detail: "Expected " + String(mustSucceed) + ", got " + JSON.stringify(outcome),
         },
       };
     };
@@ -1148,7 +1229,21 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         unreached.push(method);
         continue;
       }
-      results.push(await call(method, method, payload));
+      const expected = method === "device.list" || method === "device.describeUi";
+      const result = await call(
+        method,
+        method,
+        payload,
+        undefined,
+        expected ? NO_SIMULATOR : undefined,
+      );
+      // Its models and commands come from the Claude CLI itself, where this machine has one.
+      const noClaude =
+        method.startsWith("provider.") &&
+        result.outcome.kind === "rpc-error" &&
+        result.outcome.detail.includes("Claude CLI is not installed") &&
+        Bun.which("claude", { PATH: env.PATH ?? "" }) === null;
+      results.push(noClaude ? { name: method, method, outcome: { kind: "ok" } } : result);
     }
     if (!reference && !AS_JSON && unreached.length > 0) {
       console.log(
@@ -1191,9 +1286,13 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
             : "unexpected disconnect",
         true,
       ),
-      await call("reject insecure MCP connector URL", "server.connectMcpConnector", {
-        url: "http://example.invalid/mcp",
-      }),
+      await call(
+        "reject insecure MCP connector URL",
+        "server.connectMcpConnector",
+        { url: "http://example.invalid/mcp" },
+        undefined,
+        /must start with https:/,
+      ),
       await call(
         "MCP app callback uses the listening port",
         "server.getMcpConnectorSetup",
@@ -2626,11 +2725,20 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           );
         }
       }
-      for (const [method, payload] of [
-        ["provider.compactThread", { threadId: unknownThread }],
-        ["server.prewarmVoice", { provider: "claudeAgent", cwd: workspace }],
+      for (const [method, reason, payload] of [
+        [
+          "provider.compactThread",
+          /no persisted provider binding exists/,
+          { threadId: unknownThread },
+        ],
+        [
+          "server.prewarmVoice",
+          /Voice transcription is unavailable for provider/,
+          { provider: "claudeAgent", cwd: workspace },
+        ],
         [
           "server.transcribeVoice",
+          /not a valid WAV file/,
           {
             provider: "codex",
             cwd: workspace,
@@ -2641,12 +2749,8 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           },
         ],
       ] as const) {
-        const result = await call(method + " rejects unsupported input", method, payload);
-        results.push(
-          result.outcome.kind === "ok"
-            ? { ...result, outcome: { kind: "mismatch", detail: "invalid input accepted" } }
-            : result,
-        );
+        const name = method + " rejects unsupported input";
+        results.push(await call(name, method, payload, undefined, reason));
       }
       // ── Dev server stream + run/stop ───────────────────────────────
       {
@@ -2663,6 +2767,81 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           results.push(
             await call(method, method, payload, undefined, requiresFailure ? "error" : false),
           );
+        };
+        const checked = (method: string, payload: unknown) => {
+          const rpc = rpcs.get(method);
+          if (!rpc || !acceptsPayload(rpc, payload)) throw new Error("Invalid scenario: " + method);
+          return payload;
+        };
+        const rejects = async (method: string, payload: unknown, reason: RegExp) => {
+          const name = method + " rejects what it cannot do";
+          results.push(await call(name, method, checked(method, payload), undefined, reason));
+        };
+        const works = async (
+          method: string,
+          payload: unknown,
+          verify: (value: unknown) => boolean,
+        ) => {
+          const expect = (value: unknown) =>
+            verify(value) ? null : `unexpected result: ${JSON.stringify(value).slice(0, 400)}`;
+          results.push(await call(method, method, checked(method, payload), expect, true));
+        };
+        /** Debugs a real Node program: stop on its first line, look at it, let it run, end it. */
+        const debugProgram = async () => {
+          const folder = path.join(home, "debug");
+          fs.mkdirSync(folder);
+          fs.writeFileSync(
+            path.join(folder, "loop.js"),
+            "const answer = 42;\nsetInterval(() => answer, 1000);\n",
+          );
+          const start = {
+            cwd: folder,
+            request: "launch",
+            program: "loop.js",
+            args: [],
+            port: 0,
+            stopOnEntry: true,
+            breakpoints: [],
+          };
+          const started = await callWithValue(
+            "debug a program",
+            "editor.debug.start",
+            checked("editor.debug.start", start),
+            undefined,
+            true,
+          );
+          results.push(started.result);
+          const sessionId = (started.value as { sessionId?: string } | undefined)?.sessionId;
+          if (!sessionId) return;
+          const poll = async (event: string) => {
+            const input = checked("editor.debug.poll", { sessionId, after: 0 });
+            const seen = (value: unknown) =>
+              (value as { events: { event: string }[] }).events.some((it) => it.event === event)
+                ? null
+                : `no ${event} event`;
+            const name = `debugger reports ${event}`;
+            const deadline = Date.now() + 10_000;
+            for (;;) {
+              const result = await call(name, "editor.debug.poll", input, seen, true);
+              if (result.outcome.kind === "ok" || Date.now() > deadline) {
+                results.push(result);
+                return;
+              }
+              await Bun.sleep(50);
+            }
+          };
+          await poll("stopped");
+          await works(
+            "editor.debug.action",
+            { sessionId, action: "stackTrace" },
+            (value) =>
+              (value as { frames?: { relativePath?: string }[] }).frames?.[0]?.relativePath ===
+              "loop.js",
+          );
+          await works("editor.debug.action", { sessionId, action: "continue" }, () => true);
+          await poll("continued");
+          await works("editor.debug.action", { sessionId, action: "disconnect" }, () => true);
+          await poll("terminated");
         };
         await probe("bootstrap.negotiate", {
           protocolEpoch: 1,
@@ -2688,30 +2867,59 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         const threadId = "missing-thread";
         await probe("economy.agent", { threadId, action: "hibernate" });
         await probe("economy.update", {});
-        await probe("orchestration.reconcileProviderDelivery", {
-          threadId,
-          eventSequence: 1,
-          expectedState: "dead",
-          outcome: "accepted",
-        });
+        // What a server has only after something went wrong is written to its database.
+        const eventSequence = seedStuckWork(home, seed.projectId, seed.threadId);
+        const delivery = { threadId, eventSequence, expectedState: "dead", outcome: "accepted" };
+        await rejects(
+          "orchestration.reconcileProviderDelivery",
+          delivery,
+          /^PROVIDER_DELIVERY_RECONCILIATION_CONFLICT:/,
+        );
+        const blockers = (count: number) =>
+          works(
+            "orchestration.listProviderDeliveryBlockers",
+            { threadId: seed.threadId },
+            (value) => (value as unknown[]).length === count,
+          );
+        await blockers(1);
+        await works(
+          "orchestration.reconcileProviderDelivery",
+          { ...delivery, threadId: seed.threadId },
+          (value) => (value as { state: string }).state === "succeeded",
+        );
+        await blockers(0);
         await probe("orchestration.repairState", {});
         await probe("orchestration.unsubscribeShell", {});
         await probe("orchestration.unsubscribeThread", { threadId });
-        await probe("cyberSecurity.setFindingStatus", {
-          projectId: "missing-project",
-          findingId: "missing-finding",
-          status: "open",
-        });
+        await rejects(
+          "cyberSecurity.setFindingStatus",
+          { projectId: "missing-project", findingId: "missing-finding", status: "open" },
+          /That finding no longer exists/,
+        );
+        await works(
+          "cyberSecurity.setFindingStatus",
+          { projectId: seed.projectId, findingId: "conformance-finding", status: "resolved" },
+          (value) => (value as { status: string }).status === "resolved",
+        );
+        await works(
+          "cyberSecurity.status",
+          { projectId: seed.projectId },
+          (value) =>
+            (value as { assessment: { verdict: string } | null }).assessment?.verdict === "pass",
+        );
         await probe("cyberSecurity.start", {
           projectId: "missing-project",
           modelSelection: MODEL_SELECTION,
         });
         // The folder lands in the isolated HOME.
         await probe("learning.prepare", {});
+        await probe("library.list", { kind: "image", search: "x", limit: 5 });
         await probe("server.refreshProviders", {});
-        const sessionId = "missing-debug-session";
-        await probe("editor.debug.action", { sessionId, action: "continue" });
-        await probe("editor.debug.poll", { sessionId, after: 0 });
+        const missing = { sessionId: "missing-debug-session" };
+        const noSession = /The debug session is not available to this connection/;
+        await rejects("editor.debug.action", { ...missing, action: "continue" }, noSession);
+        await rejects("editor.debug.poll", { ...missing, after: 0 }, noSession);
+        await debugProgram();
         await probe("editor.debug.start", {
           cwd,
           request: "launch",
@@ -2736,14 +2944,35 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         await probe("git.githubRepository", { cwd });
         const missingRepo = { cwd: path.join(home, "missing-repo"), reference: "1" };
         await probe("git.preparePullRequestThread", { ...missingRepo, mode: "local" });
-        await probe("git.pullRequestSnapshot", missingRepo);
-        await probe("git.resolvePullRequest", missingRepo);
-        await probe("git.pull", { cwd });
-        await probe("git.runStackedAction", {
-          cwd: path.join(home, "group-hub"),
-          actionId: "missing",
-          action: "commit",
-        });
+        // Where a shell can stand in for `gh`, compareForge also reads a pull request.
+        const noFolder = /Working directory not found/;
+        await rejects("git.pullRequestSnapshot", missingRepo, noFolder);
+        await rejects("git.resolvePullRequest", missingRepo, noFolder);
+        await rejects("git.pull", { cwd }, /Current branch has no upstream configured/);
+        const checkout = seedPullFixture(home);
+        await works(
+          "git.pull",
+          { cwd: checkout },
+          (value) =>
+            (value as { status: string }).status === "pulled" &&
+            fs.existsSync(path.join(checkout, "pulled.txt")),
+        );
+        const commit = { action: "commit", commitMessage: "Commit from the fixture" };
+        await rejects(
+          "git.runStackedAction",
+          { ...commit, cwd: path.join(home, "group-hub"), actionId: "no-repository" },
+          /^error: Git action failed/,
+        );
+        fs.writeFileSync(path.join(checkout, "a.txt"), "changed\n");
+        await works(
+          "git.runStackedAction",
+          { ...commit, cwd: checkout, actionId: "commit" },
+          () =>
+            spawnSync("git", ["log", "-1", "--format=%s"], {
+              cwd: checkout,
+              encoding: "utf8",
+            }).stdout.trim() === commit.commitMessage,
+        );
         await probe("git.handoffThread", {
           commandId: "fixture",
           threadId,
@@ -2779,8 +3008,14 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
             tap: { x: 1, y: 1 },
             typeText: { text: "test" },
           }))
-            await probe("device." + action, { udid, ...params });
-          await probe("device.detach", { threadId });
+            await rejects("device." + action, { udid, ...params }, NO_SIMULATOR!);
+          await rejects("device.detach", { threadId }, NO_SIMULATOR!);
+          for (const input of [{ includeScreenshot: true }, { includeText: true }])
+            await works(
+              "computer.getState",
+              { ...input, windowId: FAKE_WINDOW_ID },
+              (value) => (value as { windows: unknown[] }).windows.length === 1,
+            );
           // Only exercise input against the explicitly selected in-memory backend.
           if (env.SAINT_COMPUTER_BACKEND === "fake") {
             const point = { x: 1, y: 1 };
@@ -2865,6 +3100,7 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
       String(error).slice(0, 140),
     );
   } finally {
+    desktop.close();
     const exited =
       child.exitCode !== null
         ? Promise.resolve()
@@ -3016,6 +3252,10 @@ if (AS_JSON) {
   );
 }
 const failed = results.some(
-  (result) => result.outcome.kind === "mismatch" || result.outcome.kind === "timeout",
+  (result) =>
+    result.outcome.kind === "mismatch" ||
+    result.outcome.kind === "timeout" ||
+    (result.outcome.kind === "rpc-error" &&
+      !(process.platform === "darwin" && result.method.startsWith("device."))),
 );
 process.exit(failed ? 1 : 0);

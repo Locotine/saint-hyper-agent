@@ -21,9 +21,10 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
+
+use crate::rpc::projects_and_git::no_window_cmd;
 
 pub const SAINT_GITLAB_SHIM_URL_ENV: &str = "SAINT_GITLAB_SHIM_URL";
 pub const SAINT_GITLAB_SHIM_TOKEN_ENV: &str = "SAINT_GITLAB_SHIM_TOKEN";
@@ -248,7 +249,7 @@ impl GitLabAuthRuntime {
 
         tokio::spawn(async move {
             let nonce = random_hex(12);
-            let mut cmd = Command::new("sh");
+            let mut cmd = no_window_cmd("sh");
             cmd.arg("-c")
                 .arg(login_wrapper_script())
                 .stdin(Stdio::null())
@@ -1321,7 +1322,7 @@ exec "$_real" "$@"
 }
 
 async fn query_status_text(bin: &str, env_delta: &HashMap<String, String>) -> Option<String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = no_window_cmd(bin);
     cmd.arg("status")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1347,7 +1348,7 @@ async fn query_status_text(bin: &str, env_delta: &HashMap<String, String>) -> Op
 }
 
 async fn run_remote_logout(bin: &str, env_delta: &HashMap<String, String>) {
-    let mut cmd = Command::new("sh");
+    let mut cmd = no_window_cmd("sh");
     cmd.arg("-c")
         .arg(LOGOUT_WRAPPER_SCRIPT)
         .stdin(Stdio::null())

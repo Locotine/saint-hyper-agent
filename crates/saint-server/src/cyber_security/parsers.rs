@@ -43,7 +43,7 @@ fn line(value: &Value) -> Option<i64> {
     value.as_i64().filter(|line| *line >= 0)
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadId, TurnId, WS_STREAM_LIMITS } from "@saint/contracts";
+import { runIdleCacheReclaimers } from "./lib/rendererIdleCacheRegistry";
 import { useStore } from "./store";
 import {
   MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS,
@@ -8,6 +9,7 @@ import {
   resetRetainedThreadDetailSubscriptionsForTests,
   resolveThreadDetailSubscriptionLeaseIds,
   retainThreadDetailSubscription,
+  setRetainedThreadDetailByteBudgetForTests,
   setVisibleThreadDetailIds,
   shouldReconcileThreadDetailRetention,
   subscribeThreadDetailEvictions,
@@ -473,6 +475,70 @@ describe("threadDetailSubscriptionRetention", () => {
     expect(state.messageByThreadId?.[threadId]).toBeUndefined();
     expect(state.activityIdsByThreadId?.[threadId]).toBeUndefined();
     expect(state.activityByThreadId?.[threadId]).toBeUndefined();
+  });
+
+  const largeText = "x".repeat(4_000);
+  it.each([
+    [
+      "message segments",
+      (id: ThreadId) => ({
+        messageIdsByThreadId: { [id]: ["m"] },
+        messageByThreadId: {
+          [id]: { m: { id: "m", text: "", textSegments: [{ id: "s", text: largeText }] } },
+        },
+      }),
+    ],
+    [
+      "attachment previews",
+      (id: ThreadId) => ({
+        messageIdsByThreadId: { [id]: ["m"] },
+        messageByThreadId: {
+          [id]: { m: { id: "m", text: "", attachments: [{ id: "i", previewUrl: largeText }] } },
+        },
+      }),
+    ],
+    [
+      "turn diffs",
+      (id: ThreadId) => ({
+        turnDiffIdsByThreadId: { [id]: ["t"] },
+        turnDiffSummaryByThreadId: {
+          [id]: { t: { turnId: "t", files: Array.from({ length: 50 }, () => ({ path: "a" })) } },
+        },
+      }),
+    ],
+  ])("counts %s toward the byte budget", (_name, slices) => {
+    vi.useFakeTimers();
+    const threadId = ThreadId.makeUnsafe("thread-heavy");
+    registerIdleSidebarThread(threadId);
+    useStore.setState(slices(threadId) as never);
+    setRetainedThreadDetailByteBudgetForTests(4_000);
+    retainThreadDetailSubscription(threadId)();
+    vi.advanceTimersByTime(1_000);
+    expect(isThreadDetailRetained(threadId)).toBe(false);
+  });
+
+  it("frees idle threads over the budget on an idle pass, never one on screen", () => {
+    vi.useFakeTimers();
+    const hidden = ThreadId.makeUnsafe("thread-idle-pass");
+    const visible = ThreadId.makeUnsafe("thread-idle-pass-visible");
+    for (const id of [hidden, visible]) {
+      registerIdleSidebarThread(id);
+      retainThreadDetailSubscription(id)();
+    }
+    useStore.setState({
+      messageIdsByThreadId: { [hidden]: ["m"], [visible]: ["m"] },
+      messageByThreadId: {
+        [hidden]: { m: { id: "m", text: "hidden" } },
+        [visible]: { m: { id: "m", text: "visible" } },
+      },
+    } as never);
+    setVisibleThreadDetailIds([visible]);
+    vi.advanceTimersByTime(1_000);
+    expect(isThreadDetailRetained(hidden)).toBe(true);
+    setRetainedThreadDetailByteBudgetForTests(0);
+    runIdleCacheReclaimers({ force: true });
+    expect(isThreadDetailRetained(hidden)).toBe(false);
+    expect(isThreadDetailRetained(visible)).toBe(true);
   });
 
   it("reports retention ownership so lease owners can free detail nothing owns", () => {

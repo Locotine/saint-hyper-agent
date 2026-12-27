@@ -22,6 +22,8 @@ const harness = vi.hoisted(() => ({
   removeDeletedThreadFromClientState: vi.fn(),
   mutateAsync: vi.fn(),
   invalidateQueries: vi.fn(),
+  useQuery: vi.fn(),
+  readThreadShells: vi.fn(),
   confirm: vi.fn(async (_message: string) => true),
   deleteArchivedThreadsFromClient: vi.fn(async (_input: { threadIds: string[] }) => {}),
   dispatchCommand: vi.fn(async (_hostId: string, _command: Record<string, unknown>) => ({
@@ -30,7 +32,10 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: { worktrees: harness.worktrees }, isLoading: false, isError: false }),
+  useQuery: () => {
+    harness.useQuery();
+    return { data: { worktrees: harness.worktrees }, isLoading: false, isError: false };
+  },
   useMutation: () => ({ isPending: false, mutateAsync: harness.mutateAsync }),
   useQueryClient: () => ({ invalidateQueries: harness.invalidateQueries }),
 }));
@@ -45,7 +50,10 @@ vi.mock("~/lib/gitReactQuery", () => ({
 }));
 
 vi.mock("~/storeSelectors", () => ({
-  createThreadShellsSelector: () => (state: { threadShells: unknown }) => state.threadShells,
+  createThreadShellsSelector: () => (state: { threadShells: unknown }) => {
+    harness.readThreadShells();
+    return state.threadShells;
+  },
 }));
 
 function shellsFor(hostId: string) {
@@ -161,6 +169,33 @@ describe("ConversationStorageSettingsPanels", () => {
     harness.confirm.mockClear();
     harness.deleteArchivedThreadsFromClient.mockClear();
     harness.dispatchCommand.mockClear();
+    harness.useQuery.mockClear();
+    harness.readThreadShells.mockClear();
+  });
+
+  it("reads nothing while hidden and shows current data once opened", async () => {
+    const panels = (active: boolean) => (
+      <>
+        <WorktreesSettingsPanel active={active} />
+        <ArchivedSettingsPanel active={active} />
+      </>
+    );
+    const screen = await render(panels(false));
+    expect(harness.useQuery).not.toHaveBeenCalled();
+    expect(harness.readThreadShells).not.toHaveBeenCalled();
+
+    harness.threadShells = [
+      thread({
+        id: "linked",
+        title: "Archived while hidden",
+        worktreePath: "/repo/.worktrees/feature",
+        archivedAt: "2026-01-02T00:00:00.000Z",
+      }),
+    ];
+    await screen.rerender(panels(true));
+
+    await expect.element(screen.getByText("Archived while hidden").first()).toBeVisible();
+    expect(screen.getByText("Archived while hidden").elements()).toHaveLength(2);
   });
 
   it("uses one association rule for direct and associated worktree paths", async () => {

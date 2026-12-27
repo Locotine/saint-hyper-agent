@@ -30,7 +30,7 @@ pub(super) async fn call(
         "saint_tell" => send(state, caller, "TELL", args).await,
         "saint_claim" => send(state, caller, "CLAIM", args).await,
         "saint_reply" => reply(state, caller, args).await,
-        "saint_get" => get(state, args),
+        "saint_get" => get(state, caller, args),
         other => Err(format!("Unknown Saint tool \"{other}\".").into()),
     }
 }
@@ -121,7 +121,7 @@ fn line_range(from: Option<f64>, to: Option<f64>) -> (usize, usize) {
     (start as usize + 1, end.min(usize::MAX as f64) as usize)
 }
 
-fn get(state: &AppState, args: &Value) -> ToolResult {
+fn get(state: &AppState, caller: &GatewayCaller, args: &Value) -> ToolResult {
     let handle = required(args, "handle")?;
     if !is_ledger_handle(&handle) {
         return Err(format!("\"{handle}\" is not a Saint handle.").into());
@@ -133,6 +133,7 @@ fn get(state: &AppState, args: &Value) -> ToolResult {
         db.get_ledger_handle(&handle, range.map(|r| r.0), range.map(|r| r.1))
     })?
     .ok_or_else(|| ToolFailure::from(format!("Handle \"{handle}\" was not found.")))?;
+    state.shell_outputs.looked_up(&caller.thread_id, &handle);
     let mut out =
         json!({ "handle": record["handle"], "mime": record["mime"], "taint": record["taint"] });
     if record["taint"] == "untrusted" {
@@ -212,11 +213,11 @@ mod tests {
             "SAP works between steps of one flow; this thread is not a flow step."
         );
         assert_eq!(
-            text(get(&state, &json!({ "handle": "nope" }))),
+            text(get(&state, &me, &json!({ "handle": "nope" }))),
             "\"nope\" is not a Saint handle."
         );
         assert_eq!(
-            text(get(&state, &json!({ "handle": "ev:0123456789ab" }))),
+            text(get(&state, &me, &json!({ "handle": "ev:0123456789ab" }))),
             "Handle \"ev:0123456789ab\" was not found."
         );
         assert_eq!(line_range(Some(2.0), None).0, 2);

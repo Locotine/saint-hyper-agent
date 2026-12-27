@@ -30,17 +30,20 @@ const JSON_RPC_PARSE_ERROR: i64 = -32700;
 pub(crate) const JSON_RPC_INVALID_REQUEST: i64 = -32600;
 pub(crate) const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const JSON_RPC_INVALID_PARAMS: i64 = -32602;
-/// TypeScript `AGENT_GATEWAY_INSTRUCTIONS`.
+/// TypeScript `AGENT_GATEWAY_INSTRUCTIONS`, shortened: the policy holds the rules.
 const MCP_INSTRUCTIONS: &str =
-    "Saint tools are thread-scoped. Use browser_* only for Saint's shared in-app browser runtime; follow the provider-delivered <saint_host_context> for full policy.";
+    "Saint tools are thread-scoped; the host's Saint harness policy has the full rules. Use browser_* only for Saint's in-app browser.";
 
-/// The file rule also stands here, where some models heed it more than in the system prompt.
+/// Some models heed the server's instructions more than the policy, so the one file rule they
+/// break stands here too, in short.
+const MCP_FILE_REMINDER: &str =
+    "Workspace files: use saint_code_search, saint_code_read, saint_patch_*, saint_write_file, and saint_run_check instead of your built-in tools and shell, from the first call.";
+
 fn instructions(writable: bool) -> String {
     if !writable {
         return MCP_INSTRUCTIONS.to_string();
     }
-    let rule = crate::harness_policy::WORKSPACE_FILE_RULE;
-    format!("{MCP_INSTRUCTIONS}\n{rule}")
+    format!("{MCP_INSTRUCTIONS}\n{MCP_FILE_REMINDER}")
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

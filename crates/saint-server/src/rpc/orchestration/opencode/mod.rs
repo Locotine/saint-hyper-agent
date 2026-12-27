@@ -26,12 +26,17 @@ use std::{
 use base64::Engine;
 use saint_providers::process_tree::Members;
 use serde_json::{json, Value};
-use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::Instant,
+};
 
 use super::{
     acp::{Outcome, Output},
     claude_requests::Answer,
     emit_activity, emit_tasks, emit_tool_row,
+    turn_tasks::{TaskCommand, TaskRequest},
     user_requests::{Answered, Asker, UserRequests},
 };
 use crate::{codex_notices, provider_requests::SaintTools, AppState};
@@ -106,6 +111,37 @@ impl Account {
         let variables = variables.map(|(name, value)| (name.to_string(), value));
         account.environment.extend(variables);
         Ok(account)
+    }
+
+    /// Runs `model` with the chosen context window. OpenCode takes a model's limits only as a
+    /// whole and only when its server starts, so the others come from what it said before.
+    pub async fn limit_window(
+        &mut self,
+        state: &Arc<AppState>,
+        instance_id: &str,
+        cwd: &Path,
+        model: &str,
+        window: &str,
+    ) {
+        let Some(tokens) = saint_providers::context_window::tokens(window) else {
+            return;
+        };
+        if self.external.is_some() {
+            return;
+        }
+        let limits = match discovery::offers(state, instance_id, cwd, false).await {
+            Ok((offers, _)) => offers["limits"][model].clone(),
+            Err(error) => {
+                tracing::warn!(%error, "{NAME} did not say its limits, so its usual window stays");
+                return;
+            }
+        };
+        const CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
+        let own = self.environment.iter().rev().find(|(name, _)| name == CONFIG);
+        let own = own.map(|(_, value)| value.clone()).or_else(|| std::env::var(CONFIG).ok());
+        if let Some(config) = rules::with_window(own.as_deref(), model, &limits, tokens) {
+            self.environment.push((CONFIG.to_string(), config));
+        }
     }
 
     /// The address and password of a server that Saint does not start.
@@ -952,8 +988,29 @@ impl<'a> Session<'a> {
         Ok(works)
     }
 
+    /// Stops one subagent, the only task command OpenCode has.
+    async fn control(&mut self, request: TaskRequest) {
+        let answer = match request.command {
+            TaskCommand::StopAgent(session) if self.children.contains(&session) => {
+                self.subagents.stop(&session, true);
+                let stopped = self.server.abort(&session).await;
+                if stopped.is_err() {
+                    self.subagents.stop(&session, false);
+                }
+                stopped.map(|()| Value::Null).map_err(|refused| refused.message)
+            }
+            TaskCommand::StopAgent(_) => Err("OpenCode does not know this subagent.".into()),
+            _ => Err("Provider 'opencode' does not support this for a provider task.".into()),
+        };
+        let _ = request.reply.send(answer);
+    }
+
     /// Follows the session until it is done.
-    async fn follow(&mut self, mut events: Events) -> Result<(), Stop> {
+    async fn follow(
+        &mut self,
+        mut events: Events,
+        tasks: &mut mpsc::UnboundedReceiver<TaskRequest>,
+    ) -> Result<(), Stop> {
         let mut look_at = Instant::now() + CHECK_AFTER;
         let mut unanswered = 0;
         loop {
@@ -965,6 +1022,7 @@ impl<'a> Session<'a> {
                     look_at = Instant::now() + CHECK_AFTER;
                 }
                 refused = refusal(&mut self.command) => return Err(refused.into()),
+                Some(request) = tasks.recv() => self.control(request).await,
                 event = events.next() => match event {
                     Some(event) => {
                         if event["type"] == "server.heartbeat" {
@@ -1049,6 +1107,7 @@ impl<'a> Session<'a> {
 pub(crate) async fn run_turn(
     turn: &OpenCodeTurn<'_>,
     cancel: &mut oneshot::Receiver<()>,
+    tasks: &mut mpsc::UnboundedReceiver<TaskRequest>,
     out: Output<'_>,
 ) -> (Outcome, Option<f64>) {
     let directory = turn.cwd.filter(|cwd| Path::new(cwd).is_dir());
@@ -1108,7 +1167,7 @@ pub(crate) async fn run_turn(
     };
     let worked = async {
         let events = session.start().await?;
-        session.follow(events).await
+        session.follow(events, tasks).await
     };
     let ended = tokio::select! {
         biased;

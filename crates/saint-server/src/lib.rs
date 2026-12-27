@@ -35,6 +35,7 @@ pub mod http_native;
 pub mod keybindings;
 pub mod idle_exit;
 mod keep_awake;
+mod file_library;
 mod learning;
 pub mod orchestration_routes;
 pub mod path_env;
@@ -55,6 +56,7 @@ mod github;
 pub mod economy;
 mod mcp_hub;
 mod path_lock;
+mod claude_model_catalog;
 mod claude_monitor;
 mod claude_notices;
 mod claude_workflows;
@@ -205,7 +207,10 @@ pub struct AppState {
     pub keybindings: Arc<keybindings::KeybindingsRuntime>,
     pub gitlab_auth: Arc<gitlab_auth::GitLabAuthRuntime>,
     pub provider_usage: Arc<provider_usage::ProviderUsageRuntime>,
+    pub claude_model_catalog: Arc<claude_model_catalog::ClaudeModelCatalog>,
     pub(crate) digest_refreshes: Arc<project_agent::DigestRefreshes>,
+    pub(crate) hub_quota: Arc<agent_gateway::HubQuota>,
+    pub(crate) shell_outputs: Arc<rpc::orchestration::ShellOutputs>,
     pub(crate) digest_schedule: Arc<std::sync::Mutex<project_agent::DigestSchedule>>,
     pub library_locks: Arc<project_agent_library::LibraryLocks>,
     pub active_ws_connections: Arc<std::sync::atomic::AtomicUsize>,
@@ -421,7 +426,10 @@ impl AppState {
             keybindings,
             gitlab_auth: Arc::new(gitlab_auth::GitLabAuthRuntime::default()),
             provider_usage: Arc::new(provider_usage::ProviderUsageRuntime::new()),
+            claude_model_catalog: Default::default(),
             digest_refreshes: Default::default(),
+            hub_quota: Default::default(),
+            shell_outputs: Default::default(),
             digest_schedule: Default::default(),
             turn_checkouts: Default::default(),
             held_turns: Default::default(),

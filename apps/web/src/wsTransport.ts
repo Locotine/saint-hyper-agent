@@ -2463,7 +2463,9 @@ export class WsTransport {
       channel,
       data,
     } as WsPush;
-    this.latestPushByChannel.set(channel, message);
+    // Only the server.* channels carry current state that a late reader asks for; the latest push
+    // of a stream channel can hold a whole thread snapshot.
+    if (channel.startsWith("server.")) this.latestPushByChannel.set(channel, message);
     const listeners = this.listeners.get(channel);
     if (!listeners) return;
     for (const listener of listeners) {

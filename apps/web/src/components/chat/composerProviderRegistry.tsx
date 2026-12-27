@@ -5,12 +5,14 @@
 
 import {
   AUTO_EFFORT_VALUE,
+  type ModelCapabilities,
   type ModelSlug,
   type ProviderKind,
   type ProviderModelDescriptor,
   type ProviderModelOptions,
 } from "@saint/contracts";
 import {
+  getDefaultContextWindow,
   getDefaultEffort,
   hasEffortLevel,
   isClaudeUltrathinkPrompt,
@@ -40,6 +42,19 @@ export type ComposerProviderState = {
   composerSurfaceClassName?: string;
   modelPickerIconClassName?: string;
 };
+
+/** The chosen window, unless it is the model's own or was kept from a model with other sizes. */
+function contextWindowForDispatch(
+  caps: ModelCapabilities,
+  selected: string | null | undefined,
+): { contextWindow?: string } {
+  const contextWindow = trimOrNull(selected);
+  const known = caps.contextWindowOptions;
+  const fits = known.length === 0 || known.some((option) => option.value === contextWindow);
+  return contextWindow && fits && contextWindow !== getDefaultContextWindow(caps)
+    ? { contextWindow }
+    : {};
+}
 
 export function getComposerProviderState(input: ComposerProviderStateInput): ComposerProviderState {
   const { provider, model, runtimeModel, prompt, modelOptions } = input;
@@ -72,6 +87,7 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
         ...(fastModeEnabled || providerOptions?.fastMode === false
           ? { fastMode: fastModeEnabled }
           : {}),
+        ...contextWindowForDispatch(caps, providerOptions?.contextWindow),
       };
       normalizedOptions = Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
       break;
@@ -101,6 +117,7 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
         const nextOptions = {
           ...(reasoningVariant ? { variant: reasoningVariant } : {}),
           ...(agent ? { agent } : {}),
+          ...contextWindowForDispatch(caps, providerOptions?.contextWindow),
         };
         normalizedOptions = Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
         break;

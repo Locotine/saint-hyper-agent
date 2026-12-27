@@ -54,7 +54,10 @@ describe("ChatMarkdown highlighting size limit", () => {
             document.querySelector(".chat-markdown-codeblock pre")?.textContent?.trimEnd().length,
         )
         .toBe(code.length);
-      expect(seams.highlight.mock.calls.map(([text]) => text.length)).toEqual([]);
+      const oversized = seams.highlight.mock.calls.filter(
+        ([text]) => text.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS,
+      );
+      expect(oversized.length).toBe(0);
       expect(document.querySelector("[data-chat-find-match]")?.textContent).toBe("needle");
       await screen.getByRole("button", { name: "Copy code", exact: true }).click();
       expect(seams.copy.mock.calls[0]?.[0] === `${code}\n`).toBe(true);

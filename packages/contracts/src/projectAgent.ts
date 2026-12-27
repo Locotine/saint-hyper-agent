@@ -47,6 +47,8 @@ export const ProjectAgentLimits = Schema.Struct({
   maxWorkerCreationsPerGoal: PositiveInt,
   maxAutomaticContinuationsPerGoal: PositiveInt,
   maxRepairRoundsPerTask: PositiveInt,
+  /** Queued work waits once its account has used this much of a quota window; absent = never. */
+  pauseAtUsagePercent: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(100))),
 });
 export type ProjectAgentLimits = typeof ProjectAgentLimits.Type;
 

@@ -102,7 +102,8 @@ const snapshots = (
     archive,
     execFileSync("git", ["archive", commit, ...exportedPaths], { maxBuffer: 64 * 1024 * 1024 }),
   );
-  execFileSync("tar", ["-xf", archive, "-C", checkout]);
+  // GNU tar, which Git for Windows puts on PATH, reads `C:` in a path as a remote host.
+  execFileSync("tar", ["-xf", "../checkout.tar"], { cwd: checkout });
   const release = JSON.parse(readFileSync(join(checkout, releasePath), "utf8"));
   for (const key of ["source", "version", "nativeRevision", "rustVersion"])
     assert.equal(release[key], candidateRelease[key], `A/B builds must share ${key}.`);

@@ -19,6 +19,8 @@ corrections; missing or zeroed error results retain the observed estimate.
 | SDK `result.modelUsage`               | Cumulative query-pipeline usage, including subagents and compaction |
 | Projected `turn.completed.modelUsage` | Difference from the preceding native result                         |
 | Projected `mainLoopCacheReadTokens`   | Part of `mainLoopTokens` read from the prompt cache                 |
+| Projected `totalCostUsd`              | Cost of this turn, subagents included, as Claude reports it         |
+| Projected `mainLoopCostUsd`           | Estimate of the main chat's part of `totalCostUsd`                  |
 
 `result.modelUsage` is not reset by a new process. When Claude Code resumes a
 session, it restores the totals it saved for that session, so the first result
@@ -69,6 +71,18 @@ followed. `source_turn_id` is not used; it can name the child's own turn.
 The Inbox labels the remainder after recorded cache reads as “other”, not “new”:
 providers and deleted-thread archives without a cache breakdown can include
 unclassified cache reads. The total remains unchanged.
+
+## The cost under an answer
+
+The number beside the time of a turn's final answer is `totalCostUsd` plus what the suggested next
+message cost (activity `turn.suggestion-cost`). Its tooltip splits it. Claude prices the whole turn,
+so the split between the main chat and its subagents is an estimate: the main model's price, shared by
+the main loop's weighted tokens (cache read 0.1, cache write 1.25, output 5, relative to input).
+
+- The first turn after a resume has no price (see above) and shows the main chat's tokens instead.
+- OpenCode reports the price of its main session; work of its subagents is not in it.
+- Codex and Antigravity report no price. Codex turns show `turnTokens`, which Saint sums from the
+  thread's running total; Antigravity shows nothing.
 
 ## Historical limits
 

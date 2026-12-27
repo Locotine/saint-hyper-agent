@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::flow_gate::{gate_command, kill_gate_tree};
+use crate::rpc::git_actions::new_worktree::{self, NewWorktree};
 use crate::AppState;
 
 /// TypeScript `WORKTREE_SETUP_TIMEOUT_MS`.
@@ -129,18 +130,16 @@ pub(super) async fn resolve(
     let root = project_root.to_path_buf();
     let (wt, br) = (path.clone(), branch.clone());
     let created = tokio::task::spawn_blocking(move || {
-        let src = root.to_string_lossy().into_owned();
-        let commit = super::super::projects_and_git::create_detached_worktree_sync(
-            &root,
-            &wt,
-            "HEAD",
-            Some(&br),
-            Some(&src),
-            false,
-            &env,
-        )?;
-        super::super::projects_and_git::copy_working_tree_changes(&root, Path::new(&wt));
-        Ok::<_, String>(commit)
+        let new = NewWorktree {
+            root: &root,
+            path: Path::new(&wt),
+            target_ref: "HEAD",
+            new_branch: Some(&br),
+            copy_changes_from: Some(&root),
+            start_from_upstream: false,
+            env: &env,
+        };
+        new_worktree::create(&new, || {})
     })
     .await
     .map_err(|err| err.to_string())

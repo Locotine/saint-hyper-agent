@@ -36,7 +36,7 @@
             },
             "options": {
               "type": "object",
-              "description": "Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true."
+              "description": "Options of this model: keys and values that saint_capabilities lists in providers[].models[].options, with the value's own type, or a key in customOptions with your own string."
             }
           },
           "required": ["provider", "model"],
@@ -326,7 +326,7 @@
             },
             "options": {
               "type": "object",
-              "description": "Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true."
+              "description": "Options of this model: keys and values that saint_capabilities lists in providers[].models[].options, with the value's own type, or a key in customOptions with your own string."
             }
           },
           "required": ["provider", "model"],

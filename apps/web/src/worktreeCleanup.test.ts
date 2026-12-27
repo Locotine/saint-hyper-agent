@@ -5,6 +5,7 @@ import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./t
 import {
   formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
+  indexThreadsByWorktree,
   isThreadAssociatedWithWorktree,
 } from "./worktreeCleanup";
 
@@ -33,6 +34,19 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
     ...overrides,
   };
 }
+
+describe("indexThreadsByWorktree", () => {
+  it("lists a thread once under each worktree it records", () => {
+    const both = { worktreePath: " /w/a ", associatedWorktreePath: "/w/b" };
+    const same = { worktreePath: "/w/a", associatedWorktreePath: "/w/a" };
+    const none = { worktreePath: "  ", associatedWorktreePath: null };
+
+    expect([...indexThreadsByWorktree([both, same, none])]).toEqual([
+      ["/w/a", [both, same]],
+      ["/w/b", [both]],
+    ]);
+  });
+});
 
 describe("getOrphanedWorktreePathForThread", () => {
   it("returns null when the target thread does not exist", () => {

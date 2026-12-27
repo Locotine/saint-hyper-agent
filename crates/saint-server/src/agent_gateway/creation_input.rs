@@ -339,7 +339,10 @@ fn option_fields(provider: &str) -> &'static [(&'static str, OptionKind)] {
                 "antigravity",
                 vec![("reasoningEffort", Text), ("fastMode", Bool)],
             ),
-            ("opencode", vec![("variant", Text), ("agent", Text)]),
+            (
+                "opencode",
+                vec![("variant", Text), ("agent", Text), ("contextWindow", Text)],
+            ),
         ]
     });
     table

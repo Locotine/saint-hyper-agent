@@ -727,14 +727,14 @@ describe("composerDraftStore sticky composer settings", () => {
     expect(useComposerDraftStore.getState().stickyActiveProvider).toBe("codex");
   });
 
-  it("does not carry a Codex context window over to new threads", () => {
+  it("carries a Codex context window over to new threads", () => {
     useComposerDraftStore
       .getState()
       .setStickyModelSelection(
         modelSelection("codex", "gpt-5.6", { reasoningEffort: "high", contextWindow: "872k" }),
       );
     expect(useComposerDraftStore.getState().stickyModelSelectionByProvider.codex).toEqual(
-      modelSelection("codex", "gpt-5.6", { reasoningEffort: "high" }),
+      modelSelection("codex", "gpt-5.6", { reasoningEffort: "high", contextWindow: "872k" }),
     );
   });
 
@@ -956,7 +956,7 @@ describe("composerDraftStore sticky composer settings", () => {
     ).toEqual(stickySelection);
   });
 
-  it("drops sticky Claude options entirely when only the context window was set", () => {
+  it("remembers a Claude context window under its current field name", () => {
     const store = useComposerDraftStore.getState();
 
     store.setStickyModelSelection(
@@ -964,11 +964,11 @@ describe("composerDraftStore sticky composer settings", () => {
     );
 
     expect(useComposerDraftStore.getState().stickyModelSelectionByProvider.claudeAgent).toEqual(
-      modelSelection("claudeAgent", "claude-opus-4-6"),
+      modelSelection("claudeAgent", "claude-opus-4-6", { autoCompactWindow: "1m" }),
     );
   });
 
-  it("keeps the Claude auto-compact budget thread-local", () => {
+  it("starts new chats with the context window chosen last", () => {
     const store = useComposerDraftStore.getState();
     const threadId = ThreadId.makeUnsafe("thread-sticky-auto-compact-window");
 
@@ -983,12 +983,34 @@ describe("composerDraftStore sticky composer settings", () => {
       useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)]
         ?.modelSelectionByProvider.claudeAgent?.options,
     ).toEqual({ effort: "xhigh", autoCompactWindow: "1m" });
-    expect(useComposerDraftStore.getState().stickyModelSelectionByProvider.claudeAgent).toEqual(
-      modelSelection("claudeAgent", "claude-opus-4-7", { effort: "xhigh" }),
+
+    const nextThread = scopeLocalThread(ThreadId.makeUnsafe("thread-after-window-choice"));
+    const selectionOfNextChat = () =>
+      useComposerDraftStore.getState().draftsByThreadId[nextThread]?.modelSelectionByProvider
+        .claudeAgent;
+    store.applyStickyState(nextThread);
+    expect(selectionOfNextChat()?.options).toEqual({ effort: "xhigh", autoCompactWindow: "1m" });
+
+    // Settings pin a model and effort, but no window.
+    store.applyStickyState(
+      nextThread,
+      modelSelection("claudeAgent", "claude-opus-4-7", { effort: "low" }),
     );
+    expect(selectionOfNextChat()?.options).toEqual({ effort: "low", autoCompactWindow: "1m" });
   });
 
-  it("does not persist Claude context window changes through sticky provider options", () => {
+  it("does not carry a context window over to another pinned model", () => {
+    const store = useComposerDraftStore.getState();
+    const threadId = scopeLocalThread(ThreadId.makeUnsafe("thread-pinned-other-model"));
+    store.setStickyModelSelection(modelSelection("codex", "gpt-6-luna", { contextWindow: "872k" }));
+    const pinned = modelSelection("codex", "gpt-5.4", { reasoningEffort: "high" });
+    store.applyStickyState(threadId, pinned);
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[threadId]?.modelSelectionByProvider.codex,
+    ).toEqual(pinned);
+  });
+
+  it("persists Claude context window changes through sticky provider options", () => {
     const store = useComposerDraftStore.getState();
     const threadId = ThreadId.makeUnsafe("thread-sticky-context-window");
 
@@ -1008,13 +1030,15 @@ describe("composerDraftStore sticky composer settings", () => {
       effort: "xhigh",
       autoCompactWindow: "1m",
     });
-    // The sticky snapshot only carries options that are safe to inherit.
     expect(state.stickyModelSelectionByProvider.claudeAgent).toEqual(
-      modelSelection("claudeAgent", "claude-opus-4-7", { effort: "xhigh" }),
+      modelSelection("claudeAgent", "claude-opus-4-7", {
+        effort: "xhigh",
+        autoCompactWindow: "1m",
+      }),
     );
   });
 
-  it("sanitizes a persisted sticky Claude context window during hydration", () => {
+  it("keeps a persisted sticky Claude context window during hydration", () => {
     const persistApi = useComposerDraftStore.persist as unknown as {
       getOptions: () => {
         merge: (persistedState: unknown, currentState: unknown) => unknown;
@@ -1039,7 +1063,10 @@ describe("composerDraftStore sticky composer settings", () => {
     };
 
     expect(merged.stickyModelSelectionByProvider.claudeAgent).toEqual(
-      modelSelection("claudeAgent", "claude-opus-4-6", { effort: "max" }),
+      modelSelection("claudeAgent", "claude-opus-4-6", {
+        effort: "max",
+        autoCompactWindow: "1m",
+      }),
     );
   });
 });

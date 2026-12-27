@@ -270,12 +270,11 @@ fn settle_stuck(
     let mut stuck = HashSet::new();
     for thread in running {
         let id = &thread.thread_id;
-        if state.turn_runtime.is_occupied(id) {
-            continue;
-        }
         let row = lock().get_thread_shell_json(id)?.unwrap_or_default();
-        // A subagent works within the turn of its parent, which ends it.
-        if !row["parentThreadId"].is_null() {
+        // A subagent works for its parent, which ends it.
+        let worker = row["parentThreadId"].as_str().unwrap_or(id);
+        let runtime = &state.turn_runtime;
+        if runtime.is_occupied(worker) || runtime.works_in_background(worker) {
             continue;
         }
         if !suspects.contains(id) {
@@ -534,6 +533,38 @@ mod tests {
         assert_eq!(shell["session"]["status"], "error");
         assert_eq!(shell["session"]["lastError"], "quota");
         assert!(shell["session"]["activeTurnId"].is_null());
+    }
+
+    /// A subagent at work, whose thread id is returned.
+    fn subagent(f: &Fixture) -> String {
+        let mut agents = super::super::native_subagents::NativeSubagentMaterializer::new(THREAD, "turn-2");
+        let child = agents.ensure_child(&f.state, "kid", None, None).unwrap();
+        agents.begin(&f.state, "kid", "turn-2");
+        assert_eq!(f.state_of(&child), "running/running");
+        child
+    }
+
+    #[tokio::test]
+    async fn a_subagent_runs_as_long_as_its_parent_does() {
+        let f = seeded("running", "running");
+        let child = subagent(&f);
+        assert!(f.state.turn_runtime.occupy(THREAD, "turn-2"));
+        let all = HashSet::from([child.clone()]);
+        assert!(settle_stuck(&f.state, &all).unwrap().is_empty());
+        assert_eq!(f.state_of(&child), "running/running");
+        f.state.turn_runtime.release(THREAD, "turn-2");
+        let suspects = settle_stuck(&f.state, &HashSet::new()).unwrap();
+        assert!(suspects.contains(&child));
+        settle_stuck(&f.state, &suspects).unwrap();
+        assert_eq!(f.state_of(&child), "interrupted/interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_subagent_of_the_previous_process_no_longer_runs() {
+        let f = seeded("running", "running");
+        let child = subagent(&f);
+        settle_previous_process(&f.state).unwrap();
+        assert_eq!(f.state_of(&child), "interrupted/interrupted");
     }
 
     #[tokio::test]

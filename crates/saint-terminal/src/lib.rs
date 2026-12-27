@@ -44,7 +44,8 @@ const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum TerminalError {
-    #[error("Unknown terminal thread: {0}, terminal: {1}")]
+    // The app opens the terminal again when it reads "not running" (`openPathInThreadTerminal.ts`).
+    #[error("Terminal is not running for thread: {0}, terminal: {1}")]
     Unknown(String, String),
     #[error("The terminal is busy. Stop its command before running this action.")]
     Busy,
@@ -2001,7 +2002,7 @@ mod tests {
             let refused = mgr.write_with_options("t", "default", "x", true);
             assert!(matches!(refused, Err(TerminalError::Busy)));
             let missing = mgr.write("t", "other", "x").unwrap_err().to_string();
-            assert_eq!(missing, "Unknown terminal thread: t, terminal: other");
+            assert_eq!(missing, "Terminal is not running for thread: t, terminal: other");
             mgr.close_all();
 
             let mut events = mgr.subscribe();

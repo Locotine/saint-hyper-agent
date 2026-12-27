@@ -109,6 +109,10 @@ re!(
     r"(?i)(?-u:\b)(error|failed|failure|exception|panic|panicked|assertionerror|typeerror|syntaxerror|referenceerror|enoent|eaddrinuse)(?-u:\b)"
 );
 
+pub(crate) fn is_error_line(line: &str) -> bool {
+    generic_error_re().is_match(line)
+}
+
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
@@ -730,7 +734,7 @@ fn filter_generic(clean: &str, ok: bool, max_failures: usize, max_detail: usize)
     let mut all = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (i, line) in lines.iter().enumerate() {
-        if !generic_error_re().is_match(line) {
+        if !is_error_line(line) {
             continue;
         }
         let title = clip(line.trim());
@@ -741,7 +745,7 @@ fn filter_generic(clean: &str, ok: bool, max_failures: usize, max_detail: usize)
         let mut k = 1;
         while k <= max_detail.min(3) && i + k < lines.len() {
             let ctx = lines[i + k].trim();
-            if generic_error_re().is_match(ctx) {
+            if is_error_line(ctx) {
                 break;
             }
             detail.push(clip(ctx));

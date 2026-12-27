@@ -26,7 +26,7 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(Mutex::default)
 }
 
-/// `{ models, agents, commands }` of an account, and whether they were known already. One
+/// `{ models, limits, cheapest, agents, commands }` of an account, and whether they were known already. One
 /// server runs at a time, so callers that come together share its answer.
 pub(crate) async fn offers(
     state: &Arc<AppState>,
@@ -71,8 +71,15 @@ async fn ask(state: &AppState, account: &Account, cwd: &Path) -> Result<Value, S
     server.stop().await;
     let read = |answer: Result<Value, super::Refused>| answer.map_err(|refused| refused.message);
     loaded.map_err(|refused| refused.message)?;
+    let providers = read(providers)?;
+    let mut models = models(&providers);
+    if account.external.is_none() {
+        models.iter_mut().for_each(add_smaller_windows);
+    }
     Ok(json!({
-        "models": models(&read(providers)?),
+        "models": models,
+        "limits": limits(&providers),
+        "cheapest": cheapest(&providers),
         "agents": self::agents(&read(agents)?),
         "commands": self::commands(&read(commands)?),
     }))
@@ -95,6 +102,59 @@ fn models(configured: &Value) -> Vec<Value> {
     });
     let keys = ["upstreamProviderName", "name", "slug"];
     sorted(models.collect(), &keys)
+}
+
+/// For each model with a price, the cheapest one of the same upstream provider. Models without a
+/// price are left out: it is unknown, or they are free and may keep what they are sent.
+fn cheapest(configured: &Value) -> Value {
+    let mut found = Map::new();
+    for provider in configured["providers"].as_array().into_iter().flatten() {
+        let Some(provider_id) = text(&provider["id"]) else {
+            continue;
+        };
+        let models = provider["models"].as_object().into_iter().flatten();
+        let priced = models.filter_map(|(id, model)| {
+            let price = |key: &str| model["cost"][key].as_f64().filter(|price| *price > 0.0);
+            let price = (price("input")?, price("output")?);
+            Some((format!("{provider_id}/{id}"), model, price))
+        });
+        let priced: Vec<_> = priced.collect();
+        // A question is mostly input.
+        let cheapest = priced
+            .iter()
+            .filter(|(_, model, _)| {
+                model["status"] != "deprecated" && model["capabilities"]["output"]["text"] != false
+            })
+            .min_by(|(_, _, a), (_, _, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        if let Some((cheapest, _, _)) = cheapest {
+            found.extend(priced.iter().map(|(slug, _, _)| (slug.clone(), json!(cheapest))));
+        }
+    }
+    Value::Object(found)
+}
+
+/// The token limits of each model, as OpenCode's config takes them.
+fn limits(configured: &Value) -> Value {
+    let mut found = Map::new();
+    for provider in configured["providers"].as_array().into_iter().flatten() {
+        let Some(provider_id) = text(&provider["id"]) else {
+            continue;
+        };
+        for (id, model) in provider["models"].as_object().into_iter().flatten() {
+            if model["limit"]["context"].as_u64().is_some_and(|limit| limit > 0) {
+                found.insert(format!("{provider_id}/{id}"), model["limit"].clone());
+            }
+        }
+    }
+    Value::Object(found)
+}
+
+/// A server that Saint starts can run a model with less context than it has.
+fn add_smaller_windows(row: &mut Value) {
+    let window = row["defaultContextWindow"].as_str();
+    if let Some(window) = window.and_then(saint_providers::context_window::tokens) {
+        crate::rpc::server_and_provider::add_window_options(row, window, window);
+    }
 }
 
 fn model(provider: &Value, id: &str, model: &Value) -> Option<Value> {
@@ -264,6 +324,25 @@ fn commands(listed: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cheapest_model_is_of_the_same_provider() {
+        let priced = |input: f64, output: f64| json!({ "cost": { "input": input, "output": output } });
+        let mut old = priced(0.1, 0.1);
+        old["status"] = json!("deprecated");
+        let found = cheapest(&json!({ "providers": [
+            { "id": "a", "models": {
+                "big": priced(5.0, 20.0), "small": priced(1.0, 4.0), "same": priced(1.0, 5.0),
+                "free": priced(0.0, 0.0), "unknown": {}, "old": old,
+            } },
+            { "id": "b", "models": { "only": priced(0.5, 1.0) } },
+        ] }));
+        let expected = json!({
+            "a/big": "a/small", "a/small": "a/small", "a/same": "a/small", "a/old": "a/small",
+            "b/only": "b/only",
+        });
+        assert_eq!(found, expected);
+    }
 
     #[test]
     fn models_say_what_can_be_chosen() {

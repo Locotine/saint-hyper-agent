@@ -1,6 +1,7 @@
 //! Thread read tools (TypeScript `agentGateway/threadReadTools.ts` and `threadSummary.ts`): an
 //! agent learns who it is, which projects exist, and which threads match a filter.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -8,9 +9,11 @@ use serde_json::{json, Value};
 use super::automation_tools::db_read;
 use super::tool_input::{read_bool, read_number, read_string};
 use super::{GatewayCaller, GatewayTool, ToolFailure};
+use crate::provider_instances::PROVIDER_KINDS;
 use crate::AppState;
 
 const DEFINITIONS: &str = include_str!("thread_read_tools.json");
+const LIST_PROJECTS_LIMIT: usize = 20;
 const LIST_THREADS_DEFAULT_LIMIT: f64 = 50.0;
 const LIST_THREADS_MAX_LIMIT: f64 = 200.0;
 const READ_THREAD_DEFAULT_MESSAGE_LIMIT: f64 = 20.0;
@@ -37,8 +40,8 @@ pub(super) async fn call(
 ) -> ToolResult {
     match name {
         "saint_context" => context(state, caller),
-        "saint_capabilities" => capabilities(state, caller).await,
-        "saint_list_projects" => list_projects(state),
+        "saint_capabilities" => capabilities(state, caller, args).await,
+        "saint_list_projects" => list_projects(state, caller, args),
         "saint_list_threads" => list_threads(state, caller, args),
         "saint_read_thread" => read_thread(state, args),
         "saint_wait_for_threads" => wait_for_threads(state, caller, args).await,
@@ -163,15 +166,40 @@ pub(super) fn snapshot(state: &AppState) -> Result<Value, ToolFailure> {
         .map_err(|error| ToolFailure::Text(error.message))
 }
 
-/// TypeScript `saint_capabilities`: every provider's live catalog with target construction
-/// guidance, read in the caller's workspace.
-async fn capabilities(state: &Arc<AppState>, caller: &GatewayCaller) -> ToolResult {
+/// `saint_capabilities`: the targets a thread can be created on, read in the caller's workspace.
+/// All providers come as a summary; one provider by name comes with its live catalog and target
+/// construction guidance, as TypeScript gave for every provider at once.
+async fn capabilities(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let provider = read_string(args, "provider", false)?;
+    if provider.as_deref().is_some_and(|p| !PROVIDER_KINDS.contains(&p)) {
+        return Err(format!(
+            "Argument \"provider\" must be one of: {}.",
+            PROVIDER_KINDS.join(", ")
+        )
+        .into());
+    }
     let shell = super::require_thread_shell(state, &caller.thread_id)?;
     let project_id = shell["projectId"].as_str().unwrap_or_default();
     let project = super::visible_project(state, project_id)?
         .ok_or_else(|| ToolFailure::from(format!("Project \"{project_id}\" was not found.")))?;
     let cwd = project["workspaceRoot"].as_str();
-    let catalogs = super::target::load_provider_catalogs(state, cwd).await;
+    let limits = json!({
+        "maxThreadsPerOperation": MAX_THREADS_PER_OPERATION,
+        "maxWaitMs": MAX_WAIT_MS,
+        "oneCreationPlanPerActiveTurn": true,
+    });
+    let Some(provider) = provider else {
+        let catalogs = super::target::load_provider_catalogs(state, cwd).await;
+        return Ok(json!({
+            "providers": catalogs.iter().map(super::target::target_summary).collect::<Vec<_>>(),
+            "limits": limits,
+            "next": "A target is {provider, model: slug, options}. Pick options from that model's own list and keep each value's type. Pass provider for one provider's full catalog.",
+        }));
+    };
+    let availabilities = super::target::load_provider_availabilities(state).await;
+    let availability = availabilities.get(provider.as_str());
+    let catalogs =
+        [super::target::load_provider_catalog(state, &provider, availability, None, cwd).await];
     let mut construction = serde_json::Map::new();
     for catalog in &catalogs {
         construction.insert(
@@ -182,31 +210,68 @@ async fn capabilities(state: &Arc<AppState>, caller: &GatewayCaller) -> ToolResu
     Ok(json!({
         "targetConstruction": construction,
         "providers": catalogs.iter().map(super::target::ProviderCatalog::to_json).collect::<Vec<_>>(),
-        "limits": {
-            "maxThreadsPerOperation": MAX_THREADS_PER_OPERATION,
-            "maxWaitMs": MAX_WAIT_MS,
-            "oneCreationPlanPerActiveTurn": true,
-        },
+        "limits": limits,
     }))
 }
 
-fn list_projects(state: &Arc<AppState>) -> ToolResult {
+/// The caller's project, then the others by their latest thread. Only the first
+/// `LIST_PROJECTS_LIMIT` unless a title or path is searched for: the full list of a long-time
+/// user costs thousands of tokens on every call.
+fn list_projects(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let search = read_string(args, "search", false)?.map(|text| text.to_lowercase());
     let snapshot = snapshot(state)?;
-    let projects: Vec<Value> = snapshot["projects"]
+    let mut own = "";
+    let mut used: HashMap<&str, &str> = HashMap::new();
+    for thread in snapshot["threads"].as_array().into_iter().flatten() {
+        let project = thread["projectId"].as_str().unwrap_or_default();
+        if thread["id"] == caller.thread_id.as_str() {
+            own = project;
+        }
+        let at = used.entry(project).or_default();
+        *at = (*at).max(thread["updatedAt"].as_str().unwrap_or_default());
+    }
+    let matches = |project: &Value| {
+        search.as_ref().map_or(true, |search| {
+            ["title", "workspaceRoot"].iter().any(|key| {
+                let text = project[*key].as_str().unwrap_or_default();
+                text.to_lowercase().contains(search.as_str())
+            })
+        })
+    };
+    let mut projects: Vec<&Value> = snapshot["projects"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|project| is_ordinary_project(state, project))
+        .filter(|project| is_ordinary_project(state, project) && matches(project))
+        .collect();
+    projects.sort_by_key(|project| {
+        let id = project["id"].as_str().unwrap_or_default();
+        let at = used.get(id).copied().unwrap_or_default();
+        std::cmp::Reverse((id == own, project["isPinned"] == true, at))
+    });
+    let limit = if search.is_some() { usize::MAX } else { LIST_PROJECTS_LIMIT };
+    let omitted = projects.len().saturating_sub(limit);
+    let listed: Vec<Value> = projects
+        .into_iter()
+        .take(limit)
         .map(|project| {
-            json!({
+            let mut entry = json!({
                 "projectId": project["id"],
                 "title": project["title"],
                 "workspaceRoot": project["workspaceRoot"],
-                "isPinned": project["isPinned"],
-            })
+            });
+            if project["isPinned"] == true {
+                entry["isPinned"] = json!(true);
+            }
+            entry
         })
         .collect();
-    Ok(json!({ "projects": projects }))
+    let mut out = json!({ "projects": listed });
+    if omitted > 0 {
+        out["omitted"] = json!(omitted);
+        out["hint"] = json!("Less recently used projects are left out; pass search to find one.");
+    }
+    Ok(out)
 }
 
 /// TypeScript `readIsoTimestampArg`: any timestamp `Date.parse` reads, normalized to ISO.
@@ -906,6 +971,9 @@ mod tests {
             !ids.contains(&"p-home"),
             "the legacy Home chat container is not a project"
         );
+        assert_eq!(ids[0], "p-1", "the caller's own project comes first");
+        let found = call("saint_list_projects", json!({ "search": "no such project" })).await;
+        assert_eq!(found, json!({ "projects": [] }));
 
         let reviews = call("saint_list_threads", json!({ "titleContains": "REVIEW" })).await;
         assert_eq!(reviews["totalMatching"], 1);

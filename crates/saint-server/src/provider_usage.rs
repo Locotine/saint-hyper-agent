@@ -76,6 +76,9 @@ pub struct ProviderUsageRuntime {
     cache: SnapshotCache,
     local_archive_cache: SnapshotCache,
     claude_rate_limit: Mutex<HashMap<String, ClaudeCooldownEntry>>,
+    /// Account to the saved logins a session could not renew: asking again only starts another
+    /// process that fails, until they change.
+    claude_expired_logins: Mutex<HashMap<String, String>>,
     agy_keyring_cache: Mutex<Option<KeyringCacheEntry>>,
 }
 
@@ -925,14 +928,30 @@ fn parse_claude_usage_response(
     )
 }
 
+fn saved_logins_key(logins: &[ClaudeCreds]) -> String {
+    let of = |creds: &ClaudeCreds| {
+        let renewal = creds.refresh_token.as_deref().unwrap_or_default();
+        fingerprint(&format!("{}:{renewal}", creds.access_token))
+    };
+    logins.iter().map(of).collect::<Vec<_>>().join("|")
+}
+
 /// The usage a short Claude session reports. Saint never renews a Claude login itself: a renewal
 /// that is cut off makes the saved login useless. The session owns its token and renews it.
 async fn fetch_claude_session_usage(
     state: &AppState,
     target: &UsageTarget,
+    saved_logins: Option<&str>,
     local_lines: &[Value],
 ) -> Option<Value> {
     let id = &target.instance_id;
+    let account = format!("{id}:{}", target.home_path.as_deref().unwrap_or_default());
+    let expired_logins = &state.provider_usage.claude_expired_logins;
+    if let Some(logins) = saved_logins {
+        if expired_logins.lock().await.get(&account).map(String::as_str) == Some(logins) {
+            return None;
+        }
+    }
     let (binary, _) =
         crate::rpc::orchestration::resolve_configured_binary(state, "claudeAgent", id)?;
     let mut environment: Vec<(String, String)> = target.env_overrides.clone().into_iter().collect();
@@ -963,6 +982,12 @@ async fn fetch_claude_session_usage(
         Ok(usage) => usage,
         Err(error) => {
             tracing::warn!(account = %id, %error, "a Claude session could not report usage");
+            if let (Some(logins), true) = (
+                saved_logins,
+                crate::rpc::orchestration::claude_login::is_expired(&error),
+            ) {
+                expired_logins.lock().await.insert(account, logins.into());
+            }
             return None;
         }
     };
@@ -1013,7 +1038,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
     let candidates =
         resolve_claude_creds(&state.config.home_dir, target.home_path.as_deref()).await;
     if candidates.is_empty() {
-        if let Some(usage) = fetch_claude_session_usage(state, target, &local_lines).await {
+        if let Some(usage) = fetch_claude_session_usage(state, target, None, &local_lines).await {
             return usage;
         }
         return build_snapshot(
@@ -1035,6 +1060,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
     // A saved token was expired or refused, which does not mean that nobody is signed in.
     let mut token_unusable = false;
 
+    let saved_logins = saved_logins_key(&candidates);
     for creds in candidates {
         if !creds.scopes.is_empty() && !creds.scopes.iter().any(|s| s == "user:profile") {
             last_error = Some(build_snapshot(
@@ -1195,7 +1221,9 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
     }
 
     if token_unusable {
-        if let Some(usage) = fetch_claude_session_usage(state, target, &local_lines).await {
+        let usage =
+            fetch_claude_session_usage(state, target, Some(&saved_logins), &local_lines).await;
+        if let Some(usage) = usage {
             return usage;
         }
     }
@@ -3868,6 +3896,28 @@ done
         write_cli(r#"{"rate_limits_available":false,"rate_limits":null}"#);
         let usage = fetch_claude_usage(&state, &target).await;
         assert_eq!(usage["status"], "needs-auth");
+
+        // A login that cannot be renewed is asked about once, until it changes.
+        let expired = r#"#!/bin/sh
+echo x >> "$0.log"
+echo '{"type":"result","is_error":true,"result":"its sign-in token was still being refreshed"}'
+exit 1
+"#;
+        std::fs::write(&cli, expired).unwrap();
+        let starts = || {
+            let log = std::fs::read_to_string(tmp.join("claude.log")).unwrap();
+            log.lines().count()
+        };
+        for _ in 0..2 {
+            let usage = fetch_claude_usage(&state, &target).await;
+            assert_eq!(usage["status"], "needs-auth");
+            assert_eq!(starts(), 1);
+        }
+        let mut login = login;
+        login["claudeAiOauth"]["refreshToken"] = json!("new");
+        std::fs::write(own.join(".credentials.json"), login.to_string()).unwrap();
+        fetch_claude_usage(&state, &target).await;
+        assert_eq!(starts(), 2);
         let _ = std::fs::remove_dir_all(tmp);
     }
 

@@ -6,6 +6,7 @@
 export interface RunningChatQuitCandidate {
   readonly id: string;
   readonly title: string;
+  readonly parentThreadId?: string | null | undefined;
   readonly hasLiveTailWork?: boolean | undefined;
   readonly session?: { readonly status?: string | null } | null | undefined;
 }
@@ -33,7 +34,12 @@ export interface RunningChatsQuitStoreSlice {
   readonly threadSessionById?: Readonly<
     Record<string, { readonly status?: string | null } | null | undefined>
   >;
-  readonly threadShellById?: Readonly<Record<string, { readonly title?: string } | undefined>>;
+  readonly threadShellById?: Readonly<
+    Record<
+      string,
+      { readonly title?: string; readonly parentThreadId?: string | null | undefined } | undefined
+    >
+  >;
 }
 
 const UNTITLED_CHAT_TITLE = "Untitled thread";
@@ -57,14 +63,20 @@ export function isRunningChatForQuit(thread: {
 export function listRunningChatsForQuit(
   threads: ReadonlyArray<RunningChatQuitCandidate>,
 ): ReadonlyArray<RunningChatQuitSummary> {
+  const threadById = new Map(threads.map((thread) => [thread.id, thread] as const));
   const seen = new Set<string>();
   const chats: RunningChatQuitSummary[] = [];
   for (const thread of threads) {
-    if (seen.has(thread.id) || !isRunningChatForQuit(thread)) {
+    if (!isRunningChatForQuit(thread)) {
       continue;
     }
-    seen.add(thread.id);
-    chats.push({ id: thread.id, title: runningChatDisplayTitle(thread.title) });
+    // A subagent is work of the chat that launched it, and only that chat can resume.
+    const chat = (thread.parentThreadId && threadById.get(thread.parentThreadId)) || thread;
+    if (seen.has(chat.id)) {
+      continue;
+    }
+    seen.add(chat.id);
+    chats.push({ id: chat.id, title: runningChatDisplayTitle(chat.title) });
   }
   return chats.sort(compareRunningChatSummaries);
 }
@@ -82,6 +94,7 @@ export function listRunningChatsFromDesktopStore(
     candidates.push({
       id,
       title: state.threadShellById?.[id]?.title ?? "",
+      parentThreadId: state.threadShellById?.[id]?.parentThreadId,
       session,
     });
   }

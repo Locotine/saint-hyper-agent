@@ -75,12 +75,16 @@ function createTypeScriptService(ts, libraryRoot, workspaceRoot) {
     plugins: [],
   };
 
+  const allowedLibraries = new Set();
   const allowed = (file) => {
     const absolute = path.resolve(file);
+    if (allowedLibraries.has(absolute)) return true;
     if (!isPathInside(root, absolute) && !isPathInside(libraryRoot, absolute)) return false;
     try {
       const real = ts.sys.realpath?.(absolute) ?? absolute;
-      return isPathInside(root, real) || isPathInside(libraryRoot, real);
+      const library = isPathInside(libraryRoot, real);
+      if (library) allowedLibraries.add(absolute);
+      return library || isPathInside(root, real);
     } catch {
       return false;
     }
@@ -178,7 +182,10 @@ function createTypeScriptService(ts, libraryRoot, workspaceRoot) {
     getScriptVersion: (file) =>
       documents.has(path.resolve(file))
         ? `buffer:${documents.get(path.resolve(file)).revision}`
-        : `disk:${allowed(file) ? ts.sys.getModifiedTime?.(file)?.getTime() : 0}`,
+        : // TypeScript's own files stay as they are, and every request asks about all of them.
+          isPathInside(libraryRoot, file)
+          ? "library"
+          : `disk:${allowed(file) ? ts.sys.getModifiedTime?.(file)?.getTime() : 0}`,
     getScriptSnapshot: (file) => {
       const text = readFile(file);
       return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);

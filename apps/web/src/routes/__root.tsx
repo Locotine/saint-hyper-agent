@@ -119,6 +119,7 @@ import { RemoteHostStoreSync } from "../components/RemoteHostsSidebarSection";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import {
   isThreadDetailRetained,
+  isThreadDetailVisible,
   resolveThreadDetailSubscriptionLeaseIds,
   setVisibleThreadDetailIds,
   subscribeThreadDetailEvictions,
@@ -145,7 +146,7 @@ import {
   doesSnapshotSatisfyTerminalFence,
   isTerminalThreadSessionStatus,
 } from "./-threadTerminalFence";
-import { getThreadFromState, getThreadsFromState } from "../threadDerivation";
+import { getThreadFromState } from "../threadDerivation";
 import { coalesceOrchestrationUiEvents } from "../orchestrationEventCoalescing";
 import {
   isLiveThreadStreamDelivering,
@@ -215,6 +216,7 @@ import {
   shouldInvalidateGitQueriesForEvent,
   shouldInvalidateProviderQueriesForEvent,
 } from "./-rootEventInvalidation";
+import { canBatchBackgroundShell, flushBackgroundShellUpdates } from "./-backgroundShellBatch";
 import { createDesktopProjectRecoveryAttemptGate } from "./-desktopProjectRecoveryAttempt";
 import { isSidechatThread } from "@saint/shared/sidechatThread";
 
@@ -1180,7 +1182,7 @@ function EventRouter() {
   useComputerEventBridge();
   const syncServerShellSnapshot = useStore((store) => store.syncServerShellSnapshot);
   const syncServerThreadDetailHotPath = useStore((store) => store.syncServerThreadDetailHotPath);
-  const applyShellEvent = useStore((store) => store.applyShellEvent);
+  const applyShellEvents = useStore((store) => store.applyShellEvents);
   const applyOrchestrationEventsHotPath = useStore(
     (store) => store.applyOrchestrationEventsHotPath,
   );
@@ -1283,6 +1285,7 @@ function EventRouter() {
     subscribedThreadIdsRef.current = subscribedThreadIds;
     // Retention must know what is on screen: an evicted visible thread keeps its
     // shell row and renders as an empty conversation until a snapshot lands.
+    flushBackgroundShellUpdates();
     setVisibleThreadDetailIds(visibleThreadIds);
   }, [pathname, subscribedThreadIds, visibleThreadIds]);
 
@@ -1304,11 +1307,24 @@ function EventRouter() {
     // with one synchronous flush, so no event inside it may flush on its own.
     let queueingThreadReplayBatch = false;
     let providerDiscoveryInvalidationFingerprint: string | null = null;
-    // The snapshot fence is shared with every remote host's pump (hosts/shellFence.ts).
-    const shellFence = createShellFence({ syncServerShellSnapshot, applyShellEvent });
     let shellSubscriptionGeneration = 0;
     let shellSnapshotReceivedGeneration = -1;
     const subscribedThreadIds = new Set<ThreadId>();
+    // The snapshot fence is shared with every remote host's pump (hosts/shellFence.ts).
+    const shellFence = createShellFence(
+      { syncServerShellSnapshot, applyShellEvents },
+      {
+        // A leased thread needs each session transition for its terminal fence, and a draft is
+        // promoted the moment its thread arrives.
+        canWait: ({ thread }) =>
+          !subscribedThreadIds.has(thread.id) &&
+          !isThreadDetailVisible(thread.id) &&
+          !(
+            scopeLocalThread(thread.id) in useComposerDraftStore.getState().draftThreadsByThreadId
+          ) &&
+          canBatchBackgroundShell(useStore.getState(), thread),
+      },
+    );
     const threadSnapshotSequenceById = new Map<ThreadId, number>();
     const pendingThreadEventsById = new Map<
       ThreadId,
@@ -1449,6 +1465,7 @@ function EventRouter() {
     };
 
     const beginThreadSubscription = (threadId: ThreadId) => {
+      shellFence.flush();
       // Cursor resume delivers no snapshot: the stream replays only the gap on
       // top of the cached detail. Seed the live cursor so gap/live events apply
       // immediately instead of buffering while waiting for a snapshot — which
@@ -1770,6 +1787,7 @@ function EventRouter() {
 
     const unregisterShellSnapshotRefresh = registerShellSnapshotRefresh(async (minSequence) => {
       if (disposed) return false;
+      shellFence.flush();
       if (shellFence.sequence >= minSequence) return true;
       const snapshot = await api.orchestration.getShellSnapshot();
       applyAuthoritativeShellSnapshot(snapshot);
@@ -1869,12 +1887,12 @@ function EventRouter() {
         const threadId = localThreadIdFromKey(key);
         return threadId === null ? [] : [threadId];
       });
+      const { threadIds, threadShellById } = useStore.getState();
       const activeThreadIds = collectActiveTerminalThreadIds({
-        snapshotThreads: getThreadsFromState(useStore.getState()).map((thread) => ({
-          id: thread.id,
-          deletedAt: null,
-          archivedAt: thread.archivedAt ?? null,
-        })),
+        snapshotThreads: (threadIds ?? EMPTY_THREAD_IDS).flatMap((id) => {
+          const shell = threadShellById?.[id];
+          return shell ? [{ id, deletedAt: null, archivedAt: shell.archivedAt ?? null }] : [];
+        }),
         draftThreadIds,
       });
       // Right-dock terminals live under a synthetic scope derived from each active
@@ -2811,6 +2829,7 @@ function EventRouter() {
     }, THREAD_DETAIL_CATCHUP_INTERVAL_MS);
 
     return () => {
+      shellFence.flush();
       flushPendingDomainEvents();
       disposed = true;
       if (shellSnapshotFallbackTimer !== null) {
@@ -2866,7 +2885,7 @@ function EventRouter() {
     };
   }, [
     applyOrchestrationEventsHotPath,
-    applyShellEvent,
+    applyShellEvents,
     navigate,
     queryClient,
     removeOrphanedTerminalStates,

@@ -32,6 +32,7 @@ import {
   KanbanIcon,
   FlowsIcon,
   LearnIcon,
+  LibraryIcon,
   ShieldCodeIcon,
   UsageGaugeIcon,
   TasksIcon,
@@ -57,7 +58,6 @@ import {
   getActiveComposerSendThreadIds,
   subscribeComposerSends,
 } from "~/lib/composerSendOwnership";
-import { autoAnimate } from "@formkit/auto-animate";
 import {
   Fragment,
   memo,
@@ -323,10 +323,8 @@ import {
   RemoteThreadJumpLabels,
   useOpenHostThread,
 } from "./remoteThreadNavigation";
-import {
-  SidebarSortableProjects,
-  type SortableProjectHandleProps,
-} from "./SidebarSortableProjects";
+import { SidebarProjectList } from "./SidebarProjectList";
+import type { SortableProjectHandleProps } from "./SidebarSortableProjects";
 import { markHostThreadUnread } from "./useRemoteThreadMenu";
 import { NestedThreadsToggle, SidebarNestedThreads } from "./SidebarNestedThreads";
 import {
@@ -535,9 +533,10 @@ import { useThreadActionShortcuts } from "../hooks/useThreadActionShortcuts";
 import { usePinnedProjectAgentsStore } from "../pinnedProjectAgentsStore";
 import { usePinnedProjectsStore } from "../pinnedProjectsStore";
 import { reconcileOptimisticPinState } from "../pinning.logic";
-import { useThreadDetailPrewarm } from "../threadDetailPrewarm";
-import { hasThreadDetailResumeCursor } from "../threadDetailResumeCursors";
-import { retainThreadDetailSubscription } from "../threadDetailSubscriptionRetention";
+import {
+  createThreadDetailPrewarmController,
+  useThreadDetailPrewarm,
+} from "../threadDetailPrewarm";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import {
   areSidebarSearchThreadListsEqual,
@@ -599,10 +598,6 @@ const SIDEBAR_THREAD_SORT_LABELS: Record<SidebarThreadSortOrder, string> = {
   updated_at: "Last user message",
   created_at: "Created at",
 };
-const SIDEBAR_LIST_ANIMATION_OPTIONS = {
-  duration: 180,
-  easing: "ease-out",
-} as const;
 const EMPTY_THREAD_JUMP_LABELS = new Map<ThreadId, string>();
 const ADD_PROJECT_SNAPSHOT_CATCH_UP_MAX_ATTEMPTS = 6;
 const ADD_PROJECT_SNAPSHOT_CATCH_UP_DELAY_MS = 50;
@@ -1683,6 +1678,7 @@ export default function Sidebar() {
   const isOnTasks = pathname.startsWith("/tasks");
   const isOnAutomations = pathname.startsWith("/automations");
   const isOnLearn = pathname.startsWith("/learn");
+  const isOnLibrary = pathname.startsWith("/library");
   const isOnFlows = pathname.startsWith("/flows");
   const isOnCyberSecurity = pathname.startsWith("/cyber-security");
   const isOnHostEconomy = pathname.startsWith("/host-economy");
@@ -2010,6 +2006,10 @@ export default function Sidebar() {
     () => readSidebarUiState().activityGroupMode,
   );
   const [activityVisibleThreadIds, setActivityVisibleThreadIds] = useState<readonly ThreadId[]>([]);
+  // Rows Activity lists but has scrolled away from: they keep their place and stop polling Git.
+  const [activityOffscreenThreadIds, setActivityOffscreenThreadIds] = useState<
+    ReadonlySet<ThreadId>
+  >(() => new Set());
   const [classicSnoozedVisibleThreadIds, setClassicSnoozedVisibleThreadIds] = useState<
     readonly ThreadId[]
   >([]);
@@ -2398,6 +2398,7 @@ export default function Sidebar() {
     projectRunDialogCommandDraft,
     setProjectRunDialogCommandDraft,
     projectRunDialogCommandIsValid,
+    projectRunDialogCommandIsPending,
     openProjectRunDialog,
     closeProjectRunDialog,
     handleConfirmProjectRun,
@@ -2408,6 +2409,7 @@ export default function Sidebar() {
     projectById,
     homeDir,
     chatWorkspaceRoot,
+    menuProjectId: projectContextMenuState?.projectId ?? null,
   });
   // Resolve the active thread's project for real threads AND not-yet-persisted draft threads.
   // Without the draft fallback, opening a fresh group chat (a draft at /$threadId) would drop
@@ -4596,15 +4598,6 @@ export default function Sidebar() {
     dragInProgressRef.current = false;
   }, []);
 
-  const animatedProjectListsRef = useRef(new WeakSet<HTMLElement>());
-  const attachProjectListAutoAnimateRef = useCallback((node: HTMLElement | null) => {
-    if (!node || animatedProjectListsRef.current.has(node)) {
-      return;
-    }
-    autoAnimate(node, SIDEBAR_LIST_ANIMATION_OPTIONS);
-    animatedProjectListsRef.current.add(node);
-  }, []);
-
   // --- Rail customization: the editor opens as a popover beside the rail. ---
   const [isCustomizingNav, setIsCustomizingNav] = useState(false);
   const railSlot = useAppRailSlot();
@@ -4688,6 +4681,15 @@ export default function Sidebar() {
           void navigate({ to: "/learn" });
         },
       },
+      library: {
+        icon: LibraryIcon,
+        label: "Library",
+        active: isOnLibrary,
+        badge: null,
+        onClick: () => {
+          void navigate({ to: "/library" });
+        },
+      },
       flows: {
         icon: FlowsIcon,
         label: "Flows",
@@ -4720,6 +4722,7 @@ export default function Sidebar() {
       flowsBadge,
       isOnFlows,
       isOnLearn,
+      isOnLibrary,
       isOnCyberSecurity,
       isOnHostEconomy,
       automationCountBadge,
@@ -5333,22 +5336,42 @@ export default function Sidebar() {
   ]);
   const visibleSidebarThreadIds =
     activityViewEnabled && !isOnGroups ? activityVisibleThreadIds : classicVisibleSidebarThreadIds;
-  const visibleSidebarThreadIdSet = useMemo(
-    () =>
-      new Set(
-        activityViewEnabled && !isOnGroups
-          ? visibleSidebarThreadIds
-          : [...visibleSidebarThreadIds, ...renderedChatThreadIds],
-      ),
-    [activityViewEnabled, isOnGroups, renderedChatThreadIds, visibleSidebarThreadIds],
-  );
-  const visibleSidebarThreads = useMemo(
-    () => sidebarThreads.filter((thread) => visibleSidebarThreadIdSet.has(thread.id)),
-    [sidebarThreads, visibleSidebarThreadIdSet],
-  );
+  const showRailSpacesPanel =
+    railPanelView === "spaces" && !isOnGroups && !isOnSettings && !activityViewEnabled;
   // PR badges only render on visible rows, so keep git/PR query setup off hidden project history.
+  // SidebarProjectList looks up its own rows, since only it knows which of them are mounted.
+  const badgeSidebarThreadIdSet = useMemo(() => {
+    if (isOnGroups) return new Set([...visibleSidebarThreadIds, ...renderedChatThreadIds]);
+    if (activityViewEnabled) {
+      return new Set(
+        visibleSidebarThreadIds.filter((threadId) => !activityOffscreenThreadIds.has(threadId)),
+      );
+    }
+    return new Set([
+      ...pinnedThreads.map((thread) => thread.id),
+      ...(showRailSpacesPanel
+        ? (railSpacesProjectSidebarData?.visibleEntries.map((entry) => entry.rowId) ?? [])
+        : []),
+      ...classicSnoozedVisibleThreadIds,
+      ...renderedChatThreadIds,
+    ]);
+  }, [
+    activityOffscreenThreadIds,
+    activityViewEnabled,
+    classicSnoozedVisibleThreadIds,
+    isOnGroups,
+    pinnedThreads,
+    railSpacesProjectSidebarData,
+    renderedChatThreadIds,
+    showRailSpacesPanel,
+    visibleSidebarThreadIds,
+  ]);
+  const badgeSidebarThreads = useMemo(
+    () => sidebarThreads.filter((thread) => badgeSidebarThreadIdSet.has(thread.id)),
+    [badgeSidebarThreadIdSet, sidebarThreads],
+  );
   const prByThreadId = useThreadPullRequests({
-    threads: visibleSidebarThreads,
+    threads: badgeSidebarThreads,
     projectCwdById,
   });
   const isManualProjectSorting = appSettings.sidebarProjectSortOrder === "manual";
@@ -5417,18 +5440,13 @@ export default function Sidebar() {
       visibleThreadIds: visibleSidebarThreadIds,
       activeThreadId: activeSidebarThreadId,
     });
-    // Retaining a thread without cached detail would open a full-history
-    // snapshot stream speculatively; only cursor-resumable threads are cheap
-    // enough to keep warm from scroll position alone.
-    const releaseCallbacks = threadIdsToPrewarm
-      .filter((threadId) => hasThreadDetailResumeCursor(threadId))
-      .map((threadId) => retainThreadDetailSubscription(threadId));
-
-    return () => {
-      for (const release of releaseCallbacks) {
-        release();
-      }
-    };
+    // The controller skips threads without cached detail and lets each hold expire: a hold that
+    // lasted as long as the row would keep every listed transcript out of idle cache eviction.
+    const prewarm = createThreadDetailPrewarmController({
+      maxRetainedThreads: threadIdsToPrewarm.length,
+    });
+    prewarm.prewarmThreadDetails(threadIdsToPrewarm);
+    return () => prewarm.dispose();
   }, [activeSidebarThreadId, visibleSidebarThreadIds]);
 
   // Pinned rows share the thread-container label rule (project name, or
@@ -5639,10 +5657,18 @@ export default function Sidebar() {
     orderedProjectThreadIds: readonly ThreadId[],
     topLevel = false,
     projectContextLabel?: string,
+    pullRequests = prByThreadId,
   ) {
     const nested = nestedThreadsByParentId.get(thread.id);
     if (!nested) {
-      return renderThreadRowItem(thread, orderedProjectThreadIds, topLevel, projectContextLabel);
+      return renderThreadRowItem(
+        thread,
+        orderedProjectThreadIds,
+        topLevel,
+        projectContextLabel,
+        undefined,
+        pullRequests,
+      );
     }
     const scopedId = scopeLocalThread(thread.id);
     const nestedOpen = nestedOpenThreadIds.includes(scopedId);
@@ -5655,6 +5681,7 @@ export default function Sidebar() {
           topLevel,
           projectContextLabel,
           nestedOpen,
+          pullRequests,
         )}
         <SidebarNestedThreads
           open={nestedOpen}
@@ -5662,7 +5689,13 @@ export default function Sidebar() {
           onToggle={toggleNested}
         >
           {nested.map((child) =>
-            renderThreadRow(child, orderedProjectThreadIds, false, projectContextLabel),
+            renderThreadRow(
+              child,
+              orderedProjectThreadIds,
+              false,
+              projectContextLabel,
+              pullRequests,
+            ),
           )}
         </SidebarNestedThreads>
       </Fragment>
@@ -5680,6 +5713,7 @@ export default function Sidebar() {
     // same small-label treatment as pinned rows' project name.
     projectContextLabel?: string,
     nestedOpen?: boolean,
+    pullRequests = prByThreadId,
   ) {
     const isPreparingWorktree =
       activeComposerSendThreadIds.has(thread.id) &&
@@ -5702,7 +5736,7 @@ export default function Sidebar() {
         hasSelection={selectedThreadIds.size > 0}
         dismissedStatusKey={dismissedThreadStatusKeyByThreadId[thread.id]}
         isPreparingWorktree={isPreparingWorktree}
-        pr={prByThreadId.get(thread.id) ?? null}
+        pr={pullRequests.get(thread.id) ?? null}
         threadJumpLabel={visibleThreadJumpLabelByThreadId.get(thread.id) ?? null}
         threadAutomations={automationsByThreadId.get(thread.id)}
         appSettings={appSettings}
@@ -5788,6 +5822,7 @@ export default function Sidebar() {
   function renderProjectThreadList(
     project: (typeof sortedProjects)[number],
     projectSidebarData: SidebarDerivedProjectData,
+    pullRequests = prByThreadId,
   ) {
     const {
       orderedProjectThreadIds,
@@ -5798,7 +5833,9 @@ export default function Sidebar() {
     } = projectSidebarData;
     return (
       <>
-        {visibleEntries.map((entry) => renderThreadRow(entry.thread, orderedProjectThreadIds))}
+        {visibleEntries.map((entry) =>
+          renderThreadRow(entry.thread, orderedProjectThreadIds, false, undefined, pullRequests),
+        )}
 
         <SidebarThreadPagingRow
           canShowMore={canShowMoreThreads}
@@ -5823,6 +5860,7 @@ export default function Sidebar() {
   function renderProjectItem(
     project: (typeof sortedProjects)[number],
     dragHandleProps: SortableProjectHandleProps | null,
+    pullRequests: ReadonlyMap<ThreadId, ThreadPullRequest>,
   ) {
     const isProjectPinned = pinnedProjectIdSet.has(project.id);
     const projectSidebarData = surfaceProjectSidebarDataById.get(project.id);
@@ -5909,7 +5947,7 @@ export default function Sidebar() {
                 disclosureContentClassName(project.expanded),
               )}
             >
-              {renderProjectThreadList(project, projectSidebarData)}
+              {renderProjectThreadList(project, projectSidebarData, pullRequests)}
             </SidebarMenuSub>
           </div>
         </div>
@@ -6761,6 +6799,7 @@ export default function Sidebar() {
     !isOnAutomations &&
     !isOnFlows &&
     !isOnLearn &&
+    !isOnLibrary &&
     !isOnInbox;
   const sidebarHelpMenuProps = {
     onOpenShortcuts: () => void navigate({ to: "/settings", search: { section: "shortcuts" } }),
@@ -7009,8 +7048,6 @@ export default function Sidebar() {
   const panelSidebarNavIds: readonly SidebarNavItemId[] = ["newThread"];
   // Automations owns its panel (its list), like Settings and Groups do.
   const showRailAutomationsPanel = isOnAutomations;
-  const showRailSpacesPanel =
-    railPanelView === "spaces" && !isOnGroups && !isOnSettings && !activityViewEnabled;
   // Switching Home/Spaces or the Spaces level replays the surface enter animation.
   const sidebarSurfaceKey = showRailSpacesPanel
     ? `spaces:${railSpacesProject?.id ?? ""}`
@@ -7314,6 +7351,7 @@ export default function Sidebar() {
                         prByThreadId={prByThreadId}
                         threadJumpLabelByThreadId={visibleThreadJumpLabelByThreadId}
                         onVisibleThreadIdsChange={handleActivityVisibleThreadIdsChange}
+                        onOffscreenThreadIdsChange={setActivityOffscreenThreadIds}
                         renderThreadHoverCard={(thread, anchorId) =>
                           renderThreadHoverCardPopup(
                             thread,
@@ -7405,27 +7443,17 @@ export default function Sidebar() {
                       )}
 
                       {hasRemoteHosts ? <SidebarAreaLabel label="Local" /> : null}
-                      {isManualProjectSorting ? (
-                        <SidebarSortableProjects
-                          projectIds={standardProjects.map((project) => project.id)}
-                          className="gap-3"
-                          onDragStart={handleProjectDragStart}
-                          onDragEnd={handleProjectDragEnd}
-                          onDragCancel={handleProjectDragCancel}
-                          renderProject={(projectId, dragHandleProps) => {
-                            const project = standardProjects.find(({ id }) => id === projectId);
-                            return project ? renderProjectItem(project, dragHandleProps) : null;
-                          }}
-                        />
-                      ) : (
-                        <SidebarMenu ref={attachProjectListAutoAnimateRef} className="gap-3">
-                          {standardProjects.map((project) => (
-                            <SidebarMenuItem key={project.id} className="rounded-md">
-                              {renderProjectItem(project, null)}
-                            </SidebarMenuItem>
-                          ))}
-                        </SidebarMenu>
-                      )}
+                      <SidebarProjectList
+                        projects={standardProjects}
+                        projectDataById={standardProjectSidebarDataById}
+                        projectCwdById={projectCwdById}
+                        nestedThreadsByParentId={nestedThreadsByParentId}
+                        manual={isManualProjectSorting}
+                        onDragStart={handleProjectDragStart}
+                        onDragEnd={handleProjectDragEnd}
+                        onDragCancel={handleProjectDragCancel}
+                        renderProject={renderProjectItem}
+                      />
 
                       {remoteSshState && hasRemoteHosts ? (
                         <>
@@ -7831,7 +7859,11 @@ export default function Sidebar() {
               autoCorrect="off"
               placeholder="e.g. npm run dev"
               value={projectRunDialogCommandDraft}
-              aria-invalid={projectRunDialogCommandIsValid ? undefined : true}
+              aria-invalid={
+                projectRunDialogCommandIsValid || projectRunDialogCommandIsPending
+                  ? undefined
+                  : true
+              }
               onChange={(event) => setProjectRunDialogCommandDraft(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
@@ -7840,7 +7872,7 @@ export default function Sidebar() {
                 }
               }}
             />
-            {projectRunDialogCommandIsValid ? null : (
+            {projectRunDialogCommandIsValid || projectRunDialogCommandIsPending ? null : (
               <p className="text-ui-sm text-destructive">Enter a command to run.</p>
             )}
           </DialogPanel>

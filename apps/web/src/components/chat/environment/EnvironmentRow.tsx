@@ -9,6 +9,7 @@ import { useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "~/components/ui/collapsible";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
+import { StatusDot } from "~/components/ui/status-chip";
 import { ChevronDownIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { ELEVATED_HOVER_SURFACE_CLASS_NAME } from "~/surfaceStyles";
@@ -62,6 +63,24 @@ export function EnvironmentSectionLabel({ children }: { children: ReactNode }) {
   return <p className={ENVIRONMENT_PANEL_SECTION_LABEL_CLASS_NAME}>{children}</p>;
 }
 
+/** Trailing count of a row or section, with an optional status dot before it. */
+export function EnvironmentCount({
+  count,
+  dotClassName,
+}: {
+  count: number;
+  dotClassName?: string | undefined;
+}) {
+  return (
+    <span className="flex items-center gap-1.5">
+      {dotClassName ? <StatusDot className={dotClassName} aria-hidden /> : null}
+      <span className="text-ui-sm tabular-nums text-[var(--color-text-foreground-secondary)]">
+        {count}
+      </span>
+    </span>
+  );
+}
+
 /** Section label plus one or more rows beneath it — shared by Editor, Usage, Repository, etc. */
 export function EnvironmentLabeledSection({
   label,
@@ -91,10 +110,13 @@ export function EnvironmentLabeledSection({
 export function EnvironmentCollapsibleSection({
   label,
   defaultOpen: defaultOpenProp,
+  trailing,
   children,
 }: {
   label: ReactNode;
   defaultOpen?: boolean;
+  /** Shown before the chevron, open or closed (e.g. a count). */
+  trailing?: ReactNode;
   children: ReactNode;
 }) {
   const defaultOpen = defaultOpenProp ?? true;
@@ -112,10 +134,13 @@ export function EnvironmentCollapsibleSection({
         <span className={cn(ENVIRONMENT_PANEL_SECTION_LABEL_INLINE_CLASS_NAME, "min-w-0 truncate")}>
           {label}
         </span>
-        <DisclosureChevron
-          open={open}
-          className="size-3 shrink-0 text-[var(--color-text-foreground-secondary)] opacity-60"
-        />
+        <span className="flex shrink-0 items-center gap-1">
+          {trailing}
+          <DisclosureChevron
+            open={open}
+            className="size-3 shrink-0 text-[var(--color-text-foreground-secondary)] opacity-60"
+          />
+        </span>
       </CollapsibleTrigger>
       <CollapsiblePanel>
         <div className="flex flex-col pt-0.5">{children}</div>

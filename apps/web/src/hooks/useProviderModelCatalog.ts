@@ -12,7 +12,7 @@ import type {
   ProviderModelDescriptor,
 } from "@saint/contracts";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo } from "react";
 
 import {
@@ -131,6 +131,38 @@ export function modelQueryOptionsForProviderInstance(input: {
   });
 }
 
+export async function refreshProviderInstanceModels(
+  input: Pick<
+    Parameters<typeof modelQueryOptionsForProviderInstance>[0],
+    "settings" | "provider" | "instanceId" | "cwd" | "hostId"
+  > & {
+    readonly queryClient: QueryClient;
+    readonly refresh: "if-stale" | "now";
+  },
+): Promise<void> {
+  const { queryClient, ...query } = input;
+  const options = modelQueryOptionsForProviderInstance({ ...query, enabled: true });
+  const releasePriority = prioritizeProviderModelDiscovery(options.queryKey);
+  try {
+    // A prefetch already running may return a stale snapshot or fail. Wait
+    // for it without losing the interactive read's priority or refresh intent.
+    const wasFetching = queryClient.getQueryState(options.queryKey)?.fetchStatus === "fetching";
+    if (wasFetching) {
+      await queryClient.fetchQuery({ ...options, retry: false }).catch(() => undefined);
+    }
+    const result = await queryClient.fetchQuery({
+      ...options,
+      // A recent client snapshot may still be stale on the server. Explicit
+      // reads must reach its freshness/single-flight gate, which owns reuse.
+      staleTime: 0,
+      retry: false,
+    });
+    if (result.error) throw new Error(result.error);
+  } finally {
+    releasePriority?.();
+  }
+}
+
 function modelDiscoveryError(
   resultError: string | undefined,
   queryError: unknown,
@@ -176,36 +208,16 @@ export function useProviderModelCatalog(input: {
   const { settings, serverSettings } = useAppSettings();
   const queryClient = useQueryClient();
   const refreshModels = useCallback<ProviderModelCatalog["refreshModels"]>(
-    async (provider, instanceId, refresh) => {
-      const options = modelQueryOptionsForProviderInstance({
+    (provider, instanceId, refresh) =>
+      refreshProviderInstanceModels({
+        queryClient,
         hostId: catalogHostId,
         settings,
         provider,
         instanceId,
         cwd: discoveryCwd,
-        enabled: true,
         refresh,
-      });
-      const releasePriority = prioritizeProviderModelDiscovery(options.queryKey);
-      try {
-        // A prefetch already running may return a stale snapshot or fail. Wait
-        // for it without losing the interactive read's priority or refresh intent.
-        const wasFetching = queryClient.getQueryState(options.queryKey)?.fetchStatus === "fetching";
-        if (wasFetching) {
-          await queryClient.fetchQuery({ ...options, retry: false }).catch(() => undefined);
-        }
-        const result = await queryClient.fetchQuery({
-          ...options,
-          // A recent client snapshot may still be stale on the server. Explicit
-          // reads must reach its freshness/single-flight gate, which owns reuse.
-          staleTime: 0,
-          retry: false,
-        });
-        if (result.error) throw new Error(result.error);
-      } finally {
-        releasePriority?.();
-      }
-    },
+      }),
     [catalogHostId, queryClient, settings, discoveryCwd],
   );
   const remoteServerConfigQuery = useQuery({

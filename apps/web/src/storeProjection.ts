@@ -582,6 +582,25 @@ function resolveTurnStateEntry(
   return previous !== undefined && threadTurnStatesEqual(previous, next) ? previous : next;
 }
 
+/**
+ * Writes one entry. A record that is still the one published in `batchBase` is copied; after that
+ * first copy the record is private to the batch, so later entries go in place instead of copying
+ * every thread again per event.
+ */
+function withThreadEntry<T>(
+  record: Record<ThreadId, T>,
+  threadId: ThreadId,
+  value: T,
+  batchBaseRecord: Record<ThreadId, T> | undefined,
+): Record<ThreadId, T> {
+  if (!batchBaseRecord || record === batchBaseRecord) {
+    return { ...record, [threadId]: value };
+  }
+  record[threadId] = value;
+  return record;
+}
+
+/** `batchBase` is the published state a batch started from; its records are never written to. */
 function writeThreadShellProjection(
   state: AppState,
   nextThread: {
@@ -589,6 +608,7 @@ function writeThreadShellProjection(
     session: ThreadSession | null;
     turnState: ThreadTurnState;
   },
+  batchBase: AppState,
 ): AppState {
   const threadId = nextThread.shell.id;
   let nextState = ensureThreadRegistered(state, threadId);
@@ -598,7 +618,12 @@ function writeThreadShellProjection(
   if (shell !== previousShellById[threadId]) {
     nextState = {
       ...nextState,
-      threadShellById: { ...previousShellById, [threadId]: shell },
+      threadShellById: withThreadEntry(
+        previousShellById,
+        threadId,
+        shell,
+        batchBase.threadShellById,
+      ),
     };
   }
 
@@ -606,12 +631,13 @@ function writeThreadShellProjection(
   const previousSession = previousSessionById[threadId];
   const session = resolveSessionEntry(previousSession, nextThread.session);
   if (session !== previousSession) {
-    const threadSessionById = { ...previousSessionById };
-    if (session === undefined) {
-      delete threadSessionById[threadId];
-    } else {
-      threadSessionById[threadId] = session;
-    }
+    const threadSessionById = withThreadEntry(
+      previousSessionById,
+      threadId,
+      session ?? null,
+      batchBase.threadSessionById,
+    );
+    if (session === undefined) delete threadSessionById[threadId];
     nextState = { ...nextState, threadSessionById };
   }
 
@@ -620,7 +646,12 @@ function writeThreadShellProjection(
   if (turnState !== previousTurnStateById[threadId]) {
     nextState = {
       ...nextState,
-      threadTurnStateById: { ...previousTurnStateById, [threadId]: turnState },
+      threadTurnStateById: withThreadEntry(
+        previousTurnStateById,
+        threadId,
+        turnState,
+        batchBase.threadTurnStateById,
+      ),
     };
   }
 
@@ -1239,6 +1270,7 @@ function commitThreadProjection(
   threadId: ThreadId,
   options?: {
     updateSidebarSummary?: boolean;
+    batchBase?: AppState;
   },
 ): AppState {
   const shouldUpdateSidebarSummary = options?.updateSidebarSummary ?? true;
@@ -1262,13 +1294,12 @@ function commitThreadProjection(
 
   return {
     ...state,
-    sidebarThreadSummaryById:
-      nextSummary === previousSummary || nextSummary === undefined
-        ? state.sidebarThreadSummaryById
-        : {
-            ...state.sidebarThreadSummaryById,
-            [threadId]: nextSummary,
-          },
+    sidebarThreadSummaryById: withThreadEntry(
+      state.sidebarThreadSummaryById,
+      threadId,
+      nextSummary,
+      options?.batchBase?.sidebarThreadSummaryById,
+    ),
   };
 }
 
@@ -1526,7 +1557,25 @@ export function syncServerThreadDetailHotPath(
   };
 }
 
+/** Applies the events in order as one state change; `state` itself is left untouched. */
+export function applyShellEvents(
+  state: AppState,
+  events: readonly OrchestrationShellStreamEvent[],
+): AppState {
+  let next = state;
+  for (const event of events) next = reduceShellEvent(next, event, state);
+  return next;
+}
+
 export function applyShellEvent(state: AppState, event: OrchestrationShellStreamEvent): AppState {
+  return reduceShellEvent(state, event, state);
+}
+
+function reduceShellEvent(
+  state: AppState,
+  event: OrchestrationShellStreamEvent,
+  batchBase: AppState,
+): AppState {
   switch (event.kind) {
     case "space-upserted":
       return upsertSpace(state, event.space);
@@ -1553,8 +1602,9 @@ export function applyShellEvent(state: AppState, event: OrchestrationShellStream
           event.sequence,
           { restoringSession: !state.threadsHydrated },
         ),
+        batchBase,
       );
-      return commitThreadProjection(nextState, event.thread.id);
+      return commitThreadProjection(nextState, event.thread.id, { batchBase });
     }
     case "thread-removed":
       // Shell removals can be retryable draft rollbacks; explicit delete reconciliation owns tombstones.

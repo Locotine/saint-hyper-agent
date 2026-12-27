@@ -9,7 +9,7 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useMemo, useEffect, useRef, useState } from "react";
 import { toastManager } from "../components/ui/toast";
 import { resolveVisibleToastThreadIds } from "../components/ui/toastRouteVisibility";
-import { useAppSettings } from "../appSettings";
+import { useAppSettings, type AppSettings } from "../appSettings";
 import { HostScope } from "../hosts/hostScope";
 import { useRemoteHostIds } from "../hosts/hostStores";
 import { isElectron } from "../env";
@@ -305,8 +305,6 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
   const rightDockState = useRightDockStore(
     useMemo(() => selectRightDockState(activeThreadId), [activeThreadId]),
   );
-  const [notificationThreadsSelector] = useState(() => createNotificationThreadsSelector());
-  const threads = useStore(notificationThreadsSelector);
   const [sidebarSummariesSelector] = useState(() => createSidebarThreadSummariesSelector());
   const sidebarSummaries = useStore(sidebarSummariesSelector);
   const snoozedThreadIds = useMemo(
@@ -332,12 +330,6 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
     () => new Set(visibleThreadIdsKey ? (visibleThreadIdsKey.split("\0") as ThreadId[]) : []),
     [visibleThreadIdsKey],
   );
-  const previousThreadsRef = useRef<readonly Thread[]>([]);
-  // Lazy state init: evaluated once, keeping the impure Date.now() call out
-  // of re-renders (useRef(Date.now()) re-evaluates its argument every render).
-  const [runtimeStartedAtMs] = useState(() => Date.now());
-  const readyRef = useRef(false);
-  const notifiedCompletionKeysRef = useRef(new Set<string>());
   const notifiedSnoozeKeysRef = useRef(new Set<string>());
 
   useEffect(() => {
@@ -433,6 +425,59 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
     sidebarSummaries,
     threadsHydrated,
   ]);
+
+  return (
+    <>
+      <ThreadNotifications
+        hostId={hostId}
+        settings={settings}
+        threadsHydrated={threadsHydrated}
+        snoozedThreadIds={snoozedThreadIds}
+        visibleThreadIds={visibleThreadIds}
+        navigate={navigate}
+      />
+      {isLocal ? (
+        <LocalTerminalCompletionNotifications
+          threadsHydrated={threadsHydrated}
+          snoozedThreadIds={snoozedThreadIds}
+          visibleThreadIds={visibleThreadIds}
+          enableTaskCompletionToasts={settings.enableTaskCompletionToasts}
+          enableSystemTaskCompletionNotifications={settings.enableSystemTaskCompletionNotifications}
+          navigate={navigate}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * The only subscriber to full threads, per host. V8 keeps one scope for every callback a render
+ * creates, so sharing a component with the reminder callbacks would let a reminder that never
+ * changes hold the transcripts it was created beside long after they were evicted.
+ */
+function ThreadNotifications({
+  hostId,
+  settings,
+  threadsHydrated,
+  snoozedThreadIds,
+  visibleThreadIds,
+  navigate,
+}: {
+  readonly hostId: HostId;
+  readonly settings: AppSettings;
+  readonly threadsHydrated: boolean;
+  readonly snoozedThreadIds: ReadonlySet<ThreadId>;
+  readonly visibleThreadIds: ReadonlySet<ThreadId>;
+  readonly navigate: ReturnType<typeof useNavigate>;
+}) {
+  const [notificationThreadsSelector] = useState(() => createNotificationThreadsSelector());
+  const threads = useStore(notificationThreadsSelector);
+  const previousThreadsRef = useRef<readonly Thread[]>([]);
+  // Lazy state init: evaluated once, keeping the impure Date.now() call out
+  // of re-renders (useRef(Date.now()) re-evaluates its argument every render).
+  const [runtimeStartedAtMs] = useState(() => Date.now());
+  const readyRef = useRef(false);
+  const notifiedCompletionKeysRef = useRef(new Set<string>());
 
   useEffect(() => {
     if (!threadsHydrated) {
@@ -537,20 +582,7 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
     visibleThreadIds,
   ]);
 
-  if (!isLocal) {
-    return null;
-  }
-
-  return (
-    <LocalTerminalCompletionNotifications
-      threadsHydrated={threadsHydrated}
-      snoozedThreadIds={snoozedThreadIds}
-      visibleThreadIds={visibleThreadIds}
-      enableTaskCompletionToasts={settings.enableTaskCompletionToasts}
-      enableSystemTaskCompletionNotifications={settings.enableSystemTaskCompletionNotifications}
-      navigate={navigate}
-    />
-  );
+  return null;
 }
 
 /** Multi-host: a notification runtime per connected host, reading that host's store. */

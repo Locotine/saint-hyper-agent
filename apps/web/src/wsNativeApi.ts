@@ -878,6 +878,9 @@ function buildNativeApi(
       status: (input) => transport.request(WS_METHODS.learningStatus, input),
       prepare: (input) => transport.request(WS_METHODS.learningPrepare, input),
     },
+    library: {
+      list: (input) => transport.request(WS_METHODS.libraryList, input),
+    },
     cyberSecurity: {
       status: (input) => transport.request(WS_METHODS.cyberSecurityStatus, input),
       start: (input) => transport.request(WS_METHODS.cyberSecurityStart, input),

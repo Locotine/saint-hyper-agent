@@ -20,6 +20,12 @@ import {
   type GroupSettingsDraft,
 } from "./groupSettingsDialog.logic";
 
+const PAUSE_AT_USAGE_OPTIONS = [null, 80, 90, 95] as const;
+
+function pauseAtUsageLabel(percent: number | null): string {
+  return percent === null ? "Off" : `${percent}% used`;
+}
+
 // One option tile for the icon and colour grids: quiet until hovered, with a
 // hairline ring and a soft fill when selected.
 function appearanceOptionClassName(selected: boolean): string {
@@ -156,6 +162,26 @@ export function GroupGeneralSection(props: {
                     </SelectItem>
                   ),
                 )}
+              </SettingsSelectControl>
+            }
+          />
+          <SettingsRow
+            title="Wait for quota"
+            description="New work waits while its account has used this much of a limit, then starts when quota is available again. Running work finishes."
+            control={
+              <SettingsSelectControl
+                value={String(draft.pauseAtUsagePercent ?? "off")}
+                valueContent={pauseAtUsageLabel(draft.pauseAtUsagePercent)}
+                ariaLabel="Wait for quota"
+                onValueChange={(value) =>
+                  onChange({ pauseAtUsagePercent: value === "off" ? null : Number(value) })
+                }
+              >
+                {PAUSE_AT_USAGE_OPTIONS.map((percent) => (
+                  <SelectItem key={percent ?? "off"} value={String(percent ?? "off")}>
+                    {pauseAtUsageLabel(percent)}
+                  </SelectItem>
+                ))}
               </SettingsSelectControl>
             }
           />

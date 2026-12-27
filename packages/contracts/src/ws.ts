@@ -19,6 +19,7 @@ import {
   CyberSecurityStatusInput,
 } from "./cyberSecurity";
 import { LearningInput } from "./learning";
+import { FileLibraryListInput } from "./fileLibrary";
 import { EconomyAgentInput, EconomyStatusInput, EconomyUpdateInput } from "./hostEconomy";
 import { EditorDebugStartInput, EditorDebugActionInput, EditorDebugPollInput } from "./editorDebug";
 import { Schema, Struct } from "effect";
@@ -374,6 +375,7 @@ export const WS_METHODS = {
   cyberSecuritySetFindingStatus: "cyberSecurity.setFindingStatus",
   learningStatus: "learning.status",
   learningPrepare: "learning.prepare",
+  libraryList: "library.list",
   economyStatus: "economy.status",
   economyAgent: "economy.agent",
   economyUpdate: "economy.update",
@@ -706,6 +708,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.cyberSecuritySetFindingStatus, CyberSecuritySetFindingStatusInput),
   tagRequestBody(WS_METHODS.learningStatus, LearningInput),
   tagRequestBody(WS_METHODS.learningPrepare, LearningInput),
+  tagRequestBody(WS_METHODS.libraryList, FileLibraryListInput),
   tagRequestBody(WS_METHODS.economyStatus, EconomyStatusInput),
   tagRequestBody(WS_METHODS.economyAgent, EconomyAgentInput),
   tagRequestBody(WS_METHODS.economyUpdate, EconomyUpdateInput),

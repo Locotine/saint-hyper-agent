@@ -103,7 +103,125 @@ fn clean_title(raw: &str) -> String {
     out.trim_matches(' ').to_string()
 }
 
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Puts slips whose meaning is certain into the documented shape: a block written as the
+/// arguments themselves or outside a list, `kind` for `type`, an empty `blocks` or `html` next
+/// to the other, a title given only on a block, and tables written with column names or rows as
+/// objects. Anything else stays as sent and fails with its own error.
+fn tidy_args(args: &Value) -> Value {
+    let Some(sent) = args.as_object() else {
+        return args.clone();
+    };
+    let mut out = sent.clone();
+    let given = |key: &str| sent.get(key).is_some_and(|v| !v.is_null());
+    if given("blocks") && given("html") {
+        match (is_blank(&sent["blocks"]), is_blank(&sent["html"])) {
+            (true, false) => drop(out.remove("blocks")),
+            (false, true) => drop(out.remove("html")),
+            _ => {}
+        }
+    } else if !given("blocks") && !given("html") {
+        let mut block = sent.clone();
+        // The tool's title is not drawn, so it does not become the block's.
+        for key in ["title", "height", "blocks", "html"] {
+            block.remove(key);
+        }
+        let mut block = Value::Object(block);
+        tidy_block(&mut block);
+        if known_block_type(&block["type"]) {
+            out.retain(|key, _| key == "title");
+            out.insert("blocks".into(), json!([block]));
+        }
+    }
+    if let Some(blocks) = out.get_mut("blocks") {
+        if blocks.is_object() {
+            *blocks = json!([blocks.take()]);
+        }
+        blocks.as_array_mut().into_iter().flatten().for_each(tidy_block);
+    }
+    if out.get("title").map_or(true, Value::is_null) {
+        let titled = out.get("blocks").and_then(Value::as_array).and_then(|blocks| {
+            blocks.iter().find_map(|b| b["title"].as_str().filter(|t| !t.trim().is_empty()))
+        });
+        if let Some(title) = titled.map(str::to_string) {
+            out.insert("title".into(), title.into());
+        }
+    }
+    Value::Object(out)
+}
+
+fn known_block_type(kind: &Value) -> bool {
+    kind.as_str().is_some_and(|kind| INLINE_VISUAL_BLOCK_TYPES.contains(&kind))
+}
+
+fn tidy_block(block: &mut Value) {
+    let Some(fields) = block.as_object_mut() else {
+        return;
+    };
+    if !fields.contains_key("type") && fields.get("kind").is_some_and(known_block_type) {
+        if let Some(kind) = fields.remove("kind") {
+            fields.insert("type".into(), kind);
+        }
+    }
+    match fields.get("type").and_then(Value::as_str) {
+        Some("table") => tidy_table(fields),
+        Some("tabs") => {
+            let tabs = fields.get_mut("tabs").and_then(Value::as_array_mut);
+            for tab in tabs.into_iter().flatten() {
+                let blocks = tab.get_mut("blocks").and_then(Value::as_array_mut);
+                blocks.into_iter().flatten().for_each(tidy_block);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tidy_table(table: &mut serde_json::Map<String, Value>) {
+    let Some(columns) = table.get_mut("columns").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for column in columns.iter_mut().filter(|column| column.is_string()) {
+        *column = json!({ "label": column.take() });
+    }
+    // A row object names its cells by the column's key or label.
+    let columns = columns.clone();
+    let index_of = |name: &str| {
+        let by = |field: &str| {
+            let mut found = (0..columns.len()).filter(|i| columns[*i][field] == name);
+            found.next().filter(|_| found.next().is_none())
+        };
+        by("key").or_else(|| by("label"))
+    };
+    let rows = table.get_mut("rows").and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten() {
+        let Some(cells) = row.as_object() else {
+            continue;
+        };
+        let mut filled = vec![Value::Null; columns.len()];
+        let mut used = HashSet::new();
+        let certain = !cells.is_empty()
+            && cells.iter().all(|(name, cell)| {
+                index_of(name).is_some_and(|index| {
+                    filled[index] = cell.clone();
+                    used.insert(index)
+                })
+            });
+        if certain {
+            *row = Value::Array(filled);
+        }
+    }
+}
+
 fn read_draft(args: &Value) -> Result<Draft, ToolFailure> {
+    let args = &tidy_args(args);
     let Some(raw_title) = args.get("title").and_then(Value::as_str) else {
         return Err("Argument \"title\" must be a non-empty string.".into());
     };
@@ -589,6 +707,46 @@ mod tests {
                 .height,
             320.0
         );
+    }
+
+    #[test]
+    fn certain_slips_are_put_right_and_others_still_fail() {
+        let table = r#"{"blocks":[{"type":"table","columns":[{"label":"A"},{"label":"B"}],"rows":[["1","2"],["3",null]]}]}"#;
+        let columns = json!([{ "key": "a", "label": "A" }, { "key": "b", "label": "B" }]);
+        for sent in [
+            json!({ "kind": "table", "title": "T", "columns": ["A", "B"], "rows": [["1", "2"], ["3", null]] }),
+            json!({ "title": "T", "blocks": [{ "type": "table", "columns": columns, "rows": [{ "b": "2", "a": "1" }, { "a": "3" }] }] }),
+            json!({ "title": "T", "html": "", "blocks": { "type": "table", "columns": ["A", "B"], "rows": [{ "A": "1", "B": "2" }, ["3", null]] } }),
+        ] {
+            let draft = read_draft(&sent).unwrap_or_else(|error| panic!("{sent}: {error:?}"));
+            assert_eq!((draft.title.as_str(), draft.source.as_str()), ("T", table));
+        }
+        let tabs = json!({ "title": "T", "blocks": [{ "type": "tabs", "tabs": [
+            { "label": "a", "blocks": [{ "kind": "markdown", "text": "x" }] },
+            { "label": "b", "blocks": [{ "type": "table", "columns": ["A"], "rows": [["1"]] }] },
+        ] }] });
+        assert!(read_draft(&tabs).is_ok());
+        let titled = json!({ "blocks": [{ "type": "markdown", "text": "x" }, { "type": "callout", "title": "Note", "text": "y" }] });
+        assert_eq!(read_draft(&titled).unwrap().title, "Note");
+        let page = json!({ "title": "T", "blocks": [], "html": "<p>x</p>", "height": 200 });
+        let page = read_draft(&page).unwrap();
+        assert_eq!((page.format, page.height), ("html", 200.0));
+
+        // Two meanings, or none: the error says what is wrong.
+        let row = |columns: Value, row: Value| {
+            text(read_draft(
+                &json!({ "title": "T", "blocks": [{ "type": "table", "columns": columns, "rows": [row] }] }),
+            ))
+        };
+        assert!(row(json!(["A", "B"]), json!({ "A": 1, "C": 2 })).contains("Expected array, got {"));
+        assert!(row(json!(["A", "A"]), json!({ "A": 1 })).contains("Expected array, got {"));
+        assert!(row(json!(["A", "B"]), json!([1])).contains("row 0 has 1 cells for 2 columns"));
+        let both = json!({ "title": "T", "html": "<p>x</p>", "blocks": [{ "type": "markdown", "text": "x" }] });
+        assert_eq!(text(read_draft(&both)), "Send exactly one of \"blocks\" or \"html\".");
+        let nested = json!({ "type": "table", "data": { "headers": ["a"], "rows": [["1"]] } });
+        assert_eq!(text(read_draft(&nested)), "Argument \"title\" must be a non-empty string.");
+        let unknown = json!({ "title": "T", "kind": "pie", "items": [] });
+        assert_eq!(text(read_draft(&unknown)), "Send exactly one of \"blocks\" or \"html\".");
     }
 
     #[test]

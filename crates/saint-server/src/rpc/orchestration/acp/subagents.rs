@@ -3,7 +3,7 @@
 //! subagent says, thinks and does is read there and goes to a child thread of its own.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     time::{Duration, Instant},
@@ -24,14 +24,15 @@ use super::{
 use crate::tool_rows::AcpCalls;
 
 /// How long after its launch a subagent has to show up.
-const ARRIVAL: Duration = Duration::from_secs(20);
+const ARRIVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
-/// A call that started a subagent which is not known yet.
+/// A call to start a subagent which is not known yet.
 struct Launch {
     call: String,
     role: String,
     prompt: String,
-    at: Instant,
+    /// When the agent called it done. A subagent may show up before that.
+    done: Option<Instant>,
 }
 
 /// One conversation: the turn's own, then its subagents.
@@ -52,6 +53,8 @@ struct Conversation {
     launches: Vec<Launch>,
     /// Calls without a result, in the order the results come: tool, update.
     open: VecDeque<(String, Value)>,
+    /// Its commands that go on in the background. It is woken when one ends.
+    tasks: HashSet<String>,
     /// What the opener's call last said of it.
     told: &'static str,
 }
@@ -69,6 +72,7 @@ impl Conversation {
             calls: AcpCalls::default(),
             launches: Vec::new(),
             open: VecDeque::new(),
+            tasks: HashSet::new(),
             told: "",
         }
     }
@@ -113,6 +117,21 @@ fn message_of(step: &Value) -> Option<&str> {
     let (heading, message) = step["content"].as_str()?.split_once(" content=")?;
     heading.contains("[Message] ").then_some(())?;
     text_of(message.split("\n</SYSTEM_MESSAGE>").next()?)
+}
+
+/// The background command a step started.
+fn started_task(step: &Value) -> Option<&str> {
+    let said = (step["status"] == "RUNNING").then(|| step["content"].as_str())??;
+    said.split_once("background task with task id: ")?
+        .1
+        .split_whitespace()
+        .next()
+}
+
+/// The background command a system message says is over.
+fn ended_task(message: &str) -> Option<&str> {
+    let (task, rest) = message.strip_prefix("Task id \"")?.split_once('"')?;
+    (rest.starts_with(" finished") || rest.starts_with(" was ")).then_some(task)
 }
 
 fn text_of(value: &str) -> Option<&str> {
@@ -215,14 +234,40 @@ impl Subagents {
         is_conversation_id(id) && self.log(id).is_some_and(|log| log.is_file())
     }
 
+    /// The agent is starting a subagent with this call.
+    pub fn launching(&mut self, update: &Value) {
+        if self.brain.is_none() || self.known.is_empty() {
+            return;
+        }
+        let call = update["toolCallId"].as_str().unwrap_or_default();
+        if update["status"] == "failed" {
+            self.known[0].launches.retain(|launch| launch.call != call);
+        } else if !self
+            .known
+            .iter()
+            .any(|known| known.call.as_deref() == Some(call))
+        {
+            self.known[0].launch(call, &update["rawInput"], false);
+        }
+    }
+
     /// The agent calls a subagent done once it has started: keeps that call open until it is.
     pub fn launched(&mut self, update: &mut Value) {
         if self.brain.is_none() || self.known.is_empty() || update["status"] != "completed" {
             return;
         }
+        let call = update["toolCallId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let mut children = self.known.iter();
+        let child = children.find(|known| known.call.as_deref() == Some(call.as_str()));
+        match child.map(|child| child.told) {
+            Some("running") => {}
+            Some(_) => return,
+            None => self.known[0].launch(&call, &update["rawInput"], true),
+        }
         update["status"] = json!("in_progress");
-        let call = update["toolCallId"].as_str().unwrap_or_default();
-        self.known[0].launch(call, &update["rawInput"]);
     }
 
     /// Shows what the subagents did since the last look. `calls` are those of the turn itself.
@@ -243,14 +288,16 @@ impl Subagents {
                 for step in &steps {
                     self.show(turn, emit_delta, at, step);
                 }
-                if !steps.is_empty() && !self.known[at].working {
-                    self.settle(turn, calls, at, "completed");
+                if !steps.is_empty() {
+                    let working = self.known[at].working;
+                    let state = if working { "running" } else { "completed" };
+                    self.settle(turn, calls, at, state);
                 }
             }
             at += 1;
         }
         for at in 0..self.known.len() {
-            let late = |launch: &Launch| launch.at.elapsed() > ARRIVAL;
+            let late = |launch: &Launch| launch.done.is_some_and(|at| at.elapsed() > ARRIVAL);
             while let Some(gone) = self.known[at].launches.iter().position(late) {
                 let launch = self.known[at].launches.remove(gone);
                 self.report(turn, calls, at, &launch.call, "completed", Map::new());
@@ -292,10 +339,10 @@ impl Subagents {
     /// Gives a conversation its thread and ties it to the call that started it.
     fn arrive(&mut self, turn: &AcpTurn<'_>, calls: &mut AcpCalls, at: usize, steps: &[Value]) {
         let conversation = &mut self.known[at];
-        conversation.working = true;
         if conversation.thread.is_some() {
             return;
         }
+        conversation.working = true;
         let (id, opener) = (conversation.id.clone(), conversation.opener);
         let fresh = !std::mem::take(&mut conversation.resting);
         let role = self.role(opener, &id);
@@ -325,11 +372,18 @@ impl Subagents {
         self.settle(turn, calls, at, "running");
     }
 
-    /// Tells the opener's call how its subagent is doing.
+    /// Shows how a subagent is doing, on its thread and on the opener's call.
     fn settle(&mut self, turn: &AcpTurn<'_>, calls: &mut AcpCalls, at: usize, state: &'static str) {
         let conversation = &mut self.known[at];
         if std::mem::replace(&mut conversation.told, state) == state {
             return;
+        }
+        if conversation.thread.is_some() {
+            let id = &conversation.id;
+            match state {
+                "running" => self.threads.begin(turn.state, id, turn.turn_id),
+                _ => self.threads.settle(turn.state, id, state, None),
+            }
         }
         let Some(call) = conversation.call.clone() else {
             return;
@@ -382,6 +436,11 @@ impl Subagents {
         if step["source"] == "SYSTEM" {
             if let Some(message) = message_of(step) {
                 conversation.working = true;
+                // Word of its own command, not of its opener.
+                if let Some(task) = ended_task(message) {
+                    conversation.tasks.remove(task);
+                    return;
+                }
                 if let Some(thread) = &thread {
                     let key = number.to_string();
                     self.threads.record_brief(state, thread, &key, message);
@@ -393,8 +452,14 @@ impl Subagents {
             let Some((tool, mut update)) = conversation.open.pop_front() else {
                 return;
             };
+            if let Some(task) = started_task(step) {
+                conversation.tasks.insert(task.to_string());
+            }
             // Its report to the opener is the last thing the opener waits for.
             let reported = tool == "send_message" && update["rawInput"]["Recipient"] == opener;
+            if reported {
+                conversation.tasks.clear();
+            }
             conversation.working = !(reported && conversation.open.is_empty());
             let failed = matches!(
                 step["status"].as_str(),
@@ -422,7 +487,7 @@ impl Subagents {
             return;
         }
         let asked = step["tool_calls"].as_array().cloned().unwrap_or_default();
-        conversation.working = !asked.is_empty();
+        conversation.working = !asked.is_empty() || !conversation.tasks.is_empty();
         if let Some(thread) = &thread {
             let stream = self.streams.stream(thread);
             if let Some(thought) = text(&step["thinking"]) {
@@ -442,7 +507,7 @@ impl Subagents {
             let call = format!("{}:{number}:{place}", conversation.id);
             let mut input = asked["args"].clone();
             if tool == "invoke_subagent" {
-                conversation.launch(&call, &input);
+                conversation.launch(&call, &input, true);
             }
             if input.is_object() {
                 input["_toolName"] = json!(tool);
@@ -473,13 +538,27 @@ impl Subagents {
 }
 
 impl Conversation {
-    fn launch(&mut self, call: &str, input: &Value) {
-        let said = |key: &str| text(&input[key]).unwrap_or_default().to_string();
-        self.launches.push(Launch {
-            call: call.to_string(),
-            role: said("Role"),
-            prompt: said("Prompt"),
-            at: Instant::now(),
+    fn launch(&mut self, call: &str, input: &Value, done: bool) {
+        let said = |key: &str| text(&input[key]).map(str::to_string);
+        let place = self.launches.iter().position(|launch| launch.call == call);
+        let place = place.unwrap_or_else(|| {
+            self.launches.push(Launch {
+                call: call.to_string(),
+                role: String::new(),
+                prompt: String::new(),
+                done: None,
+            });
+            self.launches.len() - 1
         });
+        let launch = &mut self.launches[place];
+        if let Some(role) = said("Role") {
+            launch.role = role;
+        }
+        if let Some(prompt) = said("Prompt") {
+            launch.prompt = prompt;
+        }
+        if done && launch.done.is_none() {
+            launch.done = Some(Instant::now());
+        }
     }
 }

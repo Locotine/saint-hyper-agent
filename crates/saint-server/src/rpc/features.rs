@@ -1,5 +1,5 @@
 //! Native RPC handlers for `terminal.*`, `todo.*`, `automation.*`, `flow.*`,
-//! `ledger.*`, `sap.*`, `cyberSecurity.*`, `learning.*`, and `projectAgent.*`.
+//! `ledger.*`, `sap.*`, `cyberSecurity.*`, `learning.*`, `library.*`, and `projectAgent.*`.
 
 use std::{
     path::{Path, PathBuf},
@@ -1112,6 +1112,11 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(crate::learning::handle(&state, m).await)
         }
 
+        // --- Library: the files of every chat ---
+        m if m.starts_with("library.") => {
+            RpcOutcome::Unary(crate::file_library::handle(&state, m, payload).await)
+        }
+
         // --- Project Agents / Hubs (+ Library) ---
         m if m.starts_with("projectAgent.") => {
             RpcOutcome::Unary(crate::project_agent::handle(&state, m, payload).await)
@@ -1659,6 +1664,7 @@ pub fn spawn_automation_scheduler(state: AppState) {
     // Inactive threads are archived and managed worktrees pruned five minutes after
     // startup, then daily (TypeScript `startThreadRetentionJob`).
     crate::thread_retention::spawn_retention_job(&state);
+    crate::claude_model_catalog::spawn_updates(Arc::new(state.clone()));
     // Deleted threads a crash or an older build left unpurged (TypeScript
     // `ThreadDeletionReactor` startup sweep).
     crate::thread_purge::spawn_startup_sweep(&state);
@@ -4358,15 +4364,36 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(verified["intact"], true);
-        // flow.started, node.started, node.failed, flow.failed, then the live flow's
-        // flow.started, node.started, flow.paused, flow.resumed, flow.cancelled.
-        assert_eq!(verified["count"], 9);
         let exported = call_unary(&state, "ledger.export", json!({}))
             .await
             .unwrap();
-        let header: Value =
-            serde_json::from_str(exported["jsonl"].as_str().unwrap().lines().next().unwrap())
-                .unwrap();
+        let mut lines = exported["jsonl"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let header = lines.next().unwrap();
+        let mut kinds: Vec<String> = lines
+            .map(|entry| entry["kind"].as_str().unwrap().to_string())
+            .collect();
+        // Cancelling also stops the live node's turn; how it ended is recorded once it stops.
+        if kinds.len() == 10 {
+            assert_eq!(kinds.pop().unwrap(), "node.failed");
+        }
+        assert_eq!(
+            kinds,
+            [
+                "flow.started",
+                "node.started",
+                "node.failed",
+                "flow.failed",
+                "flow.started",
+                "node.started",
+                "flow.paused",
+                "flow.resumed",
+                "flow.cancelled",
+            ]
+        );
         assert_eq!(header["algorithm"], "sha256+ed25519");
         assert!(
             header["publicKeyPem"]

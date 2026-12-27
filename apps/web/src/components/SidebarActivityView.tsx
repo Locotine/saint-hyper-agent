@@ -45,6 +45,9 @@ import {
 } from "../sidebarRowStyles";
 import { resolveThreadPullRequestFallback } from "../hooks/useThreadPullRequests";
 import { useThreadIdsWithPendingDraft } from "../composerDraftStore";
+import { arraysShallowEqual } from "../storeNormalization";
+import { setsEqual, useStableValue } from "../hooks/useStableValue";
+import { useWindowedList } from "../hooks/useWindowedList";
 import type { Project, SidebarThreadSummary } from "../types";
 import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
 import { ProviderIcon } from "./ProviderIcon";
@@ -114,6 +117,31 @@ const ACTIVITY_LIST_BASE_LIMIT = 20;
 const ACTIVITY_LIST_PAGE_SIZE = 20;
 const EMPTY_PROJECT_GROUPS: ActivityProjectGroup[] = [];
 const EMPTY_THREADS: SidebarThreadSummary[] = [];
+/** The box of a row; an unmounted row keeps the same one. */
+const ACTIVITY_ROW_BOX_CLASS_NAME = "flex w-full min-w-0 flex-col gap-1 px-2.5 py-2";
+
+function isWorktreeThread(thread: SidebarThreadSummary): boolean {
+  return (
+    resolveThreadEnvironmentMode({
+      envMode: thread.envMode,
+      worktreePath: thread.worktreePath,
+    }) === "worktree"
+  );
+}
+
+/** Holds the height of an `ActivityThreadRow` that is scrolled out of reach. */
+function ActivityRowPlaceholder(props: { hasChip: boolean }) {
+  // The row's live PR lookup stops with it, so keep the height it had when it left.
+  const [hasChip] = useState(props.hasChip);
+  return (
+    <div className={cn(ACTIVITY_ROW_BOX_CLASS_NAME, "invisible")}>
+      <span className="text-ui leading-5">&nbsp;</span>
+      <span className={cn("flex items-center text-ui-sm", hasChip && "min-h-5")}>
+        <span>&nbsp;</span>
+      </span>
+    </div>
+  );
+}
 
 /** Keeps a row action (pin, archive, done) from also opening the thread. */
 function stopRowActivation(event: MouseEvent) {
@@ -125,7 +153,7 @@ export const ActivityThreadRow = memo(function ActivityThreadRow({
   thread,
   project,
   isActive,
-  isOpen = isActive,
+  isOpen: isOpenProp,
   isSettled,
   isPinned,
   hasPendingDraft,
@@ -166,13 +194,10 @@ export const ActivityThreadRow = memo(function ActivityThreadRow({
   renderHoverCard: (anchorId: string) => ReactNode;
   rowRef?: Ref<HTMLButtonElement>;
 }) {
+  const isOpen = isOpenProp ?? isActive;
   const provider = thread.session?.provider ?? thread.modelSelection.provider;
   const branch = resolveThreadDisplayBranch(thread);
-  const isWorktree =
-    resolveThreadEnvironmentMode({
-      envMode: thread.envMode,
-      worktreePath: thread.worktreePath,
-    }) === "worktree";
+  const isWorktree = isWorktreeThread(thread);
   const hoverAnchorId = createSidebarThreadHoverAnchorId({
     scope: "activity",
     threadId: thread.id,
@@ -221,7 +246,8 @@ export const ActivityThreadRow = memo(function ActivityThreadRow({
           onDragEnd={endThreadDrag}
           data-testid={`activity-thread-${thread.id}`}
           className={cn(
-            "flex w-full min-w-0 cursor-pointer flex-col gap-1 rounded-lg px-2.5 py-2 text-left select-none",
+            ACTIVITY_ROW_BOX_CLASS_NAME,
+            "cursor-pointer rounded-lg text-left select-none",
             SIDEBAR_ROW_FOCUS_CLASS_NAME,
             isActive ? SIDEBAR_ROW_ACTIVE_CLASS_NAME : SIDEBAR_ROW_HOVER_CLASS_NAME,
             isSettled && "opacity-55 transition-opacity hover:opacity-85",
@@ -375,7 +401,7 @@ export function SidebarSnoozedThreadsSection({
   threads,
   renderThreadRow,
   onVisibleThreadIdsChange,
-  remoteRows = NO_REMOTE_ROWS,
+  remoteRows: remoteRowsProp,
 }: {
   threads: readonly SidebarThreadSummary[];
   renderThreadRow: (thread: SidebarThreadSummary) => ReactNode;
@@ -383,6 +409,7 @@ export function SidebarSnoozedThreadsSection({
   /** Connected hosts' snoozed threads, listed after this computer's. */
   remoteRows?: readonly ReactNode[];
 }) {
+  const remoteRows = remoteRowsProp ?? NO_REMOTE_ROWS;
   const [open, setOpen] = useState(false);
   const [extraPages, setExtraPages] = useState(0);
   const paging = resolveSidebarThreadListPaging({
@@ -395,12 +422,10 @@ export function SidebarSnoozedThreadsSection({
     () => (open ? threads.slice(0, paging.previewLimit).map((thread) => thread.id) : []),
     [open, paging.previewLimit, threads],
   );
-  const visibleThreadIdsFingerprint = visibleThreadIds.join("\0");
-  const visibleThreadIdsRef = useRef(visibleThreadIds);
-  visibleThreadIdsRef.current = visibleThreadIds;
+  const stableVisibleThreadIds = useStableValue(visibleThreadIds, arraysShallowEqual);
   useEffect(() => {
-    onVisibleThreadIdsChange?.(visibleThreadIdsRef.current);
-  }, [onVisibleThreadIdsChange, visibleThreadIdsFingerprint]);
+    onVisibleThreadIdsChange?.(stableVisibleThreadIds);
+  }, [onVisibleThreadIdsChange, stableVisibleThreadIds]);
   useEffect(
     () => () => {
       onVisibleThreadIdsChange?.([]);
@@ -583,7 +608,7 @@ export function SidebarActivityView({
   remoteSnoozedRows,
   projectById,
   activeThreadId,
-  visualActiveThreadId = activeThreadId,
+  visualActiveThreadId: visualActiveThreadIdProp,
   pinnedThreadIdSet,
   settledOverrideByThreadId,
   threadsHydrated,
@@ -605,6 +630,7 @@ export function SidebarActivityView({
   prByThreadId,
   threadJumpLabelByThreadId,
   onVisibleThreadIdsChange,
+  onOffscreenThreadIdsChange,
   groupMode,
   onChangeGroupMode,
   onCreateChat,
@@ -626,6 +652,8 @@ export function SidebarActivityView({
   prByThreadId: ReadonlyMap<ThreadId, OrchestrationThreadPullRequest | null>;
   threadJumpLabelByThreadId: ReadonlyMap<ThreadId, string>;
   onVisibleThreadIdsChange: (threadIds: readonly ThreadId[]) => void;
+  /** Listed rows that are scrolled out of reach, so nothing needs to be polled for them. */
+  onOffscreenThreadIdsChange?: (threadIds: ReadonlySet<ThreadId>) => void;
   groupMode: ActivityGroupMode;
   onChangeGroupMode: (mode: ActivityGroupMode) => void;
   resolveThreadStatus: (thread: SidebarThreadSummary) => ThreadStatusPill | null;
@@ -657,6 +685,8 @@ export function SidebarActivityView({
   /** Same "Add project" action the Projects section header runs. */
   onAddProject: () => void;
 }) {
+  const visualActiveThreadId =
+    visualActiveThreadIdProp === undefined ? activeThreadId : visualActiveThreadIdProp;
   const [pinnedOpen, setPinnedOpen] = useState(true);
   const [earlierOpen, setEarlierOpen] = useState(false);
   const [earlierExtraPages, setEarlierExtraPages] = useState(0);
@@ -847,6 +877,26 @@ export function SidebarActivityView({
       }),
     [visualActiveThreadId, model.settled, settledOpen, settledPaging.previewLimit],
   );
+  // The always-open sections can list any number of rows; the folding ones are paged.
+  const windowedThreads =
+    groupMode === "project"
+      ? pagedProjectGroups.flatMap((group) => group.threads)
+      : [...priorityThreads, ...draftThreads, ...dateBuckets.today, ...dateBuckets.yesterday];
+  const windowedRows = useWindowedList(windowedThreads.map((thread) => thread.id));
+  const { mounted: mountedRowIds } = windowedRows;
+  const offscreenThreadIds = useStableValue(
+    new Set(
+      mountedRowIds === null
+        ? []
+        : windowedThreads
+            .filter((thread) => !mountedRowIds.has(thread.id) && thread.id !== visualActiveThreadId)
+            .map((thread) => thread.id),
+    ),
+    setsEqual,
+  );
+  useEffect(() => {
+    onOffscreenThreadIdsChange?.(offscreenThreadIds);
+  }, [offscreenThreadIds, onOffscreenThreadIdsChange]);
   // The open thread stays on screen even when its section is collapsed.
   const revealedThreads = useMemo(
     () => ({
@@ -924,11 +974,10 @@ export function SidebarActivityView({
     });
     return () => window.cancelAnimationFrame(frameId);
   }, [activeRevealKey, visibleThreadIdsFingerprint]);
-  const visibleThreadIdsRef = useRef(visibleThreadIds);
-  visibleThreadIdsRef.current = visibleThreadIds;
+  const stableVisibleThreadIds = useStableValue(visibleThreadIds, arraysShallowEqual);
   useEffect(() => {
-    onVisibleThreadIdsChange(visibleThreadIdsRef.current);
-  }, [onVisibleThreadIdsChange, visibleThreadIdsFingerprint]);
+    onVisibleThreadIdsChange(stableVisibleThreadIds);
+  }, [onVisibleThreadIdsChange, stableVisibleThreadIds]);
   useEffect(
     () => () => {
       onVisibleThreadIdsChange([]);
@@ -941,6 +990,19 @@ export function SidebarActivityView({
       onMarkThreadRead(thread.id, resolveActivityThreadReadAt(thread));
     }
   };
+
+  const resolveRowPullRequest = (thread: SidebarThreadSummary) =>
+    // An explicit null from the resolver means the persisted PR was ruled out (e.g. the
+    // checkout moved on); falling back to raw lastKnownPr would resurrect that stale
+    // badge. Rows not yet covered (revealed by paging or scrolling a paint before the
+    // parent's map catches up) get the same resolution without live status instead.
+    prByThreadId.has(thread.id)
+      ? (prByThreadId.get(thread.id) ?? null)
+      : resolveThreadPullRequestFallback({
+          branch: thread.branch,
+          hasDedicatedWorktree: thread.worktreePath !== null,
+          lastKnownPr: thread.lastKnownPr ?? null,
+        });
 
   const renderRow = (
     thread: SidebarThreadSummary,
@@ -956,19 +1018,7 @@ export function SidebarActivityView({
       isSettled={isSettled}
       isPinned={pinnedThreadIdSet.has(thread.id)}
       hasPendingDraft={draftThreadIdSet.has(scopeLocalThread(thread.id))}
-      pr={
-        // An explicit null from the resolver means the persisted PR was ruled out (e.g. the
-        // checkout moved on); falling back to raw lastKnownPr would resurrect that stale
-        // badge. Rows not yet covered (revealed by paging a paint before the parent's map
-        // catches up) get the same resolution without live status instead.
-        prByThreadId.has(thread.id)
-          ? (prByThreadId.get(thread.id) ?? null)
-          : resolveThreadPullRequestFallback({
-              branch: thread.branch,
-              hasDedicatedWorktree: thread.worktreePath !== null,
-              lastKnownPr: thread.lastKnownPr ?? null,
-            })
-      }
+      pr={resolveRowPullRequest(thread)}
       status={resolveThreadStatus(thread)}
       threadJumpLabel={threadJumpLabelByThreadId.get(thread.id) ?? null}
       onOpen={() => onOpenThread(thread.id)}
@@ -990,6 +1040,27 @@ export function SidebarActivityView({
   const renderActiveRow = (thread: SidebarThreadSummary) =>
     renderRow(thread, isThreadSettledForActivity(thread, settledOverrideByThreadId));
 
+  const renderWindowedRow = (thread: SidebarThreadSummary) => {
+    if (mountedRowIds === null) return renderActiveRow(thread);
+    const offscreen = offscreenThreadIds.has(thread.id);
+    return (
+      <div
+        key={thread.id}
+        ref={windowedRows.slotRef}
+        data-window-key={thread.id}
+        aria-hidden={offscreen ? true : undefined}
+      >
+        {offscreen ? (
+          <ActivityRowPlaceholder
+            hasChip={isWorktreeThread(thread) || resolveRowPullRequest(thread) !== null}
+          />
+        ) : (
+          renderActiveRow(thread)
+        )}
+      </div>
+    );
+  };
+
   // The placeholder speaks for the whole surface, so it may only appear when no
   // section has rows — a feed with nothing active but a populated Pinned or Done
   // section is not empty.
@@ -1007,7 +1078,7 @@ export function SidebarActivityView({
         : "No activity for this project";
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3" {...windowedRows.handlers}>
       {scopedPinnedThreads.length > 0 ? (
         <SidebarCollapsibleSection
           label="Pinned"
@@ -1081,7 +1152,7 @@ export function SidebarActivityView({
                 : {})}
             />
             <div className="flex flex-col gap-0.5">
-              {visibleThreads.map(renderActiveRow)}
+              {visibleThreads.map(renderWindowedRow)}
               <SidebarShowMoreRow
                 canShowMore={paging.canShowMore}
                 canShowLess={paging.canShowLess}
@@ -1110,26 +1181,28 @@ export function SidebarActivityView({
           {priorityThreads.length > 0 ? (
             <div>
               <SidebarSectionLabel label="Priority" />
-              <div className="flex flex-col gap-0.5">{priorityThreads.map(renderActiveRow)}</div>
+              <div className="flex flex-col gap-0.5">{priorityThreads.map(renderWindowedRow)}</div>
             </div>
           ) : null}
           {draftThreads.length > 0 ? (
             <div>
               <SidebarSectionLabel label="Drafts" />
-              <div className="flex flex-col gap-0.5">{draftThreads.map(renderActiveRow)}</div>
+              <div className="flex flex-col gap-0.5">{draftThreads.map(renderWindowedRow)}</div>
             </div>
           ) : null}
           {dateBuckets.today.length > 0 ? (
             <div>
               <SidebarSectionLabel label="Today" />
-              <div className="flex flex-col gap-0.5">{dateBuckets.today.map(renderActiveRow)}</div>
+              <div className="flex flex-col gap-0.5">
+                {dateBuckets.today.map(renderWindowedRow)}
+              </div>
             </div>
           ) : null}
           {dateBuckets.yesterday.length > 0 ? (
             <div>
               <SidebarSectionLabel label="Yesterday" />
               <div className="flex flex-col gap-0.5">
-                {dateBuckets.yesterday.map(renderActiveRow)}
+                {dateBuckets.yesterday.map(renderWindowedRow)}
               </div>
             </div>
           ) : null}

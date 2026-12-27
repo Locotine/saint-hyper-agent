@@ -1,6 +1,9 @@
 //! What OpenCode's own subagents say, think and do, each in a child thread of its own.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use serde_json::{json, Value};
 
@@ -27,6 +30,8 @@ pub(super) struct Subagents {
     early: HashMap<String, Vec<Value>>,
     /// The calls that left their subagent working in the background, by its session.
     background: HashMap<String, Value>,
+    /// Sessions the user stopped, until they say they ended.
+    stopped: HashSet<String>,
 }
 
 impl Subagents {
@@ -39,6 +44,16 @@ impl Subagents {
             roles: HashMap::new(),
             early: HashMap::new(),
             background: HashMap::new(),
+            stopped: HashSet::new(),
+        }
+    }
+
+    /// The user stops this subagent, or the stop was refused.
+    pub fn stop(&mut self, session: &str, stops: bool) {
+        if stops {
+            self.stopped.insert(session.to_string());
+        } else {
+            self.stopped.remove(session);
         }
     }
 
@@ -51,7 +66,9 @@ impl Subagents {
         part: &Value,
     ) {
         let state = &part["state"];
-        if state["metadata"]["background"] == true && state["metadata"]["ended"].is_null() {
+        let ended = text(&state["metadata"]["ended"]);
+        let in_background = state["metadata"]["background"] == true && ended.is_none();
+        if in_background {
             self.background.insert(session.to_string(), part.clone());
         }
         let input = &state["input"];
@@ -71,6 +88,22 @@ impl Subagents {
         {
             self.threads
                 .record_brief(turn.state, &thread, call, &prompt);
+        }
+        let threads = &mut self.threads;
+        let ends = ended.is_some()
+            || matches!(text(&state["status"]), Some("completed" | "error")) && !in_background;
+        if ends && self.stopped.remove(session) {
+            return threads.settle(turn.state, session, "stopped", None);
+        }
+        match (text(&state["status"]), ended) {
+            (_, Some(ended)) => threads.settle(turn.state, session, ended, None),
+            (Some("completed"), None) if !in_background => {
+                threads.settle(turn.state, session, "completed", None);
+            }
+            (Some("error"), None) => {
+                threads.settle(turn.state, session, "failed", text(&state["error"]));
+            }
+            _ => threads.begin(turn.state, session, turn.turn_id),
         }
     }
 
@@ -190,6 +223,7 @@ impl Subagents {
         self.threads.ensure_child(turn.state, session, None, None)
     }
 
+    /// The turn is over, and with it every subagent.
     pub fn close(&mut self, turn: &OpenCodeTurn<'_>, finished: bool) {
         self.streams.flush(
             turn.state,
@@ -198,5 +232,7 @@ impl Subagents {
             &emit_reasoning_activity,
             &emit_activity,
         );
+        let status = if finished { "completed" } else { "stopped" };
+        self.threads.settle_all(turn.state, status);
     }
 }

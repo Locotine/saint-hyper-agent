@@ -280,7 +280,8 @@ impl<'a> CodeMode<'a> {
             }
         };
         let Some(connector) = &entry.connector else {
-            let result = super::call(self.state, Some(caller), &entry.tool_name, args)
+            let result = super::IN_SNIPPET
+                .scope((), super::call(self.state, Some(caller), &entry.tool_name, args))
                 .await
                 .ok_or_else(|| {
                     format!(
@@ -498,6 +499,56 @@ mod tests {
                 .any(|(_, params, _)| params["name"] == "create_issue")
         };
         assert!(!created(&upstream.calls.lock().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn snippets_change_files_only_as_direct_calls_may() {
+        let (state, _tmp, root) = super::super::fast_file_tools_test_setup();
+        let upstream = FakeUpstream::default();
+        let write = json!({ "code": "return await api.saint.code.writeFile({ path: 'made.txt', content: 'x' })" });
+        let check = json!({ "code": "return await api.saint.code.runCheck({ command: 'node', args: ['-e', \"require('fs').writeFileSync('ran.txt','')\"] })" });
+
+        let reader = caller("t-ro", false);
+        let mut late = caller("t-1", true);
+        late.turn_id = Some("old-turn".to_string());
+        for (who, reason) in [(&reader, "not authorized for workspace:write"), (&late, "caller_turn_inactive")] {
+            let mode = CodeMode::new(&state, who, &[], &upstream);
+            for code in [&write, &check] {
+                let refused = answer(&mode.call(EXECUTE_TOOL, code).await);
+                assert_eq!(refused["ok"], false);
+                let message = refused["message"].as_str().unwrap();
+                assert!(message.contains(reason) || message.contains("Unknown API method"), "{message}");
+            }
+        }
+        assert!(!root.join("made.txt").exists() && !root.join("ran.txt").exists());
+
+        let owner = caller("t-1", true);
+        let mode = CodeMode::new(&state, &owner, &[], &upstream);
+        let made = answer(&mode.call(EXECUTE_TOOL, &write).await);
+        assert_eq!(made["ok"], true, "{made}");
+        assert!(root.join("made.txt").exists());
+        let outside = json!({ "code": "return await api.saint.code.writeFile({ path: '../out.txt', content: 'x' })" });
+        assert_eq!(answer(&mode.call(EXECUTE_TOOL, &outside).await)["ok"], false);
+        assert!(!root.parent().unwrap().join("out.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_read_in_a_snippet_is_not_taken_for_shown() {
+        let (state, _tmp, root) = super::super::fast_file_tools_test_setup();
+        std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+        let upstream = FakeUpstream::default();
+        let owner = caller("t-1", true);
+        let mode = CodeMode::new(&state, &owner, &[], &upstream);
+        let count = json!({ "code": "
+            const read = () => api.saint.code.read({ path: 'notes.txt' });
+            const [first, second] = [await read(), await read()];
+            return [first.content.length > 0, second.content === first.content];
+        " });
+        let run = answer(&mode.call(EXECUTE_TOOL, &count).await);
+        assert_eq!(run["result"], json!([true, true]), "{run}");
+        let direct = || super::super::call(&state, Some(&owner), "saint_code_read", json!({ "path": "notes.txt" }));
+        assert!(answer(&direct().await.unwrap())["content"].as_str().unwrap().contains("|two"));
+        assert_eq!(answer(&direct().await.unwrap())["unchanged"], true);
     }
 
     #[tokio::test]

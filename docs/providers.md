@@ -47,7 +47,20 @@ and Antigravity stop and your message goes ahead; with OpenCode it waits for the
 After a turn finishes, the empty composer shows what you might write next. Press **Tab** to insert
 it; nothing is sent until you send it. The request goes to the chat's own provider and account, on
 the machine where the chat runs, and costs a few tokens per turn (about 30,000 input tokens with
-Antigravity, whose CLI always sends its own instructions). Saint asks once per turn, only for turns
+Antigravity, whose CLI always sends its own instructions).
+
+Suggestions use the provider's cheapest model with Auto effort, whatever model the chat or the
+text generation setting uses:
+
+| Provider    | Model                                                                               |
+| ----------- | ----------------------------------------------------------------------------------- |
+| Claude      | Haiku                                                                               |
+| Codex       | GPT-6 Luna                                                                          |
+| Antigravity | Gemini Helium                                                                       |
+| OpenCode    | The lowest listed price of the same upstream provider; the chat's model if unpriced |
+
+If that model fails quickly, for example because a plan or gateway does not have it, Saint asks the
+chat's own model instead. Saint asks once per turn, only for turns
 that finished in the last five minutes, not on touch-only devices, and not in a Learn lesson, where
 it would give the answer away. Turn it off in
 **Settings → General → Prompt suggestions**.
@@ -296,13 +309,25 @@ New selections default to **Auto** across chat, automation, flows, and agent tas
 
 Subagents also run on Auto: Saint picks the effort from the task text for threads created with
 `saint_create_thread(s)` and for Claude's own Agent tool. An effort named in the launch, a
-`worker-*` type, or a user-defined agent keeps its own setting. Codex chooses the effort of its
+`worker-*` type, or a user-defined agent keeps its own setting. When the chat runs at a fixed
+effort, the level Saint picks for Claude's Agent tool is never higher than it; a chat on Auto sets
+no limit. Codex chooses the effort of its
 native subagents itself.
 
-The model picker's **Context Window** row lists the sizes the installed provider reports. Codex
-sizes come from its model catalog; Claude sizes come from asking the CLI per model, and the
-answers are stored for a day. A model with a single size, or one the account cannot use, shows no
-row. Agents can pass the same choice when they create a thread.
+The model picker's **Context Window** row offers every size the model can run with, from 100k up
+to its largest. Your choice applies to the chat and is remembered for the next new chat with a
+model that has that size; Auto leaves it to the provider. A larger window can use more of your
+plan's quota.
+
+| Provider    | Where the sizes come from                   | How Saint applies a choice                                                    |
+| ----------- | ------------------------------------------- | ----------------------------------------------------------------------------- |
+| Claude      | The CLI, asked per model and kept for a day | When the Claude process starts, see [below](#claude-context-window-selection) |
+| Codex       | Its model catalog                           | As its `model_context_window` setting                                         |
+| OpenCode    | The model's limits in OpenCode              | In the config of the OpenCode server that Saint starts                        |
+| Antigravity | None: the CLI has no setting for it         | Not available                                                                 |
+
+A model with a single size, or one the account cannot use, shows no row. An OpenCode server you
+run yourself keeps its own limits. Agents can pass the same choice when they create a thread.
 
 Providers expose different selection models:
 
@@ -324,6 +349,19 @@ Claude effort levels, adaptive-thinking support and fast-mode availability come 
 CLI when it supplies that metadata, including for models newer than Saint’s fallback catalog.
 When effort is unset, Claude Code keeps its own default. Saint validates explicit effort levels against the session catalog. Older CLIs retain fallback behavior for metadata
 fields they omit.
+
+Saint also reads a small published catalog, [`catalog/models.json`](../catalog/models.json) on
+`main`, so a new Claude release can be picked before an app release or a CLI update lists it. The
+server downloads it at startup and every six hours, keeps the last valid copy in its state directory
+and uses that copy offline. The request sends nothing about you. The catalog can only add Claude
+model IDs and names: it cannot remove models, move aliases or change the default, and capabilities
+come from the newest known model of the same family. A model Claude Code already reports keeps its
+discovered entry. **Refresh models** in Settings → Providers → Claude asks every enabled Claude
+account again and downloads the catalog.
+
+When the saved login of a Claude account can no longer renew itself, the chat shows **Claude login
+expired** with `claude auth login` and a **Run** button. A finished login continues the stopped task
+in the same conversation. Accounts that use an API key or an environment token are not affected.
 
 Claude model discovery caches catalogs by the detected CLI version as well as the executable
 path. A detected CLI update refreshes the picker even when the path stays the same, including
@@ -539,12 +577,22 @@ an estimate, since changes to the model, tools, or conversation can invalidate a
 prefix. Missing information remains unknown. The adapter preserves the last observation alongside
 the native resume cursor and incorporates native resume metadata when the runtime provides it.
 
+In a **Full access** Claude chat, Saint keeps shell output from filling the context:
+
+- An output of 8,000 to 30,000 characters is shortened for the model to its start, its end and every
+  line that looks like an error. The model can read the rest from Saint, and the conversation still
+  shows the whole output. Commands that print content (files, searches, diffs, listings, web pages,
+  inline scripts) and failed commands are never shortened. Once the model has gone back for two of
+  its last five shortened outputs, Saint stops shortening in that chat until it restarts.
+- Claude Code itself tells such a chat that reading files with `cat` or `sed` is fine. Saint's
+  instructions say otherwise, and a chat that does it anyway is reminded of `saint_code_read` and
+  `saint_code_search`, at most three times.
+
 Compare equivalent CLI, SDK, and Saint runs before attributing a cache miss to the wrapper;
 transcript file size and base64 image size are not model token counts.
 
-Like embedded Claude Code, Saint sends after a long pause without asking by default; the first
-request then re-caches the full history once. Turning on **Ask before resuming a long idle session** in
-Settings → Providers → Claude adds Claude Code's interactive resume prompt (checked against Claude Code
+The first request after a long pause re-caches the full history once. **Ask before resuming a long idle
+session** in Settings → Providers → Claude, on by default, adds Claude Code's interactive resume prompt (checked against Claude Code
 2.1.296): when Claude's context is at least 100,000 tokens and its last response is at least 70 minutes
 old, whatever the cache state, Saint holds the next message a person sends before delivering it to the runtime.
 The composer uses Claude Code's wording and choices: **Resume from summary (recommended)** compacts

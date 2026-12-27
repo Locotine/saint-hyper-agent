@@ -9,7 +9,7 @@
 //        (`chat-generated-image__*`) rather than shadcn Button.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type MouseEvent, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type MouseEvent, useEffect, useRef, useState } from "react";
 
 import { useHostId } from "~/hosts/hostScope";
 
@@ -93,7 +93,7 @@ function GeneratedMarkdownImageContent(props: GeneratedMarkdownImageProps) {
       setPreviewGrant(grantQuery.data.grant);
     }
   }, [needsGrant, previewGrant, grantQuery.data, grantQuery.isFetching, grantQuery.isSuccess]);
-  const { previewUrl, downloadUrl, fileName, downloadName, status, imgProps } =
+  const { previewUrl, downloadUrl, fileName, downloadName, status, knownSize, imgProps } =
     useLocalImagePreview({
       src,
       cwd,
@@ -115,6 +115,22 @@ function GeneratedMarkdownImageContent(props: GeneratedMarkdownImageProps) {
     return buildLocalImageUrl({ src, cwd, download, grant: grant.grant, hostId });
   };
   const accessibleName = alt?.trim() || "Generated image";
+  // A remounted transcript row gets its final height before the image loads again.
+  const reservedSize = status === "loading" || resolvingGrant ? knownSize : null;
+  const showLoading = resolvingGrant || (status === "loading" && !reservedSize);
+  const wrapperStyle = reservedSize
+    ? ({ "--chat-image-reserved-width": `${reservedSize.width}px` } as CSSProperties)
+    : undefined;
+  const image = (
+    <img
+      {...imgProps}
+      style={
+        reservedSize ? { aspectRatio: `${reservedSize.width} / ${reservedSize.height}` } : undefined
+      }
+      alt={accessibleName}
+      className="chat-generated-image__img"
+    />
+  );
   const downloadImage = useLocalImageDownloadClick({
     downloadUrl,
     downloadName,
@@ -153,11 +169,11 @@ function GeneratedMarkdownImageContent(props: GeneratedMarkdownImageProps) {
   // nesting expansion/download controls inside that link, including on errors.
   if (props.isLinked) {
     return (
-      <span className="chat-generated-image">
+      <span className="chat-generated-image" style={wrapperStyle}>
         {status === "offline" ? (
           <LocalImageOfflineCard className="local-image-error--prose" />
         ) : imgProps.src ? (
-          <img {...imgProps} alt={accessibleName} className="chat-generated-image__img" />
+          image
         ) : null}
       </span>
     );
@@ -180,19 +196,23 @@ function GeneratedMarkdownImageContent(props: GeneratedMarkdownImageProps) {
   }
 
   return (
-    <span className="chat-generated-image" data-status={resolvingGrant ? "loading" : status}>
+    <span
+      className="chat-generated-image"
+      data-status={showLoading ? "loading" : reservedSize ? "reserved" : status}
+      style={wrapperStyle}
+    >
       <button
         type="button"
         className="chat-generated-image__frame"
         onClick={expandImage}
         aria-label="Expand generated image"
       >
-        {status === "loading" || resolvingGrant ? (
+        {showLoading ? (
           <span className="chat-generated-image__skeleton" aria-hidden="true">
             <Loader2Icon className="size-4 animate-spin opacity-60" />
           </span>
         ) : null}
-        <img {...imgProps} alt={accessibleName} className="chat-generated-image__img" />
+        {image}
         <span className="chat-generated-image__overlay" aria-hidden="true">
           <span className="chat-generated-image__overlay-pill chat-generated-image__overlay-pill--expand">
             <Maximize2 className="size-3.5" />

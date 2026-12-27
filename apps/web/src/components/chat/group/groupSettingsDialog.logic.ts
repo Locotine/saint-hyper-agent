@@ -61,6 +61,8 @@ export interface GroupSettingsDraft {
   readonly workerModelSelection: ModelSelection;
   readonly workerEnvironment: "local" | "worktree";
   readonly maxConcurrentWorkers: number;
+  /** `null` = work never waits for quota. */
+  readonly pauseAtUsagePercent: number | null;
   readonly autoMemoryEnabled: boolean;
   readonly libraryPath: string;
   readonly libraryRemoteUrl: string;
@@ -104,6 +106,7 @@ export function buildGroupSettingsDraft(input: {
     workerModelSelection: config?.workerRouting?.modelSelection ?? fallbackSelection,
     workerEnvironment: config?.workerRouting?.environment ?? "local",
     maxConcurrentWorkers: config?.limits.maxConcurrentWorkers ?? NEW_HUB_MAX_CONCURRENT_WORKERS,
+    pauseAtUsagePercent: config?.limits.pauseAtUsagePercent ?? null,
     autoMemoryEnabled: config?.autoMemoryEnabled ?? true,
     libraryPath: config?.libraryPath ?? "",
     libraryRemoteUrl: config?.libraryRemoteUrl ?? "",
@@ -178,7 +181,8 @@ export function groupSettingsDirtySections(
     draft.coordinatorColor !== baseline.coordinatorColor ||
     !modelSelectionsEqual(draft.coordinatorModelSelection, baseline.coordinatorModelSelection) ||
     !modelSelectionsEqual(draft.workerModelSelection, baseline.workerModelSelection) ||
-    draft.maxConcurrentWorkers !== baseline.maxConcurrentWorkers
+    draft.maxConcurrentWorkers !== baseline.maxConcurrentWorkers ||
+    draft.pauseAtUsagePercent !== baseline.pauseAtUsagePercent
   ) {
     dirty.add("general");
   }
@@ -260,6 +264,7 @@ export function buildGroupConfigureInput(input: {
     limits: {
       ...(config?.limits ?? DEFAULT_PROJECT_AGENT_LIMITS),
       maxConcurrentWorkers: draft.maxConcurrentWorkers,
+      pauseAtUsagePercent: draft.pauseAtUsagePercent ?? undefined,
     },
     ...(config ? { captureEnabled: config.captureEnabled } : {}),
     ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),

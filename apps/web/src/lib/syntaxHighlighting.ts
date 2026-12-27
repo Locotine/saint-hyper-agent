@@ -13,6 +13,7 @@ import {
 import { basenameOfPath } from "../file-icons";
 import { fnv1a32, resolveDiffThemeName, type DiffThemeName } from "./diffRendering";
 import { LRUCache } from "./lruCache";
+import { registerIdleCacheReclaimer } from "./rendererIdleCacheRegistry";
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
 const MAX_HIGHLIGHT_CACHE_MEMORY_BYTES = 50 * 1024 * 1024;
@@ -24,6 +25,12 @@ const highlightedCodeCache = new LRUCache<string>(
   MAX_HIGHLIGHT_CACHE_MEMORY_BYTES,
 );
 const highlighterPromiseCache = new Map<string, Promise<DiffsHighlighter>>();
+
+// The highlighter promises stay: mounted code blocks read them with `use`, so a new promise would
+// suspend each block back to plain text, and @pierre/diffs keeps the highlighter alive regardless.
+registerIdleCacheReclaimer(() => {
+  highlightedCodeCache.clear();
+});
 
 export function getSyntaxLanguageForPath(pathValue: string): string {
   return getFiletypeFromFileName(basenameOfPath(pathValue));

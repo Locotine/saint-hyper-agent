@@ -22,6 +22,9 @@ pub const FAST_TOOLS_MAX_WRITE_BYTES: usize = 1024 * 1024;
 pub const FAST_TOOLS_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const FAST_TOOLS_MAX_READ_LINES: usize = 500;
 pub const FAST_TOOLS_DEFAULT_READ_LINES: usize = 200;
+/// A file with fewer lines, and at most as many bytes as the next limit, is read whole.
+pub const FAST_TOOLS_WHOLE_FILE_LINES: usize = 400;
+pub const FAST_TOOLS_WHOLE_FILE_BYTES: usize = 64 * 1024;
 pub const FAST_TOOLS_MAX_SEARCH_LIMIT: usize = 200;
 pub const FAST_TOOLS_DEFAULT_SEARCH_LIMIT: usize = 50;
 pub const FAST_TOOLS_MAX_SEARCH_CONTEXT: usize = 3;

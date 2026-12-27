@@ -2,7 +2,7 @@
 // store and every remote host's pump share one implementation.
 
 import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@saint/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createShellFence } from "./shellFence";
 
@@ -15,18 +15,82 @@ const event = (sequence: number, tag = "e") =>
     threadId: `${tag}${sequence}`,
   }) as unknown as OrchestrationShellStreamEvent;
 
-function setup(pendingLimit?: number) {
+function setup(
+  pendingLimit?: number,
+  canWait?: NonNullable<Parameters<typeof createShellFence>[1]>["canWait"],
+) {
   const calls: string[] = [];
+  const writes: number[] = [];
   const fence = createShellFence(
     {
       syncServerShellSnapshot: (s) => calls.push(`sync:${s.snapshotSequence}`),
-      applyShellEvent: (e) =>
-        calls.push(`event:${(e as unknown as { threadId: string }).threadId}`),
+      applyShellEvents: (events) => {
+        writes.push(events.length);
+        for (const e of events) {
+          calls.push(
+            `event:${e.kind === "thread-upserted" ? e.thread.id : (e as unknown as { threadId: string }).threadId}`,
+          );
+        }
+      },
     },
-    pendingLimit === undefined ? undefined : { pendingLimit },
+    { ...(pendingLimit === undefined ? {} : { pendingLimit }), ...(canWait ? { canWait } : {}) },
   );
-  return { fence, calls };
+  return { fence, calls, writes };
 }
+
+const upsert = (sequence: number, id = `row${sequence}`) =>
+  ({
+    kind: "thread-upserted",
+    sequence,
+    thread: { id },
+  }) as unknown as OrchestrationShellStreamEvent;
+
+describe("createShellFence with updates that may wait", () => {
+  const waitForAll = () => setup(undefined, ({ thread }) => !thread.id.startsWith("now"));
+
+  it("applies a burst over separate tasks as one write", () => {
+    vi.useFakeTimers();
+    try {
+      const { fence, calls, writes } = waitForAll();
+      fence.applySnapshot(snapshot(1), { force: true });
+      expect(fence.applyEvent(upsert(2))).toBe(false);
+      vi.advanceTimersByTime(5);
+      fence.applyEvent(upsert(3));
+      expect(fence.sequence).toBe(3);
+      expect(calls).toEqual(["sync:1"]);
+      vi.advanceTimersByTime(11);
+      expect(calls).toEqual(["sync:1", "event:row2", "event:row3"]);
+      expect(writes).toEqual([2]);
+      // A replay of what is already accepted is still dropped.
+      expect(fence.applyEvent(upsert(3))).toBe(false);
+      vi.runAllTimers();
+      expect(writes).toEqual([2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the order: an event that cannot wait releases the ones before it first", () => {
+    const { fence, calls } = waitForAll();
+    fence.applySnapshot(snapshot(1), { force: true });
+    fence.applyEvent(upsert(2));
+    expect(fence.applyEvent(upsert(3, "now3"))).toBe(true);
+    fence.applyEvent(upsert(4));
+    expect(fence.applyEvent(event(5))).toBe(true);
+    expect(calls).toEqual(["sync:1", "event:row2", "event:now3", "event:row4", "event:e5"]);
+  });
+
+  it("applies waiting updates before a newer snapshot and before a reconnect resets it", () => {
+    const { fence, calls } = waitForAll();
+    fence.applySnapshot(snapshot(1), { force: true });
+    fence.applyEvent(upsert(2));
+    fence.applySnapshot(snapshot(3));
+    fence.applyEvent(upsert(4));
+    fence.reset();
+    expect(calls).toEqual(["sync:1", "event:row2", "sync:3", "event:row4"]);
+    expect(fence.sequence).toBe(-1);
+  });
+});
 
 describe("createShellFence", () => {
   it("starts closed: events wait for a snapshot", () => {

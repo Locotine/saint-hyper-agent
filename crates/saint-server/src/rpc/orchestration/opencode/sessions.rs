@@ -67,7 +67,7 @@ pub(crate) async fn ask(
     account: &Account,
     directory: &str,
     question: &Question<'_>,
-) -> Result<String, String> {
+) -> Result<(String, Option<f64>), String> {
     let chosen = super::rules::model(Some(question.model))?;
     let agent = question.agent.map(str::trim).filter(|v| !v.is_empty());
     let mut prompt = json!({
@@ -134,7 +134,12 @@ async fn open(
 }
 
 impl super::server::Link {
-    async fn ask(&self, title: &str, prompt: &Value) -> Result<String, Refused> {
+    /// The answer, and what it cost when that is known.
+    async fn ask(
+        &self,
+        title: &str,
+        prompt: &Value,
+    ) -> Result<(String, Option<f64>), Refused> {
         let failed = |message: &str| Refused {
             status: None,
             message: message.to_string(),
@@ -169,8 +174,9 @@ impl super::server::Link {
             return Err(failed(message));
         }
         let answer = said(&json!("assistant"), &last["info"], &last["parts"]);
+        let cost = last["info"]["cost"].as_f64().filter(|cost| *cost > 0.0);
         answer
-            .map(|answer| answer.text)
+            .map(|answer| (answer.text, cost))
             .ok_or_else(|| failed("OpenCode returned empty output."))
     }
 

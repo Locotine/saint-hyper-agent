@@ -52,17 +52,20 @@ const EMPTY_TASK_ENDS: SubagentRunContextValue["taskEndByToolUseId"] = new Map()
 
 /** Name, role, and model of one subagent: the identity line every row shares. */
 export function SubagentIdentityLine({ item }: { item: ComposerSubagentStripItem }) {
+  // Without room for everything, the name stays whole and the rest gives way.
   return (
     <span className="flex max-w-full min-w-0 items-baseline gap-1.5" title={item.fullLabel}>
       <span className="min-w-0 truncate font-medium text-foreground/88">{item.primaryLabel}</span>
-      {item.role ? (
-        <span className="shrink-0 text-ui-sm text-muted-foreground/60">{item.role}</span>
-      ) : null}
-      {item.modelLabel ? (
-        <span className="shrink-0 text-ui-sm text-muted-foreground/48">{item.modelLabel}</span>
-      ) : null}
-      {item.isBackground ? (
-        <span className="shrink-0 text-ui-sm text-muted-foreground/48">background</span>
+      {item.role || item.modelLabel || item.isBackground ? (
+        <span className="min-w-0 shrink-[999] truncate text-ui-sm text-muted-foreground/48">
+          {item.role ? <span className="text-muted-foreground/60">{item.role}</span> : null}
+          {item.modelLabel ? (
+            <span className={cn(item.role && "ml-1.5")}>{item.modelLabel}</span>
+          ) : null}
+          {item.isBackground ? (
+            <span className={cn((item.role || item.modelLabel) && "ml-1.5")}>background</span>
+          ) : null}
+        </span>
       ) : null}
     </span>
   );
@@ -152,6 +155,7 @@ function SubagentRunRowView({
       ? `${Math.round(childContextUsage.usedPercentage)}%`
       : formatContextMonitorTokens(childContextUsage.usedTokens)
     : null;
+  const nestedLabel = `launched ${row.nested.length} ${pluralize(row.nested.length, "subagent")}`;
   // One color in the row: the live spinner. Outcomes stay muted except failures.
   const wordToneClassName =
     description.statusKind === "failed"
@@ -170,11 +174,17 @@ function SubagentRunRowView({
           onClick={openThread}
           aria-label={`Open ${row.item.primaryLabel}`}
         >
-          <span className="flex min-w-0 flex-1 flex-col">
-            {/* Name and state share a line only where both fit. */}
-            <span className="flex min-w-0 items-center gap-2 @max-xl:flex-col @max-xl:items-start @max-xl:gap-0">
+          <span className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            {/* Name and state share a line only where both fit; the state wraps below
+                otherwise. What a detail says is cut short before it wraps. */}
+            <span className="flex min-w-0 flex-wrap items-center gap-x-2">
               <SubagentIdentityLine item={row.item} />
-              <span className="chat-markdown flex max-w-full min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70">
+              <span
+                className={cn(
+                  "chat-markdown flex max-w-full min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70",
+                  description.detail && "flex-[1_1_16rem]",
+                )}
+              >
                 {live || row.phase === "starting" ? (
                   <LiveStatusSpinner
                     className={cn("size-3 shrink-0", subagentStatusTextToneClassName("running"))}
@@ -211,6 +221,7 @@ function SubagentRunRowView({
             usage={childContextUsage}
             inlineLabel={childContextLabel}
             triggerClassName="relative z-[1]"
+            popupSide="bottom"
           />
         ) : null}
         {row.nested.length > 0 ? (
@@ -220,9 +231,12 @@ function SubagentRunRowView({
             size="xs"
             className="shrink-0 text-muted-foreground/70"
             aria-expanded={nestedOpen}
+            aria-label={nestedLabel}
+            title={nestedLabel}
             onClick={() => setNestedOpen((open) => !open)}
           >
-            {`launched ${row.nested.length} ${pluralize(row.nested.length, "subagent")}`}
+            <span className="@max-2xl:hidden">{nestedLabel}</span>
+            <span className="@2xl:hidden">+{row.nested.length}</span>
             <DisclosureChevron open={nestedOpen} className="size-3" />
           </Button>
         ) : null}
@@ -233,7 +247,7 @@ function SubagentRunRowView({
             type="button"
             variant="ghost"
             size="xs"
-            className="shrink-0 @max-md:hidden opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100 focus-visible:opacity-100"
+            className="shrink-0 @max-2xl:hidden opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100 focus-visible:opacity-100"
             onClick={openThread}
           >
             <ChatBubbleIcon className="size-3" />

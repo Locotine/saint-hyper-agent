@@ -13,6 +13,8 @@ export const FAST_TOOLS_MAX_WRITE_BYTES = 1 * 1024 * 1024;
 export const FAST_TOOLS_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const FAST_TOOLS_MAX_READ_LINES = 500;
 export const FAST_TOOLS_DEFAULT_READ_LINES = 200;
+export const FAST_TOOLS_WHOLE_FILE_LINES = 400;
+export const FAST_TOOLS_WHOLE_FILE_BYTES = 64 * 1024;
 export const FAST_TOOLS_MAX_SEARCH_LIMIT = 200;
 export const FAST_TOOLS_DEFAULT_SEARCH_LIMIT = 50;
 export const FAST_TOOLS_MAX_SEARCH_CONTEXT = 3;
@@ -96,6 +98,7 @@ export const FastToolsReadLinesResponse = Schema.Struct({
   truncated: Schema.Boolean,
   lines: Schema.Array(Schema.String),
   matchedSymbol: Schema.optional(FastToolsOutlineSymbol),
+  moreSymbols: Schema.optional(Schema.Array(Schema.String)),
 });
 export type FastToolsReadLinesResponse = typeof FastToolsReadLinesResponse.Type;
 
@@ -149,6 +152,7 @@ export type FastToolsSearchMatch = typeof FastToolsSearchMatch.Type;
 
 export const FastToolsSearchResponse = Schema.Struct({
   matches: Schema.Array(FastToolsSearchMatch),
+  symbols: Schema.optional(Schema.Record(Schema.String, Schema.Array(Schema.String))),
   totalMatches: NonNegativeInt,
   truncated: Schema.Boolean,
   filesSearched: NonNegativeInt,

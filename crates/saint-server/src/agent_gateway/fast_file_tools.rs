@@ -195,13 +195,24 @@ pub(super) fn utf16_line_character(contents: &str, offset: usize) -> (usize, usi
     (line, clamped - line_start + 1)
 }
 
+/// How long a write waits for each answer of the language service. A large project takes many
+/// seconds per file, and the agent's own type check covers what a write does not report.
+const VERIFY_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// TypeScript `snapshotFileDiagnostics`: the file's errors and warnings from the language
-/// service; any failure reads as none.
-async fn snapshot_diagnostics(state: &AppState, cwd: &str, relative_path: &str) -> Vec<Value> {
+/// service. `None` when it did not answer in time; any other failure reads as none.
+async fn snapshot_diagnostics(
+    state: &AppState,
+    cwd: &str,
+    relative_path: &str,
+) -> Option<Vec<Value>> {
+    if state.editor.is_behind() {
+        return None;
+    }
     let Ok(contents) =
         tokio::fs::read_to_string(std::path::Path::new(cwd).join(relative_path)).await
     else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let payload = json!({
         "cwd": cwd,
@@ -211,10 +222,11 @@ async fn snapshot_diagnostics(state: &AppState, cwd: &str, relative_path: &str) 
         "offset": 0,
         "length": 0,
     });
-    let Ok(result) = state.editor.request(payload).await else {
-        return Vec::new();
+    let asked = tokio::time::Instant::now();
+    let Ok(result) = state.editor.request_within(payload, VERIFY_WAIT).await else {
+        return (asked.elapsed() < VERIFY_WAIT).then(Vec::new);
     };
-    result["diagnostics"]
+    let found = result["diagnostics"]
         .as_array()
         .into_iter()
         .flatten()
@@ -230,7 +242,8 @@ async fn snapshot_diagnostics(state: &AppState, cwd: &str, relative_path: &str) 
                 "message": d["message"],
             })
         })
-        .collect()
+        .collect();
+    Some(found)
 }
 
 /// TypeScript `diffNewDiagnostics`: diagnostics not present before, compared as a
@@ -258,9 +271,11 @@ fn diff_new_diagnostics(before: &[Value], after: &[Value]) -> Vec<Value> {
 
 /// TypeScript `checkSyntaxTsFallback` for a TS/JS file whose engine check passed: the
 /// TypeScript parser's diagnostics. Without Node or a `typescript` package the built-in parser
-/// answers, because the engine's own check only matches brackets.
+/// answers, because the engine's own check only matches brackets. It also answers when the
+/// language service is `busy`.
 async fn ts_syntax(
     state: &AppState,
+    busy: bool,
     cwd: &str,
     path: &str,
     text: String,
@@ -274,8 +289,13 @@ async fn ts_syntax(
         "language": language,
         "text": &text,
     });
-    match state.editor.request(payload).await {
-        Ok(result) if result["checked"] == true => result,
+    let answer = if busy {
+        None
+    } else {
+        state.editor.request_within(payload, VERIFY_WAIT).await.ok()
+    };
+    match answer {
+        Some(result) if result["checked"] == true => result,
         _ => super::syntax_check::check(path, language, text)
             .await
             .unwrap_or(engine_syntax),
@@ -286,7 +306,8 @@ async fn ts_syntax(
 /// fallback and the new diagnostics after.
 struct Verification {
     lsp: bool,
-    before: Vec<Value>,
+    /// `None` when the language service was too busy to say.
+    before: Option<Vec<Value>>,
 }
 
 impl Verification {
@@ -295,7 +316,7 @@ impl Verification {
         let before = if lsp {
             snapshot_diagnostics(state, cwd, path).await
         } else {
-            Vec::new()
+            None
         };
         Self { lsp, before }
     }
@@ -317,13 +338,22 @@ impl Verification {
                     .ok(),
             };
             if let Some(text) = text {
-                syntax = ts_syntax(state, cwd, path, text, syntax).await;
+                syntax = ts_syntax(state, self.before.is_none(), cwd, path, text, syntax).await;
             }
         }
         result["syntax"] = syntax;
         if self.lsp {
-            let after = snapshot_diagnostics(state, cwd, path).await;
-            result["newDiagnostics"] = Value::Array(diff_new_diagnostics(&self.before, &after));
+            let after = match self.before {
+                Some(_) => snapshot_diagnostics(state, cwd, path).await,
+                None => None,
+            };
+            // Without both, no list: an empty one would say that the types were checked.
+            match (self.before, after) {
+                (Some(before), Some(after)) => {
+                    result["newDiagnostics"] = Value::Array(diff_new_diagnostics(&before, &after));
+                }
+                _ => result["typesChecked"] = json!(false),
+            }
         }
         result
     }
@@ -662,8 +692,11 @@ async fn code_read(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) 
     let if_none_match = read_string(args, "ifNoneMatch", false)?;
     let full = read_bool(args, "full")? == Some(true);
     let cwd = require_workspace_cwd(state, caller)?;
-    let auto_delta =
-        mode == "lines" && start.is_none() && end.is_none() && if_none_match.is_none() && !full;
+    // What a snippet reads was not shown to the model, so it neither uses nor fills the cache:
+    // the next direct read would answer "unchanged" for a file the model never saw.
+    let whole = mode == "lines" && start.is_none() && end.is_none();
+    let cached = whole && super::IN_SNIPPET.try_with(|_| ()).is_err();
+    let auto_delta = cached && if_none_match.is_none() && !full;
     let cache_key = format!("{cwd}\0{path}");
     let previous = if auto_delta {
         cached_read(&caller.thread_id, &cache_key)
@@ -712,7 +745,7 @@ async fn code_read(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) 
         .flatten()
         .filter_map(|l| l.as_str().map(str::to_string))
         .collect();
-    if mode == "lines" && start.is_none() && end.is_none() {
+    if cached {
         // JavaScript string length counts UTF-16 units.
         let chars: usize = lines.iter().map(|l| l.encode_utf16().count() + 1).sum();
         let storable = result["truncated"] != true
@@ -753,6 +786,9 @@ async fn code_read(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) 
     });
     if result["matchedSymbol"].is_object() {
         out["symbol"] = result["matchedSymbol"].clone();
+    }
+    if result["moreSymbols"].is_array() {
+        out["moreSymbols"] = result["moreSymbols"].clone();
     }
     out["content"] = json!(lines.join("\n"));
     Ok(out)
@@ -812,12 +848,16 @@ async fn code_search(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value
             entry
         })
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "totalMatches": result["totalMatches"],
         "truncated": result["truncated"],
         "filesSearched": result["filesSearched"],
         "matches": matches,
-    }))
+    });
+    if result["symbols"].is_object() {
+        out["symbols"] = result["symbols"].clone();
+    }
+    Ok(out)
 }
 
 /// TypeScript `parseLineEditsArg`.
@@ -1749,6 +1789,11 @@ pub(super) mod tests {
                 .starts_with("notes.txt:2#"),
             "{found}"
         );
+        assert!(found.get("symbols").is_none(), "{found}");
+        std::fs::write(root.join("a.rs"), "fn a() {\n    needle();\n}\n").unwrap();
+        let query = json!({ "query": "needle" });
+        let found = body_of(&call_with(&state, "t-1", true, "saint_code_search", query).await);
+        assert_eq!(found["symbols"], json!({ "a.rs": ["a 1-3"] }));
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1957,16 +2002,20 @@ pub(super) mod tests {
     #[tokio::test]
     async fn typescript_writes_report_parser_errors_and_new_diagnostics() {
         let (state, tmp, _root) = setup();
-        let written = body_of(
-            &call_with(
-                &state,
-                "t-1",
-                true,
-                "saint_write_file",
-                json!({ "path": "src/a.ts", "content": "export const value: number = ;\n" }),
-            )
-            .await,
-        );
+        let write = |path: String| {
+            let args = json!({ "path": path, "content": "export const value: number = ;\n" });
+            call_with(&state, "t-1", true, "saint_write_file", args)
+        };
+        // The language service can take longer than a write waits until it is warm.
+        let mut written = Value::Null;
+        for n in 0..40 {
+            written = body_of(&write(format!("src/a{n}.ts")).await);
+            let parsed = &written["syntax"]["errors"][0]["message"] == "Expression expected.";
+            if parsed && written["newDiagnostics"].is_array() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
         assert_eq!(written["ok"], true, "{written}");
         assert_eq!(written["syntax"]["ok"], false, "{written}");
         assert_eq!(
@@ -1974,6 +2023,21 @@ pub(super) mod tests {
             "Expression expected."
         );
         assert!(written["newDiagnostics"].is_array(), "{written}");
+        assert!(written.get("typesChecked").is_none(), "{written}");
+
+        // While the language service is busy, a write does not wait for it and says so.
+        let busy = state.editor.keep_busy().await;
+        let written = body_of(&write("src/b.ts".into()).await);
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["syntax"]["ok"], false, "{written}");
+        assert_eq!(written["typesChecked"], false, "{written}");
+        assert!(written.get("newDiagnostics").is_none(), "{written}");
+        // The next write does not wait at all.
+        let asked = tokio::time::Instant::now();
+        let written = body_of(&write("src/c.ts".into()).await);
+        assert!(asked.elapsed() < VERIFY_WAIT, "{written}");
+        drop(busy);
+        assert!(!state.editor.is_behind());
         let _ = std::fs::remove_dir_all(tmp);
     }
 

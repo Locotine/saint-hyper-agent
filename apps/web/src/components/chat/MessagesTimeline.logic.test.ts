@@ -1847,6 +1847,27 @@ describe("deriveMessagesTimelineRows", () => {
       expect(collapsedSignature(messageRow(rows, "a2")!)).toEqual(["work:w2"]);
     });
 
+    it("puts the cost of a settled turn on its final answer only", () => {
+      const cost = (usd: number) =>
+        turnActivity(
+          "cost",
+          "t2",
+          "turn.completed",
+          { state: "completed", totalCostUsd: usd },
+          "2026-01-01T00:01:06Z",
+        );
+      const rowsFor = (usd: number) =>
+        deriveMessagesTimelineRows({
+          ...baseInput,
+          timelineEntries: threeTurns,
+          turnTimingByTurnId: timings([cost(usd)]),
+        });
+      const rows = rowsFor(0.12);
+      expect(messageRow(rows, "a2")?.turnCost?.usd).toBe(0.12);
+      expect(messageRow(rows, "a1")?.turnCost).toBeUndefined();
+      expect(messageRow(rows, "a3")?.turnCost).toBeUndefined();
+    });
+
     it("says who ended a turn early: the user or the provider, with its reason", () => {
       const rows = deriveMessagesTimelineRows({
         ...baseInput,

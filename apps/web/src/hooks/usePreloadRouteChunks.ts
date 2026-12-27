@@ -1,14 +1,14 @@
 import { useEffect } from "react";
 import { useRouter } from "@tanstack/react-router";
 
-/** Warms code-split route chunks once the browser is idle.
+/** Warms the thread route chunk as soon as the root commits.
  *
- *  Settings and thread routes are reached through programmatic `navigate()`
- *  calls (sidebar gear, keyboard shortcut, the "New thread" button), so the
- *  router's intent-based preloading never fires for them — without this, the
- *  first open pays the chunk download/parse cost. For a brand-new thread that
- *  cost lands right on the draft-landing paint, so warming the thread chunk is
- *  the largest single lever for new-chat startup time.
+ *  Thread routes are reached through programmatic `navigate()` calls (keyboard
+ *  shortcut, the "New thread" button), so the router's intent-based preloading
+ *  never fires for them. For a brand-new thread the chunk download/parse cost
+ *  lands right on the draft-landing paint, so warming it is the largest single
+ *  lever for new-chat startup time. Settings loads when it is first opened: its
+ *  bundle is large and most sessions never use it.
  */
 export function usePreloadRouteChunks() {
   const router = useRouter();
@@ -20,18 +20,5 @@ export function usePreloadRouteChunks() {
     router.preloadRoute({ to: "/$threadId", params: { threadId: "chunk-preload" } }).catch(() => {
       // Preloading is best-effort; navigation falls back to loading on demand.
     });
-
-    const preloadSettings = () => {
-      router.preloadRoute({ to: "/settings" }).catch(() => {
-        // Preloading is best-effort; navigation falls back to loading on demand.
-      });
-    };
-
-    if (typeof requestIdleCallback === "function") {
-      const idleCallbackId = requestIdleCallback(preloadSettings, { timeout: 5000 });
-      return () => cancelIdleCallback(idleCallbackId);
-    }
-    const timeoutId = setTimeout(preloadSettings, 1500);
-    return () => clearTimeout(timeoutId);
   }, [router]);
 }

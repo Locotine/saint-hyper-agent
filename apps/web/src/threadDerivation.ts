@@ -32,18 +32,18 @@ const EMPTY_PROPOSED_PLAN_IDS_BY_THREAD: Record<ThreadId, string[]> = {};
 const EMPTY_TURN_DIFF_IDS_BY_THREAD: Record<ThreadId, TurnId[]> = {};
 
 const collectedByIdsCache = new WeakMap<readonly string[], WeakMap<object, readonly unknown[]>>();
-const threadCache = new WeakMap<
-  ThreadShell,
-  {
-    session: ThreadSession | null;
-    turnState: ThreadTurnState | undefined;
-    messages: Thread["messages"];
-    activities: Thread["activities"];
-    proposedPlans: Thread["proposedPlans"];
-    turnDiffSummaries: Thread["turnDiffSummaries"];
-    thread: Thread;
-  }
->();
+interface CachedThread {
+  session: ThreadSession | null;
+  turnState: ThreadTurnState | undefined;
+  messages: Thread["messages"];
+  activities: Thread["activities"];
+  proposedPlans: Thread["proposedPlans"];
+  turnDiffSummaries: Thread["turnDiffSummaries"];
+  thread: Thread;
+}
+// Keyed by a detail slice as well as the shell: shells outlive their thread's detail, so an
+// entry held by the shell alone would keep evicted messages and tool output in memory.
+const threadCache = new WeakMap<ThreadShell, WeakMap<object, CachedThread>>();
 
 export function collectByIds<TKey extends string, TValue>(
   ids: readonly TKey[] | undefined,
@@ -119,7 +119,12 @@ export function getThreadFromState(state: AppState, threadId: ThreadId): Thread 
   const activities = selectThreadActivities(state, threadId);
   const proposedPlans = selectThreadProposedPlans(state, threadId);
   const turnDiffSummaries = selectThreadTurnDiffSummaries(state, threadId);
-  const cached = threadCache.get(shell);
+  // A thread without detail holds nothing worth freeing, so the shell itself can own its entry.
+  const owner =
+    [messages, activities, proposedPlans, turnDiffSummaries].find((slice) => slice.length > 0) ??
+    shell;
+  const cachedByOwner = threadCache.get(shell);
+  const cached = cachedByOwner?.get(owner);
 
   if (
     cached &&
@@ -147,7 +152,11 @@ export function getThreadFromState(state: AppState, threadId: ThreadId): Thread 
     turnDiffSummaries,
   };
 
-  threadCache.set(shell, {
+  const nextCachedByOwner = cachedByOwner ?? new WeakMap<object, CachedThread>();
+  if (!cachedByOwner) {
+    threadCache.set(shell, nextCachedByOwner);
+  }
+  nextCachedByOwner.set(owner, {
     session,
     turnState,
     messages,

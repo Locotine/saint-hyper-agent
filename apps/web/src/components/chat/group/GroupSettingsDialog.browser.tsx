@@ -165,6 +165,8 @@ describe("GroupSettingsDialog", () => {
     await page.getByLabelText("Hub goal").fill("grow the library");
     await page.getByRole("combobox", { name: "Parallel threads" }).click();
     await page.getByRole("option", { name: "3", exact: true }).click();
+    await page.getByRole("combobox", { name: "Wait for quota" }).click();
+    await page.getByRole("option", { name: "90% used", exact: true }).click();
     await page.getByRole("button", { name: "Save", exact: true }).click();
 
     await vi.waitFor(() => expect(api.projectAgent.configure).toHaveBeenCalledOnce());
@@ -174,7 +176,7 @@ describe("GroupSettingsDialog", () => {
     expect(payload.expectedRevision).toBe(4);
     expect(payload.captureEnabled).toBe(true);
     expect(payload.autoMemoryEnabled).toBe(true);
-    expect(payload.limits).toMatchObject({ maxConcurrentWorkers: 3 });
+    expect(payload.limits).toMatchObject({ maxConcurrentWorkers: 3, pauseAtUsagePercent: 90 });
     expect(payload.coordinatorModelSelection).toEqual({
       provider: "codex",
       model: "gpt-5-codex",

@@ -15,6 +15,7 @@ pub mod repo_client_ownership;
 pub mod repo_cyber_security;
 pub mod repo_external_mcp;
 pub mod repo_features;
+pub mod repo_file_library;
 pub mod repo_hub_work;
 pub mod repo_project_agent;
 pub mod repo_runtime_events;

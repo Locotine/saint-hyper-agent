@@ -9,6 +9,7 @@ use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use super::hashline::{compute_line_hash, format_hash_line, is_likely_binary_bytes, split_file_text};
 use super::paths::is_contained_path;
+use super::read::enclosing_symbols;
 use super::{
     FastToolsError, FAST_TOOLS_DEFAULT_SEARCH_LIMIT, FAST_TOOLS_MAX_FILE_BYTES,
     FAST_TOOLS_MAX_SEARCH_CONTEXT, FAST_TOOLS_MAX_SEARCH_LIMIT, FAST_TOOLS_MAX_SEARCH_LINE_CHARS,
@@ -52,6 +54,7 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
 ];
 
 const MAX_SEARCH_FILES: usize = 15_000;
+const MAX_ENCLOSING_SYMBOLS: usize = 40;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +85,9 @@ pub struct FastToolsSearchMatch {
 #[serde(rename_all = "camelCase")]
 pub struct FastToolsSearchResponse {
     pub matches: Vec<FastToolsSearchMatch>,
+    /// By file, the functions and types the matches are in: `name 12-40`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbols: BTreeMap<String, Vec<String>>,
     pub total_matches: usize,
     pub truncated: bool,
     pub files_searched: usize,
@@ -287,6 +293,31 @@ pub fn walk_workspace_files(
     Ok((canonical_root, files))
 }
 
+fn symbols_around(root: &Path, matches: &[FastToolsSearchMatch]) -> BTreeMap<String, Vec<String>> {
+    let mut left = MAX_ENCLOSING_SYMBOLS;
+    let mut symbols = BTreeMap::new();
+    for of_file in matches.chunk_by(|a, b| a.path == b.path) {
+        if left == 0 {
+            break;
+        }
+        let path = &of_file[0].path;
+        if super::syntax::detect_language(path).is_none() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        let lines: Vec<usize> = of_file.iter().map(|found| found.line).collect();
+        let mut around = enclosing_symbols(path, &text, &lines);
+        around.truncate(left);
+        left -= around.len();
+        if !around.is_empty() {
+            symbols.insert(path.clone(), around);
+        }
+    }
+    symbols
+}
+
 pub fn execute_search(
     request: &FastToolsSearchRequest,
 ) -> Result<FastToolsSearchResponse, FastToolsError> {
@@ -466,8 +497,10 @@ pub fn execute_search(
         matches.truncate(limit);
     }
 
+    let symbols = symbols_around(&root_arc, &matches);
     Ok(FastToolsSearchResponse {
         matches,
+        symbols,
         total_matches: total_count,
         truncated,
         files_searched: files_searched.load(Ordering::Relaxed),

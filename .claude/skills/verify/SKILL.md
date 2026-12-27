@@ -95,7 +95,7 @@ When verifying Fast Harness changes in the isolated instance:
 
 ## Cleanup
 
-Stop all launched processes (`apps/web`, `apps/server`, and `fast_tools_bridge` if started), then check `git status`. The vite dev server's TanStack Router plugin can regenerate `apps/web/src/routeTree.gen.ts` with a different route order on Windows; restore it with `git checkout -- apps/web/src/routeTree.gen.ts` unless the change under test adds or removes routes. Never commit verification artifacts (`benchmarks/fast-harness/results/*.json` unless deliberately updating baseline measurements; pass `--no-write` when running `benchmarks/fast-harness/run-tasks.ts` during checks).
+Stop all launched processes (`apps/web`, `apps/server`, and `fast_tools_bridge` if started), then check `git status`. The vite dev server's TanStack Router plugin can regenerate `apps/web/src/routeTree.gen.ts` with a different route order on Windows; restore it with `git checkout -- apps/web/src/routeTree.gen.ts` unless the change under test adds or removes routes. Never commit verification artifacts (`benchmarks/fast-harness/results/*.json` unless deliberately updating baseline measurements; `scripts/benchmark-saint.ts` writes a file only with `--out`).
 
 ## Gotchas
 

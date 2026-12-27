@@ -54,6 +54,12 @@ it.each([960, 430])(
       const transcript = document.querySelector<HTMLElement>("[data-chat-scroll-container]")!;
       const codeBlock = transcript.querySelector<HTMLElement>("pre")!;
 
+      const row = transcript.querySelector("[data-message-id]")!;
+      for (const property of ["--_scroll-edge-fade-b-start", "--scroll-edge-fade-edges"]) {
+        expect(getComputedStyle(transcript).getPropertyValue(property), property).not.toBe("");
+        expect(getComputedStyle(row).getPropertyValue(property), property).toBe("");
+      }
+
       // Check the rendered scroll policy: dependency inline styles can override
       // the transcript's CSS class even when this particular reply fits.
       expect(getComputedStyle(transcript).overflowX).toBe("hidden");

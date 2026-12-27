@@ -2,10 +2,13 @@
 //!
 //! A client that can reconnect starts the action as `recoverable`. The action then outlives
 //! its connection, and asking again with `resume` only watches it: git never runs twice.
+pub(super) mod checkout;
 mod content;
 mod git;
+pub(crate) mod new_worktree;
 mod pull_request;
 mod pull_request_thread;
+mod thread_handoff;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -27,6 +30,7 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 
 pub(super) use pull_request_thread::prepare as prepare_pull_request_thread;
+pub(super) use thread_handoff::{run as handoff_thread, Request as ThreadHandoff};
 
 const FINISHED_ACTIONS: usize = 256;
 const EXAMPLES_LIMIT: Duration = Duration::from_secs(3);

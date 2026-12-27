@@ -380,23 +380,21 @@ function reconcileLatestTurnFromSession(
   error: string | null,
 ): Thread["latestTurn"] {
   if (isSessionRunningTurn(session)) {
+    // A subagent works in its parent's turn, and can end and go on within it: that is a new
+    // run, timed from its own start.
+    const continued =
+      thread.latestTurn?.turnId === session.activeTurnId &&
+      (!thread.parentThreadId || thread.latestTurn.state === "running")
+        ? thread.latestTurn
+        : null;
     return buildLatestTurn({
       previous: thread.latestTurn,
       turnId: session.activeTurnId,
       state: "running",
-      requestedAt:
-        thread.latestTurn?.turnId === session.activeTurnId
-          ? thread.latestTurn.requestedAt
-          : session.updatedAt,
-      startedAt:
-        thread.latestTurn?.turnId === session.activeTurnId
-          ? (thread.latestTurn.startedAt ?? session.updatedAt)
-          : session.updatedAt,
+      requestedAt: continued?.requestedAt ?? session.updatedAt,
+      startedAt: continued?.startedAt ?? session.updatedAt,
       completedAt: null,
-      assistantMessageId:
-        thread.latestTurn?.turnId === session.activeTurnId
-          ? thread.latestTurn.assistantMessageId
-          : null,
+      assistantMessageId: continued?.assistantMessageId ?? null,
       sourceProposedPlan: thread.pendingSourceProposedPlan,
     });
   }

@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::provider_requests as requests;
 use crate::rpc::orchestration::native_subagents::{
-    handle_codex_child_notification, ChildConversationStreams, CodexConversationRouter,
+    handle_codex_child_lifecycle, handle_codex_child_notification, ChildConversationStreams, CodexConversationRouter,
     CodexNotificationTarget, NativeSubagentMaterializer,
 };
 use crate::rpc::orchestration::turn_tasks::{CodexTasks, Outcome, TaskCommand, TaskRequest};
@@ -703,13 +703,13 @@ impl ThreadTurnRuntime {
 // Claude Process Environment Sanitization (`claudeProcessEnv.ts` parity)
 // ---------------------------------------------------------------------------
 
-const CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS: &[&str] = &[
+pub(crate) const CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
-const CLAUDE_EXTERNAL_AUTH_ENV_KEYS: &[&str] = &[
+pub(crate) const CLAUDE_EXTERNAL_AUTH_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
@@ -1263,6 +1263,7 @@ where
     // Reasoning item and summary part currently streaming; a new part is a new paragraph.
     let mut current_reasoning: Option<(String, i64)> = None;
     let mut generated_images: Vec<String> = Vec::new();
+    let mut turn_tokens = crate::token_usage::CodexTurnTokens::default();
     // Each Codex `agentMessage` item is its own message.
     let mut current_text_item: Option<String> = None;
     let mut cmd = build_spawn_command(params.bin_path);
@@ -1452,6 +1453,21 @@ where
                                 ) {
                                     CodexNotificationTarget::Parent => {}
                                     CodexNotificationTarget::Drop => continue,
+                                    CodexNotificationTarget::Lifecycle { provider_thread_id } => {
+                                        tasks.on_notification(&provider_thread_id, method, &notification_params);
+                                        handle_codex_child_lifecycle(
+                                            params.state,
+                                            subagents,
+                                            child_streams,
+                                            &provider_thread_id,
+                                            method,
+                                            &notification_params,
+                                            emit_act,
+                                            emit_reasoning,
+                                            seal_message,
+                                        );
+                                        continue;
+                                    }
                                     CodexNotificationTarget::Child { thread_id: child_thread_id, provider_thread_id } => {
                                         tasks.on_notification(&provider_thread_id, method, &notification_params);
                                         handle_codex_child_notification(
@@ -1802,7 +1818,8 @@ where
                                         &val["params"],
                                         provider_thread_id.as_deref(),
                                     );
-                                    if let Some(payload) = payload {
+                                    if let Some(mut payload) = payload {
+                                        turn_tokens.count(&val["params"], &mut payload);
                                         emit_act(
                                             params.state,
                                             params.thread_id,

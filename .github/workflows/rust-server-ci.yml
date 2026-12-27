@@ -36,7 +36,7 @@ jobs:
       - name: Cargo build release (saint-server)
         run: cargo build --release -p saint-server
 
-  # The tests run on Linux only, so this is what notices code that Windows or macOS cannot build.
+  # Processes, paths, consoles and file locks differ per system, so the tests run on each one.
   other_platforms:
     strategy:
       fail-fast: false
@@ -47,5 +47,9 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Cargo check
-        run: cargo check --workspace --all-targets --locked
+      - name: Setup workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          scope: runtime
+      - name: Cargo test
+        run: cargo test --workspace --no-fail-fast --locked

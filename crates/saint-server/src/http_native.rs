@@ -867,7 +867,8 @@ fn preview_kind(path: &Path) -> Option<PreviewKind> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "m4v" | "mkv" | "mov" | "mp4" | "ogv" | "webm" => Some(PreviewKind::Video),
-        "pdf" => Some(PreviewKind::Document),
+        "pdf" | "docx" | "docm" | "dotx" | "doc" | "xlsx" | "xlsm" | "xltx" | "xls" | "pptx"
+        | "pptm" | "ppsx" | "potx" | "ppt" => Some(PreviewKind::Document),
         _ => None,
     }
 }
@@ -1224,7 +1225,7 @@ pub async fn post_attachment_upload(
 
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
-            let _ = db.reserve_managed_attachment(
+            if let Err(error) = db.reserve_managed_attachment(
                 &id,
                 thread_id,
                 "session",
@@ -1243,7 +1244,16 @@ pub async fn post_attachment_upload(
                 upload_len,
                 &relative_path,
                 &staging_expires_at,
-            );
+            ) {
+                let error = format!("Failed to record attachment: {error}");
+                let mut resp = (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": error })),
+                )
+                    .into_response();
+                attach_dev_cors_headers(&mut resp, &headers);
+                return resp;
+            }
         }
     }
 
@@ -1275,7 +1285,19 @@ pub async fn post_attachment_upload(
     let sha_hex = hex::encode(hasher.finalize());
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
-            let _ = db.finalize_managed_attachment(&id, upload_len, &sha_hex, &staging_expires_at);
+            let saved =
+                db.finalize_managed_attachment(&id, upload_len, &sha_hex, &staging_expires_at);
+            // A file the message cannot claim would vanish from it later.
+            if !matches!(saved, Ok(true)) {
+                let _ = std::fs::remove_file(&target);
+                let mut resp = (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "Failed to record attachment." })),
+                )
+                    .into_response();
+                attach_dev_cors_headers(&mut resp, &headers);
+                return resp;
+            }
         }
     }
 
@@ -2226,6 +2248,8 @@ mod file_route_tests {
             kind.is_some_and(|kind| may_preview(&state, &file, kind, cwd.to_str()))
         };
         assert!(shown("project/docs/plan.pdf"));
+        assert!(shown("project/docs/plan.docx"));
+        assert!(!shown("saint/report.xlsx"));
         assert!(shown("codex/generated_images/t/a.png"));
         assert!(shown("saint/shots/a.png"));
         assert!(!shown("codex/a.png"));

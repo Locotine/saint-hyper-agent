@@ -200,7 +200,25 @@ const HOT_PATH_MODULES: readonly HotPathModule[] = [
     requiredFunction: "GroupSettingsDialog",
     allowedBailoutReasons: [],
   },
-  { relativePath: "Sidebar.tsx", allowedBailoutReasons: [] },
+  { relativePath: "Sidebar.tsx", requiredFunction: "Sidebar", allowedBailoutReasons: [] },
+  {
+    relativePath: "SidebarProjectList.tsx",
+    requiredFunction: "SidebarProjectList",
+    allowedBailoutReasons: [],
+  },
+  { relativePath: "SidebarSortableProjects.tsx", allowedBailoutReasons: [] },
+  {
+    relativePath: "SidebarActivityView.tsx",
+    requiredFunction: "SidebarActivityView",
+    allowedBailoutReasons: [],
+  },
+  {
+    relativePath: "ProjectSidebarIcon.tsx",
+    requiredFunction: "ProjectSidebarIcon",
+    allowedBailoutReasons: [],
+  },
+  { relativePath: "kanban/KanbanOverview.tsx", allowedBailoutReasons: [] },
+  { relativePath: "../hooks/useWindowedList.ts", allowedBailoutReasons: [] },
   // Renders every group/coordinator/chat row on the Groups surface — keep it at a
   // zero-bailout budget like the sidebar itself.
   {

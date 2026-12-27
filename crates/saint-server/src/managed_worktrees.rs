@@ -2,8 +2,9 @@
 //!
 //! Worktrees under `worktrees_dir` whose thread was deleted, and archived ones beyond the
 //! 15 most recently archived, are snapshotted into `worktree-snapshots/` and then removed.
-//! Dirty worktrees, active owners and worktrees no thread records are always kept. Snapshots
-//! expire after 30 days.
+//! The daily thread retention also removes archived ones nobody used for seven days, and keeps
+//! their branch. Dirty worktrees, active owners and worktrees no thread records are always
+//! kept. Snapshots expire after 30 days. A chat that is used again gets its worktree back.
 //!
 //! Deviation: TypeScript keeps snapshots in `~/worktree-snapshots`, shared by every Saint
 //! install of the user. Rust keeps them in the app's own data home, so installs with separate data homes never
@@ -152,6 +153,7 @@ fn inventory(worktrees_dir: &Path) -> std::io::Result<Vec<ManagedWorktree>> {
 pub(crate) enum RemovalReason {
     Deleted,
     ArchivedRetention,
+    ArchivedIdle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,10 +197,12 @@ fn canonicalize_thread_paths(threads: &[ManagedWorktreeThreadRow]) -> HashMap<St
 
 /// TypeScript `classifyManagedWorktreeRemovalCandidates`: deleted owners' worktrees, then
 /// archived ones past the retention window. Active owners and unowned inventory are kept.
+/// With `idle_cutoff_ms`, archived ones whose owners were all last used before it go too.
 pub(crate) fn classify_removal_candidates(
     inventory: &[ManagedWorktree],
     threads: &[ManagedWorktreeThreadRow],
     canonical_by_recorded: &HashMap<String, String>,
+    idle_cutoff_ms: Option<i64>,
 ) -> Vec<RemovalCandidate> {
     let canonical = |thread: &ManagedWorktreeThreadRow| {
         thread_worktree_path(thread).and_then(|p| canonical_by_recorded.get(p).cloned())
@@ -238,16 +242,37 @@ pub(crate) fn classify_removal_candidates(
         .filter(|(_, e)| !active.contains(&e.path) && !seen_deleted.contains(&e.path))
         .collect();
     archived.sort_by(|a, b| b.0.archived_at.cmp(&a.0.archived_at));
+    let used_since_cutoff: HashSet<String> = archived
+        .iter()
+        .filter(|(thread, _)| {
+            let last_used = thread
+                .last_activity_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.timestamp_millis());
+            !matches!((last_used, idle_cutoff_ms), (Some(at), Some(cutoff)) if at <= cutoff)
+        })
+        .map(|(_, entry)| entry.path.clone())
+        .collect();
     let mut seen_archived = HashSet::new();
     archived.retain(|(_, e)| seen_archived.insert(e.path.clone()));
     candidates.extend(
         archived
             .into_iter()
-            .skip(RETENTION_COUNT)
-            .map(|(thread, entry)| RemovalCandidate {
-                entry: entry.clone(),
-                thread_id: thread.id.clone(),
-                reason: RemovalReason::ArchivedRetention,
+            .enumerate()
+            .filter_map(|(index, (thread, entry))| {
+                let reason = if index >= RETENTION_COUNT {
+                    RemovalReason::ArchivedRetention
+                } else if !used_since_cutoff.contains(&entry.path) {
+                    RemovalReason::ArchivedIdle
+                } else {
+                    return None;
+                };
+                Some(RemovalCandidate {
+                    entry: entry.clone(),
+                    thread_id: thread.id.clone(),
+                    reason,
+                })
             }),
     );
     candidates
@@ -628,12 +653,7 @@ fn check_archive_worktree(
         return Err("Archive cleanup only removes managed worktrees.".into());
     }
     // A detached HEAD may hold commits no branch reaches: never drop them automatically.
-    let branch = git(
-        worktree_path,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-    )
-    .ok();
-    if branch.as_deref().map_or(true, |b| b.trim().is_empty()) {
+    if checked_out_branch(worktree_path).is_none() {
         return Err("Archive cleanup kept a worktree without a branch.".into());
     }
     let owners = {
@@ -705,12 +725,28 @@ pub(crate) async fn remove_worktree_for_rpc(
     Ok(())
 }
 
+/// The checked-out branch, `None` on a detached HEAD.
+fn checked_out_branch(worktree_path: &Path) -> Option<String> {
+    git(
+        worktree_path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .ok()
+    .map(|branch| branch.trim().to_string())
+    .filter(|branch| !branch.is_empty())
+}
+
 /// TypeScript `removeManagedWorktreeSafely`: snapshot, refuse dirty worktrees, then remove.
+/// An idle worktree keeps its branch, and stays when only its detached HEAD holds the commits.
 fn remove_safely(worktrees_dir: &Path, snapshots_dir: &Path, candidate: &RemovalCandidate) -> bool {
     let entry = &candidate.entry;
     let path = Path::new(&entry.path);
     let snapshot = snapshot_output_path(snapshots_dir, &candidate.thread_id, &entry.path);
+    let idle = candidate.reason == RemovalReason::ArchivedIdle;
     let result = (|| -> Result<bool, String> {
+        if idle && checked_out_branch(path).is_none() {
+            return Ok(false);
+        }
         if !snapshot.join(SNAPSHOT_MANIFEST_FILENAME).is_file() {
             snapshot_worktree(path, &snapshot)?;
         }
@@ -724,7 +760,7 @@ fn remove_safely(worktrees_dir: &Path, snapshots_dir: &Path, candidate: &Removal
                 tracing::warn!(thread_id = %candidate.thread_id, worktree = %entry.path, %err, "managed worktree cleanup could not read dirty state");
             }
         }
-        remove_worktree(Path::new(&entry.workspace_root), &entry.path, false, true)?;
+        remove_worktree(Path::new(&entry.workspace_root), &entry.path, false, !idle)?;
         // The snapshot stays as the recovery net; the per-worktree folder has nothing left.
         discard_empty_parent(worktrees_dir, path);
         Ok(true)
@@ -790,23 +826,30 @@ pub(crate) fn prune_expired_snapshots(snapshots_dir: &Path, now: SystemTime) -> 
 }
 
 /// TypeScript `pruneArchivedManagedWorktrees`: the inventory left after removal.
+/// `still_applies` is asked right before each removal, since a chat can be restored meanwhile.
 pub(crate) fn prune(
     worktrees_dir: &Path,
     snapshots_dir: &Path,
     threads: &[ManagedWorktreeThreadRow],
+    idle_cutoff_ms: Option<i64>,
+    still_applies: impl Fn(&RemovalCandidate) -> bool,
 ) -> std::io::Result<Vec<ManagedWorktree>> {
     let _serialized = PRUNE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let inventory = inventory(worktrees_dir)?;
-    let candidates =
-        classify_removal_candidates(&inventory, threads, &canonicalize_thread_paths(threads));
+    let candidates = classify_removal_candidates(
+        &inventory,
+        threads,
+        &canonicalize_thread_paths(threads),
+        idle_cutoff_ms,
+    );
     let mut removed = HashSet::new();
     if !candidates.is_empty() {
         std::fs::create_dir_all(snapshots_dir)?;
         set_mode(snapshots_dir, 0o700)?;
         for candidate in &candidates {
-            if remove_safely(worktrees_dir, snapshots_dir, candidate) {
+            if still_applies(candidate) && remove_safely(worktrees_dir, snapshots_dir, candidate) {
                 removed.insert(candidate.entry.path.clone());
             }
         }
@@ -821,6 +864,15 @@ pub(crate) fn prune(
 
 /// TypeScript `pruneProjectedArchivedManagedWorktrees`, reading soft-deleted threads too.
 pub(crate) async fn prune_projected(state: &AppState) -> Result<Vec<Value>, String> {
+    prune_projected_idle(state, None).await
+}
+
+/// `prune_projected`, also removing archived worktrees nobody used since `idle_cutoff_ms`.
+/// Only the daily retention passes a cutoff: a chat archived just now can still be restored.
+pub(crate) async fn prune_projected_idle(
+    state: &AppState,
+    idle_cutoff_ms: Option<i64>,
+) -> Result<Vec<Value>, String> {
     let threads = {
         let db = state.db.as_ref().ok_or("Database unavailable")?;
         let guard = db.lock().map_err(|_| "Database lock poisoned")?;
@@ -830,11 +882,185 @@ pub(crate) async fn prune_projected(state: &AppState) -> Result<Vec<Value>, Stri
     };
     let worktrees_dir = state.config.worktrees_dir.clone();
     let snapshots = snapshots_dir(&state.config.base_dir);
-    tokio::task::spawn_blocking(move || prune(&worktrees_dir, &snapshots, &threads))
-        .await
-        .map_err(|e| e.to_string())?
-        .map(|kept| kept.iter().map(ManagedWorktree::to_json).collect())
-        .map_err(|e| e.to_string())
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let still_applies = |candidate: &RemovalCandidate| {
+            candidate.reason == RemovalReason::Deleted
+                || state.db.as_ref().is_some_and(|db| {
+                    db.lock().is_ok_and(|db| {
+                        matches!(
+                            db.live_thread_archived_at(&candidate.thread_id),
+                            Ok(Some(_))
+                        )
+                    })
+                })
+        };
+        prune(
+            &worktrees_dir,
+            &snapshots,
+            &threads,
+            idle_cutoff_ms,
+            still_applies,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map(|kept| kept.iter().map(ManagedWorktree::to_json).collect())
+    .map_err(|e| e.to_string())
+}
+
+/// The snapshot retention took of `worktree_path`, whichever owner it was filed under.
+fn find_snapshot(
+    worktrees_dir: &Path,
+    snapshots_dir: &Path,
+    worktree_path: &Path,
+) -> Option<PathBuf> {
+    let mut forms = vec![worktree_path.to_path_buf()];
+    if let Ok(relative) = worktree_path.strip_prefix(worktrees_dir) {
+        // Removal files it under the canonical path, which cannot be resolved any more.
+        forms.push(Path::new(&canonical_path(&worktrees_dir.to_string_lossy())).join(relative));
+    }
+    let suffixes: Vec<String> = forms
+        .iter()
+        .map(|form| format!("-{}", snapshot_digest(&form.to_string_lossy())))
+        .collect();
+    std::fs::read_dir(snapshots_dir)
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            suffixes.iter().any(|suffix| name.ends_with(suffix))
+        })
+        .map(|entry| entry.path())
+}
+
+/// Copies what the snapshot kept beside the commit into the restored worktree.
+fn restore_snapshot_files(snapshot: &Path, worktree_path: &Path) -> std::io::Result<()> {
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(
+        snapshot.join(SNAPSHOT_MANIFEST_FILENAME),
+    )?)
+    .map_err(std::io::Error::other)?;
+    for relative in manifest["copiedPaths"].as_array().into_iter().flatten() {
+        let Some(relative) = relative.as_str() else {
+            continue;
+        };
+        let target = worktree_path.join(relative);
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        copy_preserving(&snapshot.join("files").join(relative), &target)?;
+    }
+    Ok(())
+}
+
+/// Checks out a removed worktree again: its branch, or the snapshot's commit when retention
+/// reclaimed a temporary branch.
+fn restore_removed(
+    worktrees_dir: &Path,
+    snapshots_dir: &Path,
+    workspace_root: &Path,
+    worktree_path: &Path,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    let _serialized = PRUNE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if worktree_path.exists() {
+        return Ok(());
+    }
+    // A folder deleted by hand is still registered, and git refuses to check out over it.
+    git(workspace_root, &["worktree", "prune"])?;
+    let path = worktree_path.to_string_lossy();
+    let snapshot = find_snapshot(worktrees_dir, snapshots_dir, worktree_path);
+    let has_branch = branch.is_some_and(|branch| {
+        git(
+            workspace_root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .is_ok()
+    });
+    match branch.filter(|_| has_branch) {
+        Some(branch) => saint_git::git_create_worktree(workspace_root, &path, branch, false, None),
+        None => {
+            let head = snapshot
+                .as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join(SNAPSHOT_MANIFEST_FILENAME)).ok())
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|manifest| manifest["head"].as_str().map(str::to_string))
+                .ok_or("its branch and its recovery snapshot are gone")?;
+            saint_git::git_create_detached_worktree(workspace_root, &path, &head, branch, None)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    if let Some(snapshot) = snapshot {
+        // Kept when a file could not be copied back. Otherwise it would shadow a later one.
+        match restore_snapshot_files(&snapshot, worktree_path)
+            .and_then(|()| std::fs::remove_dir_all(&snapshot))
+        {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::warn!(worktree = %path, %err, "managed worktree restore kept its snapshot");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Brings back the managed worktree of a chat that is used again. A worktree that is still
+/// there, or that Saint does not manage, is left alone.
+pub(crate) async fn restore_for_thread(state: &AppState, thread_id: &str) -> Result<(), String> {
+    let (workspace_root, worktree_path, branch) = {
+        let Some(db) = &state.db else {
+            return Ok(());
+        };
+        let guard = db.lock().map_err(|_| "Database lock poisoned")?;
+        let Some(thread) = guard
+            .get_thread_json(thread_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let text = |value: &Value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        let Some(worktree_path) = text(&thread["worktreePath"]) else {
+            return Ok(());
+        };
+        let worktree_path = PathBuf::from(worktree_path);
+        if worktree_path.exists()
+            || !is_managed_worktree_path(&state.config.worktrees_dir, &worktree_path)
+        {
+            return Ok(());
+        }
+        let project = thread["projectId"]
+            .as_str()
+            .and_then(|id| guard.get_project_json(id).ok().flatten());
+        let workspace_root = project
+            .and_then(|project| text(&project["workspaceRoot"]))
+            .ok_or("its project folder is unknown")?;
+        let branch = text(&thread["associatedWorktreeBranch"]).or_else(|| text(&thread["branch"]));
+        (PathBuf::from(workspace_root), worktree_path, branch)
+    };
+    let worktrees_dir = state.config.worktrees_dir.clone();
+    let snapshots = snapshots_dir(&state.config.base_dir);
+    tokio::task::spawn_blocking(move || {
+        restore_removed(
+            &worktrees_dir,
+            &snapshots,
+            &workspace_root,
+            &worktree_path,
+            branch.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Runs a retention pass in the background after a thread is archived or deleted.
@@ -863,6 +1089,7 @@ mod tests {
             deleted_at: deleted.map(Into::into),
             worktree_path: Some(path.into()),
             associated_worktree_path: None,
+            last_activity_at: Some("2026-01-01T00:00:00.000Z".into()),
         }
     }
 
@@ -914,7 +1141,7 @@ mod tests {
             .filter_map(|t| t.worktree_path.clone())
             .map(|p| (p.clone(), p))
             .collect();
-        let candidates = classify_removal_candidates(&inventory, &threads, &canonical);
+        let candidates = classify_removal_candidates(&inventory, &threads, &canonical, None);
         let summary: Vec<(&str, RemovalReason)> = candidates
             .iter()
             .map(|c| (c.entry.path.as_str(), c.reason))
@@ -927,6 +1154,50 @@ mod tests {
                 ("/wt/archived-00", RemovalReason::ArchivedRetention),
             ]
         );
+    }
+
+    #[test]
+    fn idle_archived_worktrees_go_once_every_owner_is_idle() {
+        let inventory: Vec<ManagedWorktree> =
+            ["/wt/idle", "/wt/recent", "/wt/shared", "/wt/active"]
+                .iter()
+                .map(|path| ManagedWorktree {
+                    path: (*path).into(),
+                    workspace_root: "/repo".into(),
+                })
+                .collect();
+        let archived = Some("2026-02-01T00:00:00.000Z");
+        let used_later = |mut thread: ManagedWorktreeThreadRow| {
+            thread.last_activity_at = Some("2026-01-20T00:00:00.000Z".into());
+            thread
+        };
+        let threads = vec![
+            row("idle", archived, None, "/wt/idle"),
+            used_later(row("recent", archived, None, "/wt/recent")),
+            row("shared-idle", archived, None, "/wt/shared"),
+            used_later(row("shared-recent", archived, None, "/wt/shared")),
+            row("active-idle", archived, None, "/wt/active"),
+            row("active", None, None, "/wt/active"),
+        ];
+        let canonical = threads
+            .iter()
+            .filter_map(|t| t.worktree_path.clone())
+            .map(|p| (p.clone(), p))
+            .collect();
+        let cutoff = chrono::DateTime::parse_from_rfc3339("2026-01-10T00:00:00.000Z")
+            .unwrap()
+            .timestamp_millis();
+        let removed = |cutoff| -> Vec<(String, RemovalReason)> {
+            classify_removal_candidates(&inventory, &threads, &canonical, cutoff)
+                .into_iter()
+                .map(|c| (c.entry.path, c.reason))
+                .collect()
+        };
+        assert_eq!(
+            removed(Some(cutoff)),
+            vec![("/wt/idle".to_string(), RemovalReason::ArchivedIdle)]
+        );
+        assert!(removed(None).is_empty());
     }
 
     #[test]
@@ -998,7 +1269,7 @@ mod tests {
             row("t-kept", None, None, &kept),
         ];
 
-        let left = prune(&worktrees, &snapshots, &threads).unwrap();
+        let left = prune(&worktrees, &snapshots, &threads, None, |_| true).unwrap();
         let left: Vec<&str> = left.iter().map(|e| e.path.as_str()).collect();
         assert!(!left.contains(&clean.as_str()), "{left:?}");
         assert!(left.contains(&dirty.as_str()) && left.contains(&kept.as_str()));
@@ -1143,6 +1414,120 @@ mod tests {
         remove(wt_b.clone(), None).await.unwrap();
         assert!(!Path::new(&wt_b).exists() && !snapshot.exists());
         assert!(unrelated.exists());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn an_idle_worktree_is_removed_and_comes_back_with_its_chat() {
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        let commit = |cwd: &Path, message: &str| {
+            git_ok(
+                cwd,
+                &[
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+            );
+        };
+        commit(&repo, "init");
+        let now = chrono::Utc::now();
+        let old =
+            (now - chrono::Duration::days(8)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut paths = HashMap::new();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.connection()
+                .execute(
+                    "INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+                     VALUES ('p-1', 'p', ?1, '[]', ?2, ?2)",
+                    [repo.to_string_lossy().as_ref(), old.as_str()],
+                )
+                .unwrap();
+            for (id, branch) in [("idle", "saint/0123abcd"), ("detached", "saint/89abcdef")] {
+                let path = state.config.worktrees_dir.join(id).join("wt");
+                let recorded = path.to_string_lossy().into_owned();
+                git_ok(&repo, &["worktree", "add", "-q", "-b", branch, &recorded]);
+                commit(&path, id);
+                db.upsert_thread(
+                    id,
+                    "p-1",
+                    id,
+                    "{}",
+                    "full-access",
+                    "default",
+                    Some(branch),
+                    Some(&recorded),
+                    "worktree",
+                    &old,
+                    &old,
+                )
+                .unwrap();
+                paths.insert(id, path);
+            }
+        }
+        std::fs::write(paths["idle"].join(".env"), "KEY=1\n").unwrap();
+        git_ok(&paths["detached"], &["checkout", "-q", "--detach"]);
+        crate::thread_retention::run_sweep(&state, now.timestamp_millis())
+            .await
+            .unwrap();
+        assert!(!paths["idle"].exists());
+        // Commits no branch reaches are never dropped.
+        assert!(paths["detached"].exists());
+
+        crate::rpc::orchestration::dispatch_command(
+            state.clone(),
+            serde_json::json!({
+                "type": "thread.unarchive", "commandId": "restore", "threadId": "idle",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git_ok(&paths["idle"], &["log", "-1", "--format=%s"]).trim(),
+            "idle"
+        );
+        assert_eq!(
+            checked_out_branch(&paths["idle"]).as_deref(),
+            Some("saint/0123abcd")
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths["idle"].join(".env")).unwrap(),
+            "KEY=1\n"
+        );
+
+        // With the branch gone too, the snapshot's commit brings it back.
+        let snapshots = snapshots_dir(&state.config.base_dir);
+        let canonical = canonical_path(&paths["idle"].to_string_lossy());
+        std::fs::create_dir_all(&snapshots).unwrap();
+        snapshot_worktree(
+            &paths["idle"],
+            &snapshot_output_path(&snapshots, "idle", &canonical),
+        )
+        .unwrap();
+        remove_worktree(&repo, &canonical, false, true).unwrap();
+        restore_for_thread(&state, "idle").await.unwrap();
+        assert_eq!(
+            git_ok(&paths["idle"], &["log", "-1", "--format=%s"]).trim(),
+            "idle"
+        );
+
+        // Nothing left to restore from: say so instead of working in another folder.
+        remove_worktree(&repo, &canonical, false, true).unwrap();
+        assert!(restore_for_thread(&state, "idle").await.is_err());
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

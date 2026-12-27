@@ -25,6 +25,7 @@ use super::{
     ToolGroup,
 };
 use crate::provider_instances::PROVIDER_KINDS;
+use crate::rpc::git_actions::new_worktree::{self, NewWorktree};
 use crate::worktree_ownership::{self, OwnershipProof};
 use crate::AppState;
 use saint_sqlite::repo_agent_gateway::{
@@ -844,22 +845,16 @@ async fn dispatch_entry(
         let copy_from = entry.copy_changes_from.clone();
         let created_path = path.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            let resolved = crate::rpc::projects_and_git::create_detached_worktree_sync(
-                Path::new(&root),
-                &path,
-                &reference,
-                new_branch.as_deref(),
-                copy_from.as_deref(),
-                false,
-                &HashMap::new(),
-            )?;
-            if let Some(source) = copy_from {
-                crate::rpc::projects_and_git::copy_working_tree_changes(
-                    Path::new(&source),
-                    Path::new(&path),
-                );
-            }
-            Ok::<_, String>(resolved)
+            let new = NewWorktree {
+                root: Path::new(&root),
+                path: Path::new(&path),
+                target_ref: &reference,
+                new_branch: new_branch.as_deref(),
+                copy_changes_from: copy_from.as_deref().map(Path::new),
+                start_from_upstream: false,
+                env: &HashMap::new(),
+            };
+            new_worktree::create(&new, || {})
         })
         .await
         .map_err(|e| e.to_string())?;

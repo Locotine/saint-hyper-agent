@@ -351,11 +351,15 @@ export function normalizeProviderModelOptions(
       : undefined;
   const openCodeVariant = trimStringOrUndefined(openCodeCandidate?.variant);
   const openCodeAgent = trimStringOrUndefined(openCodeCandidate?.agent);
+  const openCodeContextWindow = trimStringOrUndefined(openCodeCandidate?.contextWindow);
   const opencode =
-    openCodeVariant !== undefined || openCodeAgent !== undefined
+    openCodeVariant !== undefined ||
+    openCodeAgent !== undefined ||
+    openCodeContextWindow !== undefined
       ? {
           ...(openCodeVariant !== undefined ? { variant: openCodeVariant } : {}),
           ...(openCodeAgent !== undefined ? { agent: openCodeAgent } : {}),
+          ...(openCodeContextWindow !== undefined ? { contextWindow: openCodeContextWindow } : {}),
         }
       : undefined;
   return {
@@ -496,49 +500,26 @@ export function reconcileProviderScopedModelSelection(
   );
 }
 
-export function stripNonStickyModelOptions(selection: ModelSelection): ModelSelection {
-  if (selection.provider === "codex" && selection.options?.contextWindow) {
-    const { contextWindow: _contextWindow, ...rest } = selection.options;
-    return makeModelSelection(
-      selection.provider,
-      selection.model,
-      Object.keys(rest).length > 0 ? rest : undefined,
-      undefined,
-      selection.instanceId,
-    );
-  }
-  if (
-    selection.provider !== "claudeAgent" ||
-    (!selection.options?.contextWindow && !selection.options?.autoCompactWindow)
-  ) {
-    return selection;
-  }
-  const {
-    contextWindow: _contextWindow,
-    autoCompactWindow: _autoCompactWindow,
-    ...rest
-  } = selection.options;
+/** `pinned` with the context window last used with the same model, which Settings cannot pin. */
+export function withLastContextWindow(
+  pinned: ModelSelection,
+  last: ModelSelection | undefined,
+): ModelSelection {
+  if (last?.provider !== pinned.provider || last.model !== pinned.model) return pinned;
+  const windows =
+    last.provider === "claudeAgent"
+      ? { autoCompactWindow: last.options?.autoCompactWindow }
+      : last.provider === "codex"
+        ? { contextWindow: last.options?.contextWindow }
+        : {};
+  if (!Object.values(windows).some(Boolean)) return pinned;
   return makeModelSelection(
-    selection.provider,
-    selection.model,
-    Object.keys(rest).length > 0 ? rest : undefined,
-    selection.supportsAutoMode,
-    selection.instanceId,
+    pinned.provider,
+    pinned.model,
+    { ...windows, ...pinned.options },
+    pinned.provider === "claudeAgent" ? pinned.supportsAutoMode : undefined,
+    pinned.instanceId,
   );
-}
-
-export function sanitizeStickyModelSelectionMap(
-  map: ModelSelectionByProviderInstance,
-): ModelSelectionByProviderInstance {
-  let next = map;
-  for (const [key, selection] of Object.entries(map)) {
-    const sticky = selection && stripNonStickyModelOptions(selection);
-    if (sticky !== selection) {
-      if (next === map) next = { ...map };
-      next[key as ProviderInstanceId] = sticky;
-    }
-  }
-  return next;
 }
 
 export function legacySyncModelSelectionOptions(

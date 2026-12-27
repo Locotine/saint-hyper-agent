@@ -18,9 +18,15 @@ def out(value):
 def flag(name):
     return args[args.index(name) + 1] if name in args else None
 session = flag("--resume") or "sess-%d" % os.getpid()
-mcp = flag("--mcp-config")
-note("launch", {"args": args, "token": json.load(open(mcp))["mcpServers"]["saint"]["headers"]["Authorization"][7:] if mcp else None})
+def note_token(servers):
+    note("token", servers["saint"]["headers"]["Authorization"][7:])
+note("launch", {"args": args})
+if "--mcp-config" in args:
+    note_token(json.load(open(flag("--mcp-config")))["mcpServers"])
 turns = 100 if "--resume" in args else 0
+if os.path.exists(__file__ + ".expired"):
+    out({"type": "result", "subtype": "success", "is_error": True, "result": "Claude Code couldn't start: its sign-in token was still being refreshed, often by another process."})
+    os._exit(1)
 model = flag("--model")
 def result(**extra):
     global turns
@@ -41,8 +47,14 @@ for line in sys.stdin:
         continue
     if msg["type"] == "control_request":
         request = msg["request"]
-        note("control", request)
         kind = request["subtype"]
+        if kind == "mcp_set_servers":
+            old = os.path.exists(__file__ + ".old")
+            if not old: note_token(request["servers"])
+            answer = {"subtype": "error", "error": "Unsupported control request subtype"} if old else {"subtype": "success", "response": {"added": ["saint"], "removed": [], "errors": {}}}
+            out({"type": "control_response", "response": {"request_id": msg["request_id"], **answer}})
+            continue
+        note("control", request)
         response = {}
         if kind == "get_context_usage":
             response = {"totalTokens": 45, "maxTokens": 200000}
@@ -63,6 +75,9 @@ for line in sys.stdin:
     if not started:
         started = True
         out({"type": "system", "subtype": "init", "fast_mode_state": "off"})
+    if text.split("\n\n")[-1].startswith("unread"):
+        # Stopped before Claude looks at it, so its own record does not have it.
+        continue
     if "slow" in text or stuck:
         waiting = msg["uuid"]
         out({"type": "assistant", "message": {"id": "slow", "usage": {"input_tokens": 7, "output_tokens": 1}, "content": [{"type": "text", "text": "working"}]}})
@@ -242,6 +257,16 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting for {what}: {:?}", self.trace(0));
+    }
+
+    /// What a thread's session and its latest turn say, such as `running/running`.
+    pub fn state_of(&self, thread_id: &str) -> String {
+        let db = self.state.db.as_ref().unwrap().lock().unwrap();
+        let shell = db.get_thread_shell_json(thread_id).unwrap();
+        let shell = shell.unwrap_or_default();
+        let session = shell["session"]["status"].as_str().unwrap_or("none");
+        let turn = shell["latestTurn"]["state"].as_str().unwrap_or("none");
+        format!("{session}/{turn}")
     }
 
     pub fn turns_completed(&self) -> usize {
@@ -463,6 +488,7 @@ async fn a_thread_keeps_one_process_and_publishes_typescript_events() {
         "modelUsage": { "m": { "inputTokens": 40, "outputTokens": 5, "totalTokens": 45,
             "cacheReadInputTokens": 30, "cacheCreationInputTokens": 0 } },
         "totalCostUsd": 0.5,
+        "mainLoopCostUsd": 0.5,
     });
     assert_eq!(f.payloads("turn.completed"), [turn.clone(), turn]);
     let deltas = f
@@ -475,6 +501,31 @@ async fn a_thread_keeps_one_process_and_publishes_typescript_events() {
         .token_deltas(None)
         .unwrap();
     assert_eq!(deltas.iter().map(|d| d.tokens).sum::<u64>(), 90);
+}
+
+#[test]
+fn the_main_chat_and_its_subagents_share_the_cost_of_a_turn() {
+    let main_cost = |models: Value, cost: f64| {
+        let mut usage = ClaudeUsage::new(false);
+        usage.on_assistant(&json!({ "message": { "id": "a", "model": "claude-opus-5-6",
+            "usage": { "input_tokens": 1000, "output_tokens": 200 } } }));
+        usage.on_result(&json!({ "subtype": "success", "modelUsage": models,
+            "usage": { "input_tokens": 1000, "output_tokens": 200 }, "total_cost_usd": cost }));
+        let turn = usage.finish_turn();
+        assert_eq!(turn["totalCostUsd"], cost);
+        turn["mainLoopCostUsd"].as_f64().unwrap()
+    };
+    let used = |scale: u64, cost: f64| {
+        json!({ "inputTokens": 1000 * scale, "outputTokens": 200 * scale, "costUSD": cost })
+    };
+    // Alone, with a subagent on the same model, and with one on another model.
+    assert_eq!(main_cost(json!({ "claude-opus-5-6[1m]": used(1, 0.4) }), 0.4), 0.4);
+    assert_eq!(main_cost(json!({ "claude-opus-5-6-20261001": used(4, 0.4) }), 0.4), 0.1);
+    let mixed = json!({ "claude-opus-5-6": used(1, 0.3), "claude-sonnet-5-6": used(9, 0.1) });
+    assert_eq!(main_cost(mixed, 0.4), 0.3);
+    // Without a cost per model, every token counts at one price.
+    let unpriced = json!({ "m": { "inputTokens": 2000, "outputTokens": 400 } });
+    assert_eq!(main_cost(unpriced, 0.4), 0.2);
 }
 
 #[tokio::test]
@@ -678,6 +729,20 @@ fn agent_ends(f: &Fixture) -> Vec<Value> {
     ends.map(|end| end["status"].clone()).collect()
 }
 
+/// What an agent that asks Saint hears about the subagent.
+async fn kid_status(f: &Fixture) -> Value {
+    let caller = crate::agent_gateway::GatewayCaller {
+        thread_id: THREAD.into(),
+        turn_id: None,
+        workspace_write: false,
+    };
+    let args = json!({ "threadId": KID });
+    let read = crate::agent_gateway::call(&f.state, Some(&caller), "saint_read_thread", args);
+    let read = read.await.unwrap();
+    let thread: Value = serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
+    thread["status"].clone()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_chat_goes_on_while_an_agent_works_and_claude_reports_on_it() {
     let f = fixture();
@@ -694,11 +759,13 @@ async fn the_chat_goes_on_while_an_agent_works_and_claude_reports_on_it() {
     f.wait("the stop", |f| f.turns_completed() == 3).await;
     assert_eq!(f.controls("interrupt")[0]["spare_background_tasks"], true);
     assert!(agent_ends(&f).is_empty());
+    assert_eq!(kid_status(&f).await, "working");
 
     let_work(&f);
     f.wait("the report", |f| f.turns_completed() == 4).await;
     assert_eq!(kid_said(&f), ["Find it", "Found"]);
     assert_eq!(agent_ends(&f), ["completed"]);
+    assert_eq!(kid_status(&f).await, "idle");
     assert_eq!(
         f.answers(),
         ["launched", "re: hello", "working", "the agent is done"]
@@ -720,6 +787,67 @@ async fn the_chat_goes_on_while_an_agent_works_and_claude_reports_on_it() {
     .await;
     f.run("after", json!({})).await;
     assert_eq!(f.launches(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_stopped_before_claude_read_it_reaches_the_next_turn() {
+    let f = fixture();
+    let dir = &f.state.config.attachments_dir;
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("shot-1.png"), b"png").unwrap();
+    let image = json!({ "type": "image", "id": "shot-1", "name": "shot.png",
+        "mimeType": "image/png", "sizeBytes": 3 });
+    f.run("hello", json!({})).await;
+    for n in 1..=2 {
+        let message = json!({ "messageId": format!("lost-{n}"), "role": "user",
+            "text": format!("unread {n}"), "attachments": [image] });
+        f.send("", json!({ "message": message })).await;
+        f.wait("the prompt", |f| f.log("prompt").len() == n + 1).await;
+        f.interrupt().await;
+        f.wait("the stop", |f| f.turns_completed() == n + 1).await;
+    }
+    f.run("go on", json!({})).await;
+    let prompts = f.log("prompt");
+    let said = |n: usize| prompts[n].1.as_str().unwrap().to_string();
+    assert_eq!(said(1), "unread 1");
+    let last = said(3);
+    assert!(last.contains("<message>\nunread 1\n"), "{last}");
+    assert!(last.contains("<message>\nunread 2\n"), "{last}");
+    assert_eq!(last.matches("shot-1.png").count(), 2, "{last}");
+    assert!(last.ends_with("go on"), "{last}");
+    // Once it is answered, it is not repeated.
+    f.run("thanks", json!({})).await;
+    assert_eq!(f.log("prompt")[4].1, "thanks");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_stopped_before_it_got_a_turn_reaches_the_next_one() {
+    let f = fixture();
+    f.run("hello", json!({})).await;
+    // As a stop leaves it that comes before the turn begins.
+    let save = |id: &str, text: &str| {
+        let at = now_iso();
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.upsert_thread_message_full(
+            THREAD, id, None, "user", text, false, None, None, None, "native", None, None, &at, &at,
+        )
+        .unwrap();
+    };
+    save("early", "unread early");
+    save("queued", "unread queued");
+    {
+        // The user took this one out of the queue.
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.save_waiting_message(1, THREAD, "queued", "queue").unwrap();
+        db.cancel_waiting_messages(THREAD, Some("queued")).unwrap();
+    }
+    f.run("go on", json!({})).await;
+    let last = f.log("prompt").pop().unwrap().1;
+    let last = last.as_str().unwrap();
+    assert!(last.contains("<message>\nunread early\n"), "{last}");
+    assert!(!last.contains("unread queued"), "{last}");
+    f.run("thanks", json!({})).await;
+    assert_eq!(f.log("prompt").pop().unwrap().1, "thanks");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -750,6 +878,7 @@ async fn an_agent_that_needs_the_user_opens_a_turn() {
     dispatch_command(f.state.clone(), stop).await.unwrap();
     f.wait("the agent's end", |f| agent_ends(f) == ["stopped"])
         .await;
+    assert_eq!(kid_status(&f).await, "interrupted");
     f.wait("no work", |f| {
         !f.state.turn_runtime.works_in_background(THREAD)
     })
@@ -829,10 +958,33 @@ async fn dropping_the_conversation_stops_its_process() {
 }
 
 #[tokio::test]
+async fn a_claude_that_cannot_add_mcp_servers_later_gets_them_when_it_starts() {
+    let f = fixture();
+    f.run("one", json!({})).await;
+    let with_file = |f: &Fixture| -> Vec<bool> {
+        let launches = f.log("launch").into_iter();
+        launches
+            .map(|(_, launch)| launch["args"].to_string().contains("--mcp-config"))
+            .collect()
+    };
+    assert_eq!(with_file(&f), [false]);
+    assert_eq!(f.log("token").len(), 1);
+
+    let f = fixture();
+    std::fs::write(f.cli.with_extension("old"), "").unwrap();
+    f.run("one", json!({})).await;
+    f.run("two", json!({})).await;
+    assert_eq!(with_file(&f), [false, true]);
+    assert_eq!(f.log("token").len(), 1);
+    assert_eq!(f.log("prompt").len(), 2);
+    assert_eq!(f.payloads("turn.completed").len(), 2);
+}
+
+#[tokio::test]
 async fn an_idle_process_ends_after_its_limit_and_its_gateway_token_has_no_turn() {
     let f = fixture();
     f.run("one", json!({})).await;
-    let token = f.log("launch")[0].1["token"].as_str().unwrap().to_string();
+    let token = f.log("token")[0].1.as_str().unwrap().to_string();
     let grant = |f: &Fixture| {
         f.state
             .fast_tools_grants
@@ -862,7 +1014,7 @@ async fn an_idle_process_ends_after_its_limit_and_its_gateway_token_has_no_turn(
         .keys()
         .cloned()
         .collect();
-    let launched = f.log("launch")[1].1["token"].as_str().unwrap().to_string();
+    let launched = f.log("token")[1].1.as_str().unwrap().to_string();
     assert_eq!(tokens, HashSet::from([launched.clone()]));
     let running = f.state.fast_tools_grants.lock().unwrap()[&launched].clone();
     assert!(running.writable && running.caller.unwrap().turn_id.is_some());
@@ -1139,6 +1291,7 @@ async fn a_subagent_resumed_after_a_restart_continues_in_its_own_thread() {
             "Agent",
             json!({ "description": "Look", "prompt": "Find it" })
         ),
+        { "type": "system", "subtype": "background_tasks_changed", "tasks": [{ "task_id": "b" }] },
         task("task_started", "ag", Value::Null),
     ]);
     f.run(&format!("emit {first}"), json!({})).await;
@@ -1166,7 +1319,8 @@ async fn a_subagent_resumed_after_a_restart_continues_in_its_own_thread() {
         .filter(|event| event["type"] == "thread.session-set")
         .map(|event| event["payload"]["session"]["status"].clone())
         .collect();
-    assert_eq!(statuses, ["interrupted", "running", "ready"]);
+    // The restart came before Claude confirmed the stop.
+    assert_eq!(statuses, ["running", "running", "ready"]);
     let db = f.state.db.as_ref().unwrap().lock().unwrap();
     let messages = db.list_thread_messages_json(&kid).unwrap().into_iter();
     let texts: Vec<Value> = messages.map(|m| m["text"].clone()).collect();
@@ -1235,4 +1389,35 @@ async fn a_message_to_a_cold_conversation_waits_for_an_answer() {
     answer(shell(&f)["claudeCacheReview"].clone(), "cancel").await;
     assert!(shell(&f)["claudeCacheReview"].is_null());
     assert_eq!(f.log("prompt").len(), 4);
+}
+
+#[tokio::test]
+async fn an_expired_login_ends_the_turn_with_its_code_and_keeps_the_conversation() {
+    let f = fixture();
+    f.run("hello", json!({})).await;
+    let session = json!(format!("sess-{}", f.log("launch")[0].0));
+    f.state.claude_processes.retire_and_wait(THREAD).await;
+    let expired = PathBuf::from(format!("{}.expired", f.cli.display()));
+    std::fs::write(&expired, "").unwrap();
+    f.run("again", json!({})).await;
+    let launches = f.log("launch");
+    assert_eq!(launches.len(), 3, "one more start, then the turn ends");
+    let failed = f.payloads("turn.completed").pop().unwrap();
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["errorCode"], "login_expired");
+    assert_eq!(failed["errorMessage"], claude_login::MESSAGE);
+    let error = f.payloads("runtime.error").pop().unwrap();
+    assert_eq!(error["errorCode"], "login_expired");
+    // After a new login the same conversation goes on.
+    std::fs::remove_file(&expired).unwrap();
+    f.run("continue", json!({})).await;
+    for (_, launch) in &f.log("launch")[1..] {
+        let args = launch["args"].as_array().unwrap();
+        let at = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[at + 1], session);
+    }
+    assert_eq!(
+        f.payloads("turn.completed").pop().unwrap()["state"],
+        "completed"
+    );
 }

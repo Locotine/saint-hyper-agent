@@ -15,6 +15,7 @@ import { type TimelineEntry, type WorkLogEntry, formatElapsed } from "../../sess
 import { isCodexRuntimeWarningType, type WorkLogUserInputExchangeItem } from "../../workLog";
 import { normalizeCompactToolLabel as normalizeCompactToolLabelValue } from "../../lib/toolCallLabel";
 import { isCodexActivityStatusWorkEntry } from "./agentActivity.logic";
+import { recordTurnCost, type TurnCost, turnCostsEqual } from "./turnCost.logic";
 import {
   isSummarizableToolCallEntry,
   MIN_COLLAPSIBLE_TOOL_GROUP_SIZE,
@@ -331,6 +332,7 @@ export interface TurnTiming {
   readonly failed?: boolean;
   /** Short reason for a provider-side interruption, when known. */
   readonly failureReason?: string | null;
+  readonly cost?: TurnCost;
 }
 
 function activityPayloadRecord(
@@ -401,8 +403,10 @@ export function deriveTurnTimingByTurnId(input: {
   }
   const settledStateByTurnId = new Map<TurnId, unknown>();
   const stopRequestedAtByTurnId = new Map<TurnId, string>();
+  const costByTurnId = new Map<TurnId, TurnCost>();
   for (const activity of input.activities) {
     if (activity.turnId === null) continue;
+    recordTurnCost(costByTurnId, activity);
     const payload = activityPayloadRecord(activity);
     if (activity.kind === "turn.stop-requested" && payload?.requestedBy === "user") {
       if (!stopRequestedAtByTurnId.has(activity.turnId))
@@ -493,6 +497,10 @@ export function deriveTurnTimingByTurnId(input: {
         timings.set(turnId, { ...rest, interrupted: true, stoppedByUser: true });
       }
     }
+  }
+  for (const [turnId, cost] of costByTurnId) {
+    const timing = timings.get(turnId);
+    if (timing) timings.set(turnId, { ...timing, cost });
   }
   return timings;
 }
@@ -622,6 +630,8 @@ export type MessagesTimelineRow =
       // pre-empt the composer's live changes strip mid-turn.
       assistantTurnInProgress?: boolean | undefined;
       revertTurnCount?: number | undefined;
+      // Set on the final answer of a settled turn.
+      turnCost?: TurnCost | undefined;
     }
   | {
       // One slice of a completed assistant message whose streamed text was
@@ -1246,6 +1256,12 @@ export function deriveMessagesTimelineRows(input: {
       input.activeTurnInProgress === true &&
       input.activeTurnId != null &&
       message.turnId === input.activeTurnId;
+    const isFinalAnswer =
+      message.role === "assistant" && terminalAssistantMessageIds.has(message.id);
+    const turnCost =
+      isFinalAnswer && !assistantTurnStillInProgress && message.turnId
+        ? input.turnTimingByTurnId?.get(message.turnId)?.cost
+        : undefined;
 
     nextRows.push({
       kind: "message",
@@ -1255,8 +1271,8 @@ export function deriveMessagesTimelineRows(input: {
       ...(leadingWorkEntries ? { leadingWorkEntries } : {}),
       ...(leadingWorkGroupId ? { leadingWorkGroupId } : {}),
       durationStart: durationStartByMessageId.get(message.id) ?? message.createdAt,
-      showAssistantCopyButton:
-        message.role === "assistant" && terminalAssistantMessageIds.has(message.id),
+      showAssistantCopyButton: isFinalAnswer,
+      ...(turnCost ? { turnCost } : {}),
       assistantCopyStreaming: message.streaming || assistantTurnStillInProgress,
       assistantTurnInProgress: assistantTurnStillInProgress,
       assistantTurnDiffSummary:
@@ -2192,7 +2208,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.assistantCopyStreaming === bm.assistantCopyStreaming &&
         a.assistantTurnInProgress === bm.assistantTurnInProgress &&
         a.assistantTurnDiffSummary === bm.assistantTurnDiffSummary &&
-        a.revertTurnCount === bm.revertTurnCount
+        a.revertTurnCount === bm.revertTurnCount &&
+        turnCostsEqual(a.turnCost, bm.turnCost)
       );
     }
 

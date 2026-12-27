@@ -20,6 +20,7 @@ export default mergeConfig(appConfig, {
         index: path.resolve(import.meta.dirname, "index.html"),
         pipeline: path.resolve(import.meta.dirname, "pipeline.html"),
         concurrent: path.resolve(import.meta.dirname, "concurrent.html"),
+        scroll: path.resolve(import.meta.dirname, "scroll.html"),
       },
     },
   },

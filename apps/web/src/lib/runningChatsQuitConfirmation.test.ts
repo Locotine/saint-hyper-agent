@@ -41,6 +41,26 @@ describe("running chats quit confirmation", () => {
     ]);
   });
 
+  it("counts running subagents as their chat, which is what can resume", () => {
+    const running = { status: "running" };
+    const chats = listRunningChatsFromDesktopStore({
+      sidebarThreadSummaryById: {
+        busy: { id: "busy", title: "Busy", session: running },
+        quiet: { id: "quiet", title: "Quiet", session: { status: "ready" } },
+      },
+      threadSessionById: { k1: running, k2: running, k3: running },
+      threadShellById: {
+        k1: { title: "Kid 1", parentThreadId: "busy" },
+        k2: { title: "Kid 2", parentThreadId: "quiet" },
+        k3: { title: "Kid 3", parentThreadId: "quiet" },
+      },
+    });
+    expect(chats).toEqual([
+      { id: "busy", title: "Busy" },
+      { id: "quiet", title: "Quiet" },
+    ]);
+  });
+
   it("interrupts running chats without waiting for them to settle", async () => {
     const interrupted: string[] = [];
     let settleInterrupt: (() => void) | undefined;

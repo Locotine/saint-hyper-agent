@@ -6299,6 +6299,13 @@ describe("deriveWorkLogEntries context window handling", () => {
           tone: "info",
         }),
         makeActivity({
+          id: "suggestion-cost",
+          turnId: "turn-1",
+          kind: "turn.suggestion-cost",
+          summary: "Suggestion cost",
+          tone: "info",
+        }),
+        makeActivity({
           id: "tool-1",
           turnId: "turn-1",
           kind: "tool.completed",

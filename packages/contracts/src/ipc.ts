@@ -436,6 +436,7 @@ import type * as FlowContracts from "./flow";
 import type * as SapContracts from "./sap";
 import type * as CyberSecurityContracts from "./cyberSecurity";
 import type * as LearningContracts from "./learning";
+import type * as FileLibraryContracts from "./fileLibrary";
 import type * as EconomyContracts from "./hostEconomy";
 
 /** Request/response pair of a schema-backed RPC. */
@@ -1517,6 +1518,13 @@ export interface NativeApi {
     prepare: SchemaRpc<
       typeof LearningContracts.LearningInput,
       typeof LearningContracts.LearningStatus
+    >;
+  };
+  library: {
+    /** The files of every chat, newest first. */
+    list: SchemaRpc<
+      typeof FileLibraryContracts.FileLibraryListInput,
+      typeof FileLibraryContracts.FileLibraryListResult
     >;
   };
   economy: {

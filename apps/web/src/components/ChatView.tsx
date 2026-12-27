@@ -471,7 +471,10 @@ import { createThreadFindHighlightStore, type ThreadFindMatch } from "./chat/thr
 import { useChatAutomationCreation } from "./chat/useChatAutomationCreation";
 import { useChatAutomationSetup } from "./chat/useChatAutomationSetup";
 import { useChatComposerCommands } from "./chat/useChatComposerCommands";
-import { useChatComposerDraft } from "./chat/useChatComposerDraft";
+import {
+  type ChatComposerDraftController,
+  useChatComposerDraft,
+} from "./chat/useChatComposerDraft";
 import { useChatComposerEditing } from "./chat/useChatComposerEditing";
 import { useChatKeyboardShortcuts } from "./chat/useChatKeyboardShortcuts";
 import { useComposerEffortCycle } from "./chat/useComposerEffortCycle";
@@ -718,6 +721,51 @@ function useChatThreadActions(
     await handleNewThread(activeProjectId, { entryPoint: "chat" });
   }, [activeProjectId, handleNewThread]);
   return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
+}
+
+// V8 keeps one scope for every callback a render creates, so a focus callback that outlives its
+// render (a dependency elsewhere, a queued frame) pins that render's whole transcript. Created
+// here, these callbacks hold only the editor ref and the disabled flag.
+function useComposerFocus(
+  composerEditorRef: ChatComposerDraftController["composerEditorRef"],
+  isComposerEditorDisabled: boolean,
+) {
+  const pendingComposerFocusRef = useRef(false);
+  const focusComposer = useCallback(() => {
+    // A disabled editor (dispatch connecting, pending approval) cannot
+    // take focus either. Never ask the renderer to focus while another app owns
+    // the desktop; on macOS that can activate Saint and switch Spaces.
+    const editor = composerEditorRef.current;
+    if (
+      !editor ||
+      !canApplyComposerFocus({
+        windowHasFocus: document.hasFocus(),
+        editorAvailable: true,
+        editorDisabled: isComposerEditorDisabled,
+      })
+    ) {
+      pendingComposerFocusRef.current = true;
+      return;
+    }
+    pendingComposerFocusRef.current = false;
+    editor.focusAtEnd();
+  }, [composerEditorRef, pendingComposerFocusRef, isComposerEditorDisabled]);
+  const toggleComposerFocus = useCallback(() => {
+    const editor = composerEditorRef.current;
+    if (editor?.isFocused()) {
+      pendingComposerFocusRef.current = false;
+      editor.blur();
+      return;
+    }
+    focusComposer();
+  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
+  const scheduleComposerFocus = useCallback(() => {
+    pendingComposerFocusRef.current = true;
+    window.requestAnimationFrame(() => {
+      focusComposer();
+    });
+  }, [pendingComposerFocusRef, focusComposer]);
+  return { pendingComposerFocusRef, focusComposer, toggleComposerFocus, scheduleComposerFocus };
 }
 
 export default function ChatView({
@@ -1043,7 +1091,6 @@ export default function ChatView({
     },
     [commitAndPushTriggerRef],
   );
-  const pendingComposerFocusRef = useRef(false);
 
   const composerFormHeightRef = useRef(0);
 
@@ -3127,40 +3174,14 @@ export default function ChatView({
     onError: setComposerImagePreparationError,
   });
 
-  const focusComposer = useCallback(() => {
-    // A disabled editor (dispatch connecting, pending approval) cannot
-    // take focus either. Never ask the renderer to focus while another app owns
-    // the desktop; on macOS that can activate Saint and switch Spaces.
-    const editor = composerEditorRef.current;
-    if (
-      !editor ||
-      !canApplyComposerFocus({
-        windowHasFocus: document.hasFocus(),
-        editorAvailable: true,
-        editorDisabled: isComposerEditorDisabled,
-      })
-    ) {
-      pendingComposerFocusRef.current = true;
-      return;
-    }
-    pendingComposerFocusRef.current = false;
-    editor.focusAtEnd();
-  }, [composerEditorRef, pendingComposerFocusRef, isComposerEditorDisabled]);
-  const toggleComposerFocus = useCallback(() => {
-    const editor = composerEditorRef.current;
-    if (editor?.isFocused()) {
-      pendingComposerFocusRef.current = false;
-      editor.blur();
-      return;
-    }
-    focusComposer();
-  }, [composerEditorRef, pendingComposerFocusRef, focusComposer]);
-  const scheduleComposerFocus = useCallback(() => {
-    pendingComposerFocusRef.current = true;
-    window.requestAnimationFrame(() => {
-      focusComposer();
-    });
-  }, [pendingComposerFocusRef, focusComposer]);
+  const { pendingComposerFocusRef, focusComposer, toggleComposerFocus, scheduleComposerFocus } =
+    useComposerFocus(composerEditorRef, isComposerEditorDisabled);
+  const toggleComposerExtras = useStableCallback(() => {
+    setIsComposerExtrasPanelOpen((open) => !open);
+    // The panel is keyboard-driven from the editor: keep the caret where the
+    // user left it so typing (and Escape) keep working while it is open.
+    scheduleComposerFocus();
+  });
   const { change: handleComputerControlModeChange, sequence: computerControlChangeSequence } =
     useComputerControlModeChange({
       threadId,
@@ -6065,12 +6086,7 @@ export default function ChatView({
     <ComposerExtrasTrigger
       open={isComposerExtrasPanelOpen}
       panelId={COMPOSER_EXTRAS_PANEL_ID}
-      onToggle={() => {
-        setIsComposerExtrasPanelOpen((open) => !open);
-        // The panel is keyboard-driven from the editor: keep the caret where the
-        // user left it so typing (and Escape) keep working while it is open.
-        scheduleComposerFocus();
-      }}
+      onToggle={toggleComposerExtras}
     />
   );
   const contextMonitorAutoCompactControl: ContextMonitorAutoCompactControl | null = (() => {

@@ -8,7 +8,7 @@ import { page } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
-import { EnvironmentCollapsibleSection } from "./EnvironmentRow";
+import { EnvironmentCollapsibleSection, EnvironmentCount } from "./EnvironmentRow";
 
 describe("EnvironmentCollapsibleSection", () => {
   afterEach(() => {
@@ -35,5 +35,23 @@ describe("EnvironmentCollapsibleSection", () => {
 
     await vi.waitFor(() => expect(trigger?.getAttribute("aria-expanded")).toBe("false"));
     expect(chevron?.getAttribute("class")).not.toContain("rotate-90");
+  });
+
+  it("keeps the count readable while collapsed", async () => {
+    await render(
+      <EnvironmentCollapsibleSection
+        label="Pull requests"
+        trailing={<EnvironmentCount count={3} />}
+      >
+        <span>Section content</span>
+      </EnvironmentCollapsibleSection>,
+    );
+
+    const trigger = page.getByRole("button", { name: "Pull requests 3" });
+    await trigger.click();
+
+    await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect.element(page.getByText("3", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Section content")).not.toBeInTheDocument();
   });
 });

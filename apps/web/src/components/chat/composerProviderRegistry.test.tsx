@@ -495,6 +495,30 @@ describe("CLI-discovered Claude dispatch", () => {
     expect(selection.effortLevels).toEqual([]);
   });
 
+  it.each(["codex", "opencode"] as const)("dispatches a chosen %s context window", (provider) => {
+    const dispatched = (contextWindow: string, contextWindows = ["200k", "272k", "872k"]) =>
+      getComposerProviderState({
+        provider,
+        model: "runtime-fixture-model",
+        prompt: "",
+        runtimeModel: {
+          slug: "runtime-fixture-model",
+          name: "Fixture",
+          supportedReasoningEfforts: [{ value: "high" }],
+          contextWindowOptions: contextWindows.map((value) => ({
+            value,
+            label: value,
+            ...(value === "272k" ? { isDefault: true } : {}),
+          })),
+        },
+        modelOptions: { [provider]: { contextWindow } },
+      }).modelOptionsForDispatch;
+    expect(dispatched("872k")).toEqual({ contextWindow: "872k" });
+    expect(dispatched("272k")).toBeUndefined();
+    // Kept from a model with a larger window.
+    expect(dispatched("872k", ["200k", "272k"])).toBeUndefined();
+  });
+
   it("preserves explicit Auto effort for Claude and Codex dispatch", () => {
     const claudeState = getComposerProviderState({
       provider: "claudeAgent",

@@ -533,6 +533,9 @@ impl<'a> Client<'a> {
             self.subagents.launched(&mut update);
         }
         let row = self.calls.on_update(&update, std::time::Instant::now());
+        if self.calls.is_subagent(id) && update["status"] != "completed" {
+            self.subagents.launching(&update);
+        }
         self.failed_tool = self.calls.failure(id).or(self.failed_tool.take());
         if let Some(row) = row {
             emit_tool_row(turn.state, turn.thread_id, turn.turn_id, row);

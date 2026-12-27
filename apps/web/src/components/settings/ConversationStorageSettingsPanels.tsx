@@ -3,12 +3,12 @@
 // Layer: Settings UI components
 // Exports: WorktreesSettingsPanel, ArchivedSettingsPanel
 
-import type { ThreadId } from "@saint/contracts";
+import type { ProjectId, ThreadId } from "@saint/contracts";
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { pluralize } from "@saint/shared/text";
-import { collectSubagentDescendants } from "@saint/shared/threadHierarchy";
+import { createSubagentDescendantCollector } from "@saint/shared/threadHierarchy";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
@@ -36,7 +36,11 @@ import { SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME } from "~/settingsPanelStyles"
 import { useStore } from "~/store";
 import type { AppState } from "~/storeState";
 import { createThreadShellsSelector } from "~/storeSelectors";
-import { formatWorktreePathForDisplay, isThreadAssociatedWithWorktree } from "~/worktreeCleanup";
+import {
+  formatWorktreePathForDisplay,
+  indexThreadsByWorktree,
+  isThreadAssociatedWithWorktree,
+} from "~/worktreeCleanup";
 import { toastManager } from "../ui/toast";
 import { remoteHostAlias } from "./remoteHostsSettingsModel";
 import {
@@ -67,10 +71,25 @@ function WorktreesStatus(props: { children: string; error?: boolean }) {
   );
 }
 
+function useRemoveWorktreeMutation() {
+  const queryClient = useQueryClient();
+  return useMutation(gitRemoveWorktreeMutationOptions({ queryClient }));
+}
+
+// Settings keeps every panel mounted. The list only exists while it is shown, so a hidden
+// panel reads neither the server nor the store; a running delete outlives the switch.
 export function WorktreesSettingsPanel({ active }: { readonly active: boolean }) {
+  const removeWorktreeMutation = useRemoveWorktreeMutation();
+  return active ? <WorktreesList removeWorktreeMutation={removeWorktreeMutation} /> : null;
+}
+
+function WorktreesList({
+  removeWorktreeMutation,
+}: {
+  readonly removeWorktreeMutation: ReturnType<typeof useRemoveWorktreeMutation>;
+}) {
   const queryClient = useQueryClient();
   const worktreesQuery = useQuery(serverWorktreesQueryOptions());
-  const removeWorktreeMutation = useMutation(gitRemoveWorktreeMutationOptions({ queryClient }));
   const removeDeletedThreadFromClientState = useStore(
     (store) => store.removeDeletedThreadFromClientState,
   );
@@ -87,12 +106,11 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
     };
     const groups: WorktreeGroup[] = [];
     const groupByRoot = new Map<string, WorktreeGroup>();
+    const threadsByWorktree = indexThreadsByWorktree(threadShells);
     for (const worktree of worktreesQuery.data?.worktrees ?? []) {
       const nextWorktree = {
         path: worktree.path,
-        linkedThreads: threadShells.filter((thread) =>
-          isThreadAssociatedWithWorktree(thread, worktree.path),
-        ),
+        linkedThreads: threadsByWorktree.get(worktree.path) ?? [],
       };
       const existingGroup = groupByRoot.get(worktree.workspaceRoot);
       if (existingGroup) {
@@ -179,8 +197,6 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
     },
     [queryClient, removeDeletedThreadFromClientState, removeWorktreeMutation],
   );
-
-  if (!active) return null;
 
   if (worktreesQuery.isLoading) {
     return <WorktreesStatus>Loading managed worktrees...</WorktreesStatus>;
@@ -305,17 +321,24 @@ function ArchivedHostBadge({
 }
 
 export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) {
+  // Held here so leaving the page during a cleanup and coming back cannot start a second one.
+  const [isCleaningUp, setIsCleaningUp] = useState(false);
+  return active ? (
+    <ArchivedOverview isCleaningUp={isCleaningUp} setIsCleaningUp={setIsCleaningUp} />
+  ) : null;
+}
+
+function ArchivedOverview({
+  isCleaningUp,
+  setIsCleaningUp,
+}: {
+  readonly isCleaningUp: boolean;
+  readonly setIsCleaningUp: (isCleaningUp: boolean) => void;
+}) {
   const remoteHostIds = useRemoteHostIds();
   const remoteSshState = useRemoteSshState();
   const pinnedScopedIds = usePinnedThreadsStore((store) => store.pinnedThreadIds);
   const [evaluationNowMs, setEvaluationNowMs] = useState(() => Date.now());
-  const [isCleaningUp, setIsCleaningUp] = useState(false);
-
-  useEffect(() => {
-    if (active) {
-      setEvaluationNowMs(Date.now());
-    }
-  }, [active]);
 
   const overviewKey = useSyncExternalStore(hostStores.subscribe, () => {
     const hostIds = hostStores.hostIds();
@@ -427,9 +450,7 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
     } finally {
       setIsCleaningUp(false);
     }
-  }, [pinnedScopedIds, remoteHostIds, remoteSshState]);
-
-  if (!active) return null;
+  }, [pinnedScopedIds, remoteHostIds, remoteSshState, setIsCleaningUp]);
 
   return (
     <div className="space-y-6">
@@ -497,23 +518,27 @@ function HostArchivedThreads({ hostLabel }: { readonly hostLabel: string | null 
       const parentThreadId = thread.parentThreadId ?? null;
       return parentThreadId === null || !archivedThreadIds.has(parentThreadId);
     });
-    const knownProjectIds = new Set(projects.map((project) => project.id));
+    const threadsByProjectId = new Map<ProjectId, typeof archivedThreads>();
+    for (const thread of archivedThreads) {
+      const projectThreads = threadsByProjectId.get(thread.projectId);
+      if (projectThreads) projectThreads.push(thread);
+      else threadsByProjectId.set(thread.projectId, [thread]);
+    }
     const groups: Array<{
       project: (typeof projects)[number] | null;
       threads: typeof archivedThreads;
-    }> = projects.map((project) => ({
-      project,
-      threads: archivedThreads
-        .filter((thread) => thread.projectId === project.id)
-        .toSorted(compareArchivedThreads),
-    }));
-    const orphanedThreads = archivedThreads
-      .filter((thread) => !knownProjectIds.has(thread.projectId))
-      .toSorted(compareArchivedThreads);
-    if (orphanedThreads.length > 0) {
-      groups.push({ project: null, threads: orphanedThreads });
+    }> = [];
+    for (const project of projects) {
+      const threads = threadsByProjectId.get(project.id);
+      if (!threads) continue;
+      threadsByProjectId.delete(project.id);
+      groups.push({ project, threads: threads.toSorted(compareArchivedThreads) });
     }
-    return groups.filter((group) => group.threads.length > 0);
+    const orphanedThreads = [...threadsByProjectId.values()].flat();
+    if (orphanedThreads.length > 0) {
+      groups.push({ project: null, threads: orphanedThreads.toSorted(compareArchivedThreads) });
+    }
+    return groups;
   }, [projects, threadShells]);
 
   const unarchiveThread = useCallback(
@@ -542,12 +567,15 @@ function HostArchivedThreads({ hostLabel }: { readonly hostLabel: string | null 
   // parent, so deleting the parent removes the whole subtree. Children go
   // first so a mid-flight failure cannot strand them without a parent entry.
   const collectSubtreeDeletionOrder = useCallback(
-    (threadId: ThreadId): ThreadId[] => [
-      ...collectSubagentDescendants(threadShells, threadId)
-        .map((thread) => thread.id)
-        .toReversed(),
-      threadId,
-    ],
+    (threadIds: readonly ThreadId[]): ThreadId[] => {
+      const collectDescendants = createSubagentDescendantCollector(threadShells);
+      return threadIds.flatMap((threadId) => [
+        ...collectDescendants(threadId)
+          .map((thread) => thread.id)
+          .toReversed(),
+        threadId,
+      ]);
+    },
     [threadShells],
   );
 
@@ -563,7 +591,7 @@ function HostArchivedThreads({ hostLabel }: { readonly hostLabel: string | null 
       try {
         await deleteArchivedThreadsFromClient({
           api: hostApi.orchestration,
-          threadIds: collectSubtreeDeletionOrder(threadId),
+          threadIds: collectSubtreeDeletionOrder([threadId]),
           removeDeletedThreadFromClientState,
         });
         toastManager.add({
@@ -604,7 +632,7 @@ function HostArchivedThreads({ hostLabel }: { readonly hostLabel: string | null 
     try {
       await deleteArchivedThreadsFromClient({
         api: hostApi.orchestration,
-        threadIds: rootThreadIds.flatMap(collectSubtreeDeletionOrder),
+        threadIds: collectSubtreeDeletionOrder(rootThreadIds),
         removeDeletedThreadFromClientState,
       });
       toastManager.add({

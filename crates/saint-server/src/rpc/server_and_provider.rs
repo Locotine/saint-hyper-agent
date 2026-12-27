@@ -62,35 +62,38 @@ pub(crate) async fn transcribe_voice(state: &AppState, payload: &Value) -> Resul
     crate::voice_transcription::transcribe_voice(&target, &clip).await
 }
 
-/// The windows a Codex model can run with, from `codex debug models`: its usual one and the
-/// largest, by model id.
-fn codex_windows(catalog: &Value) -> HashMap<String, Vec<u64>> {
+/// The usual and the largest window of each Codex model, from `codex debug models`.
+fn codex_windows(catalog: &Value) -> HashMap<String, (u64, u64)> {
     let rows = catalog["models"].as_array().into_iter().flatten();
     rows.filter_map(|row| {
         let usual = row["context_window"].as_u64().filter(|window| *window > 0)?;
-        let largest = row["max_context_window"].as_u64().filter(|window| *window > usual);
-        let windows = std::iter::once(usual).chain(largest).collect();
-        Some((row["slug"].as_str()?.to_string(), windows))
+        let largest = row["max_context_window"].as_u64().unwrap_or(usual).max(usual);
+        Some((row["slug"].as_str()?.to_string(), (usual, largest)))
     })
     .collect()
 }
 
-fn add_codex_windows(models: &mut [Value], windows: &HashMap<String, Vec<u64>>) {
-    use saint_providers::context_window::{id, label};
+fn add_codex_windows(models: &mut [Value], windows: &HashMap<String, (u64, u64)>) {
     for model in models {
-        let Some(windows) = model["slug"].as_str().and_then(|slug| windows.get(slug)) else {
-            continue;
-        };
-        let options = windows.iter().enumerate().map(|(index, tokens)| {
-            let mut option = json!({ "value": id(*tokens), "label": label(*tokens) });
-            if index == 0 {
-                option["isDefault"] = json!(true);
-            }
-            option
-        });
-        model["contextWindowOptions"] = options.collect();
-        model["defaultContextWindow"] = json!(id(windows[0]));
+        let known = model["slug"].as_str().and_then(|slug| windows.get(slug));
+        if let Some((usual, largest)) = known {
+            add_window_options(model, *usual, *largest);
+        }
     }
+}
+
+/// Lets a model run with other context windows than its `usual` one, up to its `largest`.
+pub(crate) fn add_window_options(model: &mut Value, usual: u64, largest: u64) {
+    use saint_providers::context_window::{choices, id, label};
+    let options = choices(&[usual], largest).into_iter().map(|tokens| {
+        let mut option = json!({ "value": id(tokens), "label": label(tokens) });
+        if tokens == usual {
+            option["isDefault"] = json!(true);
+        }
+        option
+    });
+    model["contextWindowOptions"] = options.collect();
+    model["defaultContextWindow"] = json!(id(usual));
 }
 
 fn codex_models(rows: &[Value]) -> Vec<Value> {
@@ -199,14 +202,25 @@ fn default_server_settings_json() -> Value {
     })
 }
 
+const SETTINGS_VERSION: u64 = 4;
+
 fn normalize_loaded_settings(mut raw: Value) -> (Value, u64) {
     settings_patch::drop_unreadable(raw.pointer_mut("/settings").filter(|v| v.is_object()));
     settings_patch::drop_unreadable(Some(&mut raw));
     let mut base = default_server_settings_json();
     let mut revision: u64 = 0;
+    // Files up to version 3 hold the old default of this setting, which was off, whether or not
+    // the user chose it. From version 4 on, off is a choice.
+    if raw["migrationVersion"].as_u64().unwrap_or(0) < SETTINGS_VERSION {
+        for claude in ["/settings/providers/claudeAgent", "/providers/claudeAgent"] {
+            if let Some(claude) = raw.pointer_mut(claude).and_then(Value::as_object_mut) {
+                claude.retain(|key, value| key != "confirmColdCacheResume" || *value != false);
+            }
+        }
+    }
 
     if let Some(obj) = raw.as_object() {
-        // Canonical v1.5.12 envelope: { "migrationVersion": 3, "revision": N, "settings": { ... } }
+        // Canonical v1.5.12 envelope: { "migrationVersion": 4, "revision": N, "settings": { ... } }
         if let Some(inner) = obj.get("settings").filter(|v| v.is_object()) {
             revision = obj.get("revision").and_then(Value::as_u64).unwrap_or(0);
             deep_merge(&mut base, inner.clone());
@@ -423,7 +437,7 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
         .map(|raw| normalize_loaded_settings(raw).1)
         .unwrap_or(0);
     let envelope = json!({
-        "migrationVersion": 3,
+        "migrationVersion": SETTINGS_VERSION,
         "revision": prev_rev.saturating_add(1),
         "settings": settings,
     });
@@ -662,25 +676,6 @@ pub(crate) fn broadcast_provider_statuses(state: &AppState, providers: &Value) {
     }));
 }
 
-fn read_current_rss_bytes() -> u64 {
-    if let Some(bytes) = saint_providers::host_memory::current_process_rss_bytes() {
-        return bytes;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(rss_pages) = statm
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                return rss_pages.saturating_mul(4096);
-            }
-        }
-    }
-    0
-}
-
 pub(crate) mod mcp;
 
 pub async fn handle(
@@ -846,7 +841,7 @@ pub async fn handle(
                 })
                 .unwrap_or((0, 0));
             let children =
-                crate::process_diagnostics::read_descendant_processes(std::process::id()).await;
+                crate::process_diagnostics::read_descendant_processes().await;
             let child_rss: u64 = children.iter().map(|row| row.rss_bytes).sum();
             RpcOutcome::Unary(Ok(json!({
                 "generatedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -854,7 +849,8 @@ pub async fn handle(
                     "pid": std::process::id(),
                     "uptimeSeconds": state.started_at.elapsed().as_secs(),
                     "memory": {
-                        "rssBytes": read_current_rss_bytes(),
+                        "rssBytes": saint_providers::host_memory::current_process_rss_bytes()
+                            .unwrap_or(0),
                         "heapTotalBytes": 0,
                         "heapUsedBytes": 0,
                         "externalBytes": 0,
@@ -1185,7 +1181,11 @@ pub async fn handle(
                     )));
                 };
                 let mut models = codex_models(rows);
-                add_codex_windows(&mut models, &codex_windows(&catalog.unwrap_or_default()));
+                let windows = codex_windows(&catalog.unwrap_or_default());
+                add_codex_windows(&mut models, &windows);
+                crate::agent_gateway::remember_codex_windows(
+                    windows.into_iter().map(|(model, (_, largest))| (model, largest)),
+                );
                 return RpcOutcome::Unary(Ok(json!({
                     "models": models, "source": "codex-app-server", "cached": false,
                 })));
@@ -4414,8 +4414,11 @@ async fn handle_list_claude_models(
         .map_err(RpcError::new)?;
     let models = init["models"].as_array().cloned().unwrap_or_default();
     let models = claude_models_with_windows(state, instance, &cwd, models, payload_force(payload)).await;
+    let models = saint_providers::claude_discovery::map_claude_models(&models);
+    let refresh = payload_force(payload);
+    let models = crate::claude_model_catalog::with_published(state, models, refresh).await;
     Ok(json!({
-        "models": saint_providers::claude_discovery::map_claude_models(&models),
+        "models": models,
         "source": "sdk",
         "cached": cached,
     }))
@@ -4604,12 +4607,19 @@ pub(crate) mod tests {
         assert_eq!(
             models[0]["contextWindowOptions"],
             json!([
+                { "value": "100k", "label": "100k" },
+                { "value": "200k", "label": "200k" },
                 { "value": "272k", "label": "272k", "isDefault": true },
+                { "value": "300k", "label": "300k" },
+                { "value": "400k", "label": "400k" },
+                { "value": "500k", "label": "500k" },
+                { "value": "750k", "label": "750k" },
                 { "value": "872k", "label": "872k" },
             ])
         );
         assert_eq!(models[0]["defaultContextWindow"], "272k");
-        assert_eq!(models[1]["contextWindowOptions"].as_array().unwrap().len(), 1);
+        assert_eq!(models[1]["contextWindowOptions"].as_array().unwrap().len(), 2);
+        assert_eq!(models[1]["defaultContextWindow"], "200k");
         assert_eq!(models[2], json!({ "slug": "unknown" }));
     }
 
@@ -5037,6 +5047,24 @@ pub(crate) mod tests {
             settings["providerInstances"],
             json!({ "codex_2": { "driver": "codex" } })
         );
+    }
+
+    #[test]
+    fn the_cold_cache_question_is_on_until_the_user_turns_it_off() {
+        let asks = |version: Value, stored: Value| {
+            let claude = json!({ "enabled": false, "confirmColdCacheResume": stored });
+            let (settings, _) = normalize_loaded_settings(json!({
+                "migrationVersion": version, "revision": 1,
+                "settings": { "providers": { "claudeAgent": claude } },
+            }));
+            assert_eq!(settings["providers"]["claudeAgent"]["enabled"], false);
+            settings["providers"]["claudeAgent"]["confirmColdCacheResume"].clone()
+        };
+        // Version 3 wrote the old default for everyone.
+        assert_eq!(asks(json!(3), json!(false)), true);
+        assert_eq!(asks(Value::Null, json!(false)), true);
+        assert_eq!(asks(json!(4), json!(false)), false);
+        assert_eq!(asks(json!(4), json!(true)), true);
     }
 
     #[test]

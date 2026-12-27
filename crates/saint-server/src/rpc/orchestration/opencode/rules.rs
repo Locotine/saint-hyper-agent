@@ -160,9 +160,54 @@ pub(super) fn context_limit(configured: &Value, provider: &str, model: &str) -> 
     (limit > 0).then_some(limit)
 }
 
+/// OpenCode's config with a smaller context window for `model`. `None` when that changes nothing
+/// or the user's config cannot be read, which OpenCode then reports itself.
+pub(super) fn with_window(
+    config: Option<&str>,
+    model: &str,
+    limits: &Value,
+    window: u64,
+) -> Option<String> {
+    let (provider, id) = model.split_once('/')?;
+    if limits["context"].as_u64()? <= window {
+        return None;
+    }
+    let mut limits = limits.clone();
+    limits["context"] = json!(window);
+    for key in ["input", "output"] {
+        if let Some(limit) = limits[key].as_u64() {
+            limits[key] = json!(limit.min(window));
+        }
+    }
+    let config = config.map(str::trim).filter(|config| !config.is_empty());
+    let mut config: Value = serde_json::from_str(config.unwrap_or("{}")).ok()?;
+    let mut at = &mut config;
+    for key in ["provider", provider, "models", id] {
+        at = at.as_object_mut()?.entry(key).or_insert_with(|| json!({}));
+    }
+    at.as_object_mut()?.insert("limit".to_string(), limits);
+    Some(config.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_smaller_window_joins_the_users_config() {
+        let limits = json!({ "context": 1_000_000, "input": 900_000, "output": 131_072 });
+        let own = r#"{"theme":"x","provider":{"p":{"options":{"a":1}}}}"#;
+        let config = with_window(Some(own), "p/m/x", &limits, 200_000).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&config).unwrap(),
+            json!({ "theme": "x", "provider": { "p": { "options": { "a": 1 }, "models": { "m/x": {
+                "limit": { "context": 200_000, "input": 200_000, "output": 131_072 },
+            } } } } })
+        );
+        assert!(with_window(None, "p/m", &limits, 1_000_000).is_none());
+        assert!(with_window(None, "p/m", &Value::Null, 200_000).is_none());
+        assert!(with_window(Some("{ // comment"), "p/m", &limits, 200_000).is_none());
+    }
 
     #[test]
     fn rules_stay_until_the_mode_changes() {

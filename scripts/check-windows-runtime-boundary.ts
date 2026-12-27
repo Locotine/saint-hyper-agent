@@ -4,36 +4,29 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const repoRoot = path.resolve(import.meta.dirname, "..");
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs"]);
+import { findVisibleRustLaunches } from "./lib/rust-process-launches.ts";
 
-/** Application process code that must reach the window decision through processRuntime. */
-const scopedRoots = [
-  "apps/server/src/provider",
-  "apps/server/src/git",
-  "apps/server/src/platform",
-] as const;
-const scopedFiles = [
-  "apps/server/src/editorAppDiscovery.ts",
-  "apps/server/src/open.ts",
-  "apps/server/src/processRunner.ts",
-] as const;
+const repoRoot = path.resolve(import.meta.dirname, "..");
+const SCRIPT_EXTENSIONS = [".ts", ".tsx", ".js", ".mjs", ".cjs"] as const;
+
+/**
+ * Rust functions that leave the window decision to their caller, or that want a window.
+ * Keyed by `file#function`; every entry says who hides the window or why none has to.
+ */
+const reviewedRustLaunches = new Map<string, string>([
+  ["crates/saint-server/src/cyber_security/runner.rs#run_binary", "bounded_command hides it"],
+  ["crates/saint-server/src/rpc/features/flow_gate.rs#gate_command", "every caller hides it"],
+  ["crates/saint-server/src/cyber_security/sandbox.rs#run_relay", "runs inside a Linux sandbox"],
+  ["apps/desktop-rust/src/appsnap.rs#list_windows", "the helper exists on macOS only"],
+  ["apps/desktop-rust/src/appsnap.rs#list_microphones", "the helper exists on macOS only"],
+  ["apps/desktop-rust/src/state.rs#reveal_path_in_file_manager", "explorer.exe is a window"],
+]);
 
 /**
  * Boundary code runs the inverse rule: it may decide window visibility itself,
  * but every raw `node:child_process` launch has to declare that decision.
  */
 const windowPolicyRoots = ["packages/shared/src"] as const;
-
-/**
- * A Windows process decision that a single file owns, keyed by rule name.
- * There is no blanket immunity — a file is listed only for the decision it
- * implements, and only that rule is skipped for it.
- */
-const ownedWindowsDecisions = new Map<string, readonly string[]>([
-  // Forwards the launch plan's window policy to the patched Effect spawner.
-  ["apps/server/src/platform/effectProcessRuntime.ts", ["windowsHide", "windowsVerbatimArguments"]],
-]);
 
 /**
  * Direct workspace dependencies that run Windows process commands outside the
@@ -48,13 +41,13 @@ const unsafeDirectDependencies = new Set(["tree-kill"]);
 const RAW_PROCESS_LAUNCH =
   /(?<![\w.$])(?:exec|execSync|execFile|execFileSync|spawn|spawnSync)\s*\(/;
 
-function walk(relativeRoot: string): string[] {
+function walk(relativeRoot: string, extensions: readonly string[]): string[] {
   const absoluteRoot = path.join(repoRoot, relativeRoot);
   if (!fs.existsSync(absoluteRoot)) return [];
   return fs.readdirSync(absoluteRoot, { withFileTypes: true }).flatMap((entry) => {
     const relativePath = path.posix.join(relativeRoot.replaceAll("\\", "/"), entry.name);
-    if (entry.isDirectory()) return walk(relativePath);
-    return SOURCE_EXTENSIONS.has(path.extname(entry.name)) ? [relativePath] : [];
+    if (entry.isDirectory()) return walk(relativePath, extensions);
+    return extensions.includes(path.extname(entry.name)) ? [relativePath] : [];
   });
 }
 
@@ -63,43 +56,6 @@ function isTestOrFixture(file: string): boolean {
     /(?:^|\/)(?:__tests__|fixtures|testing)(?:\/|$)/.test(file) ||
     /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)
   );
-}
-
-/**
- * Comment-only lines never count as a hit: a banned token written in prose is
- * not a code path, and platform comments legitimately name `taskkill`.
- */
-function withoutCommentLines(source: string): string {
-  return source
-    .split("\n")
-    .filter((line) => {
-      const trimmed = line.trimStart();
-      return !trimmed.startsWith("//") && !trimmed.startsWith("*") && !trimmed.startsWith("/*");
-    })
-    .join("\n");
-}
-
-function isProviderOrGit(file: string): boolean {
-  return file.startsWith("apps/server/src/provider/") || file.startsWith("apps/server/src/git/");
-}
-
-function ownsNodeSpawnPolicy(file: string): boolean {
-  return (
-    isProviderOrGit(file) ||
-    file.startsWith("apps/server/src/platform/") ||
-    file === "apps/server/src/open.ts" ||
-    file === "apps/server/src/processRunner.ts"
-  );
-}
-
-/**
- * `taskkill` is legal only as an argument to `execProcessFile`, which hides the
- * window. Everything else — a bare `exec`, a `spawn`, a shell string — puts a
- * visible `cmd.exe` under the GUI app, so the sanctioned call is stripped first
- * and the remainder is what gets judged.
- */
-function hasUnsafeWindowsCommand(source: string): boolean {
-  return /\b(?:where\.exe|taskkill)\b/i.test(source.replace(/execProcessFile\(\s*"taskkill"/g, ""));
 }
 
 /** Parenthesis balance of one line, used to read a multi-line launch statement. */
@@ -151,71 +107,32 @@ function workspaceManifests(dir: string, depth: number): string[] {
   });
 }
 
-const files = [...new Set([...scopedRoots.flatMap(walk), ...scopedFiles])]
-  .filter((file) => fs.existsSync(path.join(repoRoot, file)))
-  .filter((file) => !isTestOrFixture(file))
-  .toSorted();
-
 const violations: string[] = [];
 const report = (file: string, rule: string) => violations.push(`${file}: ${rule}`);
 
-for (const file of files) {
-  const source = withoutCommentLines(fs.readFileSync(path.join(repoRoot, file), "utf8"));
-  const owns = new Set(ownedWindowsDecisions.get(file) ?? []);
+const rustRoots = [
+  ...fs.readdirSync(path.join(repoRoot, "crates")).map((crate) => `crates/${crate}/src`),
+  "apps/desktop-rust/src",
+];
+const rustFiles = rustRoots
+  .flatMap((root) => walk(root, [".rs"]))
+  .filter((file) => !/(?:^|[/_])tests?(?:\.rs|\/)/.test(file))
+  .toSorted();
+if (rustFiles.length === 0) report("crates", "no Rust source was found to check");
 
-  const forbid = (decision: string, token: RegExp, violation: string) => {
-    if (!owns.has(decision) && token.test(source)) report(file, violation);
-  };
-
-  forbid(
-    "windowsProcess",
-    /from\s+["']@saint\/shared\/windowsProcess["']/,
-    "import the platform-neutral process runtime instead of windowsProcess",
-  );
-  forbid(
-    "windowsPreparation",
-    /\bprepareWindowsSafeProcess\b/,
-    "Windows command preparation belongs to platformProcess/processRuntime",
-  );
-  forbid(
-    "windowsVerbatimArguments",
-    /\bwindowsVerbatimArguments\b/,
-    "windowsVerbatimArguments is owned by the shared process runtime",
-  );
-  if (hasUnsafeWindowsCommand(source)) {
-    report(file, "Windows executable/tree commands belong to the platform boundary");
-  }
-  forbid(
-    "wslTranslation",
-    /\b(?:parseWindowsWslUncPath|resolveWindowsWslExe|resolveWindowsComSpec)\b/,
-    "WSL and Windows shell translation belong to the shared platform boundary",
-  );
-
-  if (ownsNodeSpawnPolicy(file) && !owns.has("windowsHide") && /\bwindowsHide\b/.test(source)) {
-    report(file, "windowsHide is selected by processRuntime");
-  }
-
-  if (isProviderOrGit(file)) {
-    const importsNodeRuntime =
-      /import\s+(?:\*\s+as\s+\w+|\{[\s\S]*?\b(?:spawn|spawnSync|exec|execFile)\b[\s\S]*?\})\s+from\s+["']node:child_process["']/.test(
-        source,
-      );
-    if (importsNodeRuntime) {
-      report(file, "production process creation must use processRuntime/effectProcessRuntime");
-    }
-    if (/\bChildProcess\.make\s*\(/.test(source)) {
-      report(file, "Effect commands must be created through makeEffectProcessCommand");
-    }
-    if (
-      file !== "apps/server/src/provider/skillsCatalog.ts" &&
-      /process\.platform\s*[!=]==?\s*["']win32["']/.test(source)
-    ) {
-      report(file, "provider/Git process policy must not branch on win32");
-    }
+const unusedReviews = new Set(reviewedRustLaunches.keys());
+for (const file of rustFiles) {
+  const source = fs.readFileSync(path.join(repoRoot, file), "utf8");
+  for (const { line, functionName } of findVisibleRustLaunches(source)) {
+    const key = `${file}#${functionName}`;
+    unusedReviews.delete(key);
+    if (reviewedRustLaunches.has(key)) continue;
+    report(file, `line ${line} (${functionName}) launches a process without CREATE_NO_WINDOW`);
   }
 }
+for (const key of unusedReviews) report(key, "reviewed launch no longer exists; remove the entry");
 
-const windowPolicyFiles = [...windowPolicyRoots.flatMap(walk)]
+const windowPolicyFiles = [...windowPolicyRoots.flatMap((root) => walk(root, SCRIPT_EXTENSIONS))]
   .filter((file) => !isTestOrFixture(file))
   .toSorted();
 
@@ -278,7 +195,7 @@ if (violations.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `Windows runtime boundary verified across ${files.length} application source files, ` +
+    `Windows runtime boundary verified across ${rustFiles.length} Rust source files, ` +
       `${windowPolicyFiles.length} boundary files, ${patchNames.length} dependency patches, ` +
       `and ${manifests.length} workspace manifests.`,
   );

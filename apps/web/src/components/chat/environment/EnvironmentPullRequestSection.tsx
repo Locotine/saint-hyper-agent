@@ -93,9 +93,11 @@ import { useRightDockStore } from "~/rightDockStore";
 import {
   ENVIRONMENT_ROW_CLASS_NAME,
   ENVIRONMENT_ROW_ICON_CLASS_NAME,
-  EnvironmentLabeledSection,
+  EnvironmentCollapsibleSection,
+  EnvironmentCount,
   EnvironmentRowBody,
   EnvironmentRowChevron,
+  EnvironmentSectionDivider,
 } from "./EnvironmentRow";
 import {
   buildPullRequestContextCard,
@@ -356,6 +358,30 @@ function MenuRowLabel({
   );
 }
 
+function PullRequestSectionShell({
+  count,
+  dialog,
+  children,
+}: {
+  count: number;
+  /** Rendered outside the section, so collapsing it does not close an open confirmation. */
+  dialog: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <EnvironmentSectionDivider />
+      <EnvironmentCollapsibleSection
+        label="Pull requests"
+        trailing={<EnvironmentCount count={count} />}
+      >
+        <div className="flex flex-col gap-0.5">{children}</div>
+      </EnvironmentCollapsibleSection>
+      {dialog}
+    </>
+  );
+}
+
 export function EnvironmentPullRequestSection({
   gitCwd,
   enabled,
@@ -609,7 +635,28 @@ export function EnvironmentPullRequestSection({
         : checksSummary.label;
 
   return (
-    <EnvironmentLabeledSection label={stackRows.length > 0 ? "Pull requests" : "Pull request"}>
+    <PullRequestSectionShell
+      count={1 + stackRows.length}
+      dialog={
+        <PullRequestConfirmActionDialog
+          action={confirmAction}
+          number={displayPr.number}
+          baseBranch={displayPr.baseBranch}
+          stack={detail?.stack ?? null}
+          stackMergeTargetCount={stackAssessment?.mergeTargetCount ?? 0}
+          pending={actionPending}
+          onDismiss={() => setConfirmAction(null)}
+          onConfirm={(action) => {
+            if (action.kind === "close") {
+              runAction("close");
+              // Re-check against the loaded capabilities: the dialog may outlive a refetch.
+            } else if (detail && allowedMergeMethods.includes(action.method)) {
+              runAction("merge", action.method);
+            }
+          }}
+        />
+      }
+    >
       <Menu open={menuOpen} onOpenChange={setMenuOpen} keepOpenOnSubmenuInteraction>
         <MenuTrigger
           render={<button type="button" className={ENVIRONMENT_ROW_CLASS_NAME} title={rowTitle} />}
@@ -983,24 +1030,6 @@ export function EnvironmentPullRequestSection({
           </div>
         );
       })}
-
-      <PullRequestConfirmActionDialog
-        action={confirmAction}
-        number={displayPr.number}
-        baseBranch={displayPr.baseBranch}
-        stack={detail?.stack ?? null}
-        stackMergeTargetCount={stackAssessment?.mergeTargetCount ?? 0}
-        pending={actionPending}
-        onDismiss={() => setConfirmAction(null)}
-        onConfirm={(action) => {
-          if (action.kind === "close") {
-            runAction("close");
-            // Re-check against the loaded capabilities: the dialog may outlive a refetch.
-          } else if (detail && allowedMergeMethods.includes(action.method)) {
-            runAction("merge", action.method);
-          }
-        }}
-      />
-    </EnvironmentLabeledSection>
+    </PullRequestSectionShell>
   );
 }

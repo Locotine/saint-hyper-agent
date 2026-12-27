@@ -40,6 +40,7 @@ import {
   CyberSecurityStatusInput,
 } from "./cyberSecurity";
 import { LearningInput, LearningStatus } from "./learning";
+import { FileLibraryListInput, FileLibraryListResult } from "./fileLibrary";
 import {
   EconomyAgentInput,
   EconomyStatus,
@@ -1492,6 +1493,11 @@ export const WsLearningPrepareRpc = Rpc.make(WS_METHODS.learningPrepare, {
   success: LearningStatus,
   error: WsRpcError,
 });
+export const WsLibraryListRpc = Rpc.make(WS_METHODS.libraryList, {
+  payload: FileLibraryListInput,
+  success: FileLibraryListResult,
+  error: WsRpcError,
+});
 
 export const WsEconomyStatusRpc = Rpc.make(WS_METHODS.economyStatus, {
   payload: EconomyStatusInput,
@@ -2566,6 +2572,7 @@ export const WsHyperAgentRpcGroup = RpcGroup.make(
   WsSapListRpc,
   WsLearningStatusRpc,
   WsLearningPrepareRpc,
+  WsLibraryListRpc,
   WsCyberSecurityStatusRpc,
   WsCyberSecurityStartRpc,
   WsCyberSecuritySetFindingStatusRpc,

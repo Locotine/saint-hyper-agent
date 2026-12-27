@@ -10,6 +10,8 @@ use crate::AppState;
 
 pub(crate) mod automation_tools;
 mod completion_delivery;
+#[cfg(test)]
+mod context_budget;
 mod context_pressure;
 pub(crate) mod create_threads;
 pub(crate) mod creation_input;
@@ -19,6 +21,8 @@ mod project_agent_input;
 pub(crate) use completion_delivery::{claim_creator_context, spawn_completion_delivery};
 pub(crate) use create_threads::recover_interrupted_operations as recover_interrupted_creations;
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
+pub(crate) use check_log::is_error_line;
+pub(crate) use hub_quota::HubQuota;
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
 mod browser_tools;
@@ -35,6 +39,7 @@ mod external_input;
 mod external_tests;
 mod fast_file_tools;
 mod flow_tools;
+mod hub_quota;
 mod hub_work;
 mod inline_visual_spec;
 mod inline_visual_tools;
@@ -54,7 +59,8 @@ mod tool_input;
 use automation_tools::require_thread_shell;
 pub(crate) use external::ExternalClient;
 pub(crate) use model_capabilities::{
-    auto_effort_levels, claude_api_model_id, claude_auto_compact_window, remember_claude_windows,
+    auto_effort_levels, claude_api_model_id, claude_auto_compact_window, codex_context_window,
+    remember_claude_windows, remember_codex_windows,
 };
 
 /// The provider session calling a tool: its thread and the turn the credential was issued for.
@@ -69,6 +75,9 @@ pub(crate) struct GatewayCaller {
 tokio::task_local! {
     /// The remote desktop a running tool acts for (TypeScript `CurrentClientScope`).
     static CALLER_SCOPE: Option<String>;
+    /// Set while a Code Mode snippet makes the call: its result goes to the snippet, and the
+    /// model sees only what the snippet returns.
+    static IN_SNIPPET: ();
 }
 
 /// The desktop the running tool acts for on a client-scoped server; `None` sees everything.

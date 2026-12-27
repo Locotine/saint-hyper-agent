@@ -109,6 +109,33 @@ impl SqliteStore {
         Ok(reopened > 0)
     }
 
+    /// Shows `turn_id` as the turn a subagent works in. A subagent that ended and goes on in the
+    /// same turn starts it anew. False when the thread does not exist.
+    pub fn begin_subagent_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        now: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let shown = self.conn.execute(
+            "UPDATE projection_threads SET latest_turn_id = ?2, updated_at = ?3
+             WHERE thread_id = ?1 AND deleted_at IS NULL",
+            params![thread_id, turn_id, now],
+        )?;
+        if shown == 0 {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, started_at, checkpoint_files_json)
+             VALUES (?1, ?2, 'running', ?3, ?3, '[]')
+             ON CONFLICT(thread_id, turn_id) DO UPDATE SET
+               state = 'running', requested_at = excluded.requested_at,
+               started_at = excluded.started_at, completed_at = NULL, assistant_message_id = NULL",
+            params![thread_id, turn_id, now],
+        )?;
+        Ok(true)
+    }
+
     /// What file changes and Hub listings of a thread reported, newest first.
     pub fn list_file_change_payloads(
         &self,

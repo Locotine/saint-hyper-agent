@@ -28,10 +28,11 @@ import {
   projectAppearanceEquals,
   type ProjectAppearance,
 } from "./lib/projectAppearance";
+import { flushBackgroundShellUpdates } from "./routes/-backgroundShellBatch";
 import { resolveCreateBranchFlowCompletedMerge } from "./storeNormalization";
 import {
   applySpaceOrder,
-  applyShellEvent,
+  applyShellEvents,
   applyThreadUpdate,
   clearThreadDetailSyncFailureInClientState,
   evictThreadDetailFromClientState,
@@ -61,6 +62,7 @@ export { EMPTY_THREAD_IDS } from "./storeState";
 export {
   applySpaceOrder,
   applyShellEvent,
+  applyShellEvents,
   clearThreadDetailSyncFailureInClientState,
   evictThreadDetailFromClientState,
   markThreadDetailSyncFailedInClientState,
@@ -76,20 +78,14 @@ export { applyOrchestrationEvents, applyOrchestrationEventsHotPath } from "./sto
 let lastPersistedProjects: readonly Project[] | undefined;
 let lastPersistedHydrated = false;
 
-const debouncedPersistState = new Debouncer(
-  (state: AppState) => {
-    if (
-      state.projects !== lastPersistedProjects ||
-      state.threadsHydrated !== lastPersistedHydrated
-    ) {
-      lastPersistedProjects = state.projects;
-      lastPersistedHydrated = state.threadsHydrated;
-      persistState(state);
-    }
-    persistThreadVisitedState(state);
-  },
-  { wait: 500 },
-);
+function persistChangedAppState(state: AppState): void {
+  if (state.projects !== lastPersistedProjects || state.threadsHydrated !== lastPersistedHydrated) {
+    lastPersistedProjects = state.projects;
+    lastPersistedHydrated = state.threadsHydrated;
+    persistState(state);
+  }
+  persistThreadVisitedState(state);
+}
 
 export function persistAppStateNow(state: AppState = useStore.getState()): void {
   lastPersistedProjects = state.projects;
@@ -318,7 +314,7 @@ interface AppStore extends AppState {
     historyRevisionSequence?: number,
   ) => void;
   syncServerReadModel: (readModel: OrchestrationReadModel) => void;
-  applyShellEvent: (event: OrchestrationShellStreamEvent) => void;
+  applyShellEvents: (events: readonly OrchestrationShellStreamEvent[]) => void;
   applyOrchestrationEvents: (events: ReadonlyArray<OrchestrationEvent>) => void;
   applyOrchestrationEventsHotPath: (events: ReadonlyArray<OrchestrationEvent>) => void;
   evictThreadDetail: (threadId: ThreadId) => void;
@@ -349,14 +345,22 @@ const appStoreCreator =
   (hostId: HostId): StateCreator<AppStore> =>
   (set, get) => ({
     ...(hostId === LOCAL_HOST_ID ? readPersistedState(initialState) : { ...initialState, hostId }),
-    syncServerShellSnapshot: (snapshot) => set((state) => syncServerShellSnapshot(state, snapshot)),
+    // Many callers apply a queried snapshot directly. Updates still waiting for their batch are
+    // older than it, so they go in first and never on top of it.
+    syncServerShellSnapshot: (snapshot) => {
+      flushBackgroundShellUpdates();
+      set((state) => syncServerShellSnapshot(state, snapshot));
+    },
     syncServerThreadDetail: (thread) => set((state) => syncServerThreadDetail(state, thread)),
     syncServerThreadDetailHotPath: (thread, snapshotSequence, historyRevisionSequence) =>
       set((state) =>
         syncServerThreadDetailHotPath(state, thread, snapshotSequence, historyRevisionSequence),
       ),
-    syncServerReadModel: (readModel) => set((state) => syncServerReadModel(state, readModel)),
-    applyShellEvent: (event) => set((state) => applyShellEvent(state, event)),
+    syncServerReadModel: (readModel) => {
+      flushBackgroundShellUpdates();
+      set((state) => syncServerReadModel(state, readModel));
+    },
+    applyShellEvents: (events) => set((state) => applyShellEvents(state, events)),
     applyOrchestrationEvents: (events) => set((state) => applyOrchestrationEvents(state, events)),
     applyOrchestrationEventsHotPath: (events) =>
       set((state) =>
@@ -429,6 +433,10 @@ export function createHostStore(hostId: HostId) {
   // Persist state changes with debouncing to avoid localStorage thrashing.
   // Persistence only depends on `state.projects`, `state.sidebarThreadSummaryById`, and
   // `state.threadsHydrated` — none of which change on the streaming hot path.
+  // The save reads the state when it runs, so the timer never holds an old transcript.
+  const debouncedPersistState = new Debouncer(() => persistChangedAppState(store.getState()), {
+    wait: 500,
+  });
   let lastRememberedProjects: readonly Project[] | undefined;
   let lastScheduledSummaries: AppState["sidebarThreadSummaryById"] | undefined;
   let lastScheduledHydrated = false;
@@ -443,7 +451,7 @@ export function createHostStore(hostId: HostId) {
     if (projectsChanged || summariesChanged || hydratedChanged) {
       lastScheduledSummaries = state.sidebarThreadSummaryById;
       lastScheduledHydrated = state.threadsHydrated;
-      debouncedPersistState.maybeExecute(state);
+      debouncedPersistState.maybeExecute();
     }
   });
 

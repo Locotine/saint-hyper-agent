@@ -27,6 +27,8 @@ static BULLET: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?m)^\s*(?:[-*•]|\
 static STACK_TRACE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"\bat\s+\S+:\d+:\d+|\bError:|\bAssertionError|\bTS\d{4}:"));
 
+const LADDER: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("the pattern is valid")
 }
@@ -64,17 +66,30 @@ fn classify(text: &str) -> (usize, bool) {
 }
 
 /// The level for a turn that asks for `text`, or `None` when the provider has no "auto".
-pub(super) fn route(
+pub(in crate::rpc) fn route(
     provider: &str,
     model: &str,
     text: &str,
     previous_failed: bool,
 ) -> Option<&'static str> {
+    route_up_to(provider, model, text, previous_failed, None)
+}
+
+/// Like [`route`], but never above `limit` when that is a level of the ladder. Any other limit
+/// ("auto", "max", none) leaves the choice open.
+pub(super) fn route_up_to(
+    provider: &str,
+    model: &str,
+    text: &str,
+    previous_failed: bool,
+    limit: Option<&str>,
+) -> Option<&'static str> {
     let levels = auto_effort_levels(provider, model)?;
     let (step, retry) = classify(text);
     let step = step + usize::from(retry || previous_failed);
-    let ladder = ["low", "medium", "high", "xhigh"];
-    let lower = ladder[..=step]
+    let limit = LADDER.iter().position(|level| Some(*level) == limit);
+    let step = step.min(limit.unwrap_or(step));
+    let lower = LADDER[..=step]
         .iter()
         .rev()
         .find(|level| levels.contains(level));
@@ -109,6 +124,17 @@ mod tests {
             assert_eq!(level, Some(expected), "{provider} {model} {text}");
         }
         assert_eq!(route("opencode", "any", TYPO, false), None);
+        for (limit, expected) in [
+            (Some("low"), "low"),
+            (Some("medium"), "medium"),
+            (Some("xhigh"), "high"),
+            (Some("max"), "high"),
+            (Some("auto"), "high"),
+            (None, "high"),
+        ] {
+            let level = route_up_to("claudeAgent", claude, HARD, false, limit);
+            assert_eq!(level, Some(expected), "{limit:?}");
+        }
         // A model Saint knows nothing about still gets the common levels.
         assert_eq!(route("codex", "new-model", HARD, true), Some("high"));
     }

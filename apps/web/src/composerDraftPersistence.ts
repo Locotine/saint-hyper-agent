@@ -56,7 +56,6 @@ import {
   normalizeProviderInstanceId,
   normalizeProviderKind,
   normalizeProviderModelOptions,
-  sanitizeStickyModelSelectionMap,
 } from "./composerDraftModels";
 import { normalizeAssistantSelectionAttachment } from "./lib/assistantSelections";
 import { type BrowserAnnotationDraft, normalizeBrowserAnnotations } from "./lib/browserAnnotations";
@@ -1614,7 +1613,7 @@ export function normalizeCurrentPersistedComposerDraftStoreState(
     draftsByThreadId: normalizePersistedDraftsByThreadId(normalizedPersistedState.draftsByThreadId),
     draftThreadsByThreadId,
     projectDraftThreadIdByProjectId,
-    stickyModelSelectionByProvider: sanitizeStickyModelSelectionMap(stickyModelSelectionByProvider),
+    stickyModelSelectionByProvider,
     stickyActiveProvider,
   };
 }

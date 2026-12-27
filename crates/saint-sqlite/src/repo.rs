@@ -2048,6 +2048,60 @@ impl SqliteStore {
         Ok(self.thread_messages_json(thread_id, Some(message_id))?.pop())
     }
 
+    /// The user's messages that the turns before `turn_id` ended without an answer to, oldest
+    /// first: nothing was said or done after them since the last turn that completed.
+    pub fn unanswered_user_messages_json(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "WITH ended AS (
+               SELECT turn_id, pending_message_id FROM projection_turns
+               WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id != ?2
+                 AND state IN ('interrupted', 'error')
+                 AND row_id > COALESCE((SELECT MAX(row_id) FROM projection_turns
+                   WHERE thread_id = ?1 AND turn_id != ?2 AND state = 'completed'), 0)
+             ), output AS (
+               SELECT MAX(at) AS last FROM (
+                 SELECT MAX(created_at) AS at FROM projection_thread_messages
+                 WHERE thread_id = ?1 AND role = 'assistant'
+                 UNION ALL
+                 SELECT MAX(created_at) FROM projection_thread_activities
+                 WHERE thread_id = ?1 AND turn_id IN (SELECT turn_id FROM ended)
+                   AND (kind LIKE 'tool.%' OR (kind = 'task.progress' AND tone = 'tool'))
+               )
+             )
+             SELECT m.message_id FROM projection_thread_messages m
+             WHERE m.thread_id = ?1 AND m.role = 'user'
+               AND (m.turn_id IN (SELECT turn_id FROM ended)
+                 OR m.message_id IN (SELECT pending_message_id FROM ended)
+                 -- Stopped before it got a turn. One from the queue waits there, or was taken out.
+                 OR (m.turn_id IS NULL AND m.source = 'native'
+                   AND m.rowid < (SELECT own.rowid FROM projection_thread_messages own
+                     JOIN projection_turns t ON t.thread_id = own.thread_id
+                       AND t.pending_message_id = own.message_id
+                     WHERE t.thread_id = ?1 AND t.turn_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM projection_turns t
+                     WHERE t.thread_id = ?1 AND t.pending_message_id = m.message_id)
+                   AND NOT EXISTS (SELECT 1 FROM queued_turn_promotions q
+                     WHERE q.thread_id = ?1 AND q.message_id = m.message_id
+                       AND q.state != 'promoted')))
+               AND m.message_id NOT IN (SELECT pending_message_id FROM projection_turns
+                 WHERE thread_id = ?1 AND turn_id = ?2 AND pending_message_id IS NOT NULL)
+               AND m.created_at > COALESCE((SELECT last FROM output), '')
+             ORDER BY m.rowid ASC",
+        )?;
+        let ids = stmt
+            .query_map(params![thread_id, turn_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut messages = Vec::new();
+        for id in ids {
+            messages.extend(self.thread_messages_json(thread_id, Some(&id))?);
+        }
+        Ok(messages)
+    }
+
     /// A user message is saved before its turn exists, so its turn is the one started for it.
     fn thread_messages_json(
         &self,
@@ -3384,6 +3438,24 @@ impl SqliteStore {
         }
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Whether a request has left the state in which it takes an answer.
+    pub fn interaction_is_settled(
+        &self,
+        thread: &str,
+        kind: &str,
+        request: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM projection_pending_interactions
+             WHERE thread_id=?1 AND interaction_kind=?2 AND request_id=?3)
+             AND NOT EXISTS (SELECT 1 FROM projection_pending_interactions
+             WHERE thread_id=?1 AND interaction_kind=?2 AND request_id=?3
+             AND status IN ('pending','retryable'))",
+            params![thread, kind, request],
+            |row| row.get(0),
+        )?)
     }
 
     /// A lost provider pipe cannot answer any of its old requests. Never replay a decision.

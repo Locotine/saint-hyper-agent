@@ -140,6 +140,32 @@ function precompressPlugin(): Plugin {
   };
 }
 
+// Vite emits every `new URL("x.wasm", import.meta.url)` it reads, before it drops unused code, so
+// engines the Office viewers never start (lean and preflight builds) would ship too. A hashed name
+// can only be loaded by a script that spells it.
+function dropUnreferencedWasmPlugin(): Plugin {
+  return {
+    name: "saint-drop-unreferenced-wasm",
+    apply: "build",
+    enforce: "post",
+    generateBundle(_options, bundle) {
+      const scripts = Object.values(bundle).flatMap((file) =>
+        file.type === "chunk"
+          ? [file.code]
+          : /\.m?js$/.test(file.fileName)
+            ? [typeof file.source === "string" ? file.source : Buffer.from(file.source).toString()]
+            : [],
+      );
+      for (const fileName of Object.keys(bundle)) {
+        const name = path.posix.basename(fileName);
+        if (name.endsWith(".wasm") && !scripts.some((script) => script.includes(name))) {
+          delete bundle[fileName];
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
     tanstackRouter({
@@ -168,6 +194,7 @@ export default defineConfig({
         )) satisfies Plugin["apply"],
     })),
     tailwindcss(),
+    dropUnreferencedWasmPlugin(),
     centralIconPrunePlugin(),
     precompressPlugin(),
   ],

@@ -493,6 +493,9 @@ export const ServerGeneratePromptSuggestionResult = Schema.Struct({
 });
 export type ServerGeneratePromptSuggestionResult = typeof ServerGeneratePromptSuggestionResult.Type;
 
+/** Records what a suggestion cost (`{ totalCostUsd }`), on the turn it follows. */
+export const TURN_SUGGESTION_COST_ACTIVITY_KIND = "turn.suggestion-cost";
+
 // Schema-validated automation intent extraction for composer-triggered creation.
 // The UI still owns confirmation/error copy; this result only describes what the model understood.
 export const ServerAutomationIntentMissingField = Schema.Literals([

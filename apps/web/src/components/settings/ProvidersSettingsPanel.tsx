@@ -128,6 +128,7 @@ import {
 import { DebouncedSettingTextInput } from "./DebouncedSettingTextInput";
 import { ProviderAccentColorControl } from "./ProviderAccentColorControl";
 import { ProviderInstanceEnvironmentEditor } from "./ProviderInstanceEnvironmentEditor";
+import { RefreshProviderModelsButton } from "./RefreshProviderModelsButton";
 import {
   SettingResetButton,
   SettingsSelectControl,
@@ -261,7 +262,7 @@ const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
         settingsKey: "claudeConfirmColdCacheResume",
         label: "Ask before resuming a long idle session",
         description:
-          "Off by default, like Claude Code. When on, after 70 minutes without a response in a session of 100k tokens or more, hold your message and offer to resume from a summary. Messages from agents and automations are never held.",
+          "On by default. After 70 minutes without a response in a session of 100k tokens or more, Saint holds your message and offers to resume from a summary. Messages from agents and automations are never held.",
       },
     ],
   },
@@ -1433,6 +1434,13 @@ function ProviderAccountsControl(props: {
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          {provider === "claudeAgent" ? (
+            <RefreshProviderModelsButton
+              provider={provider}
+              accounts={accounts}
+              settings={props.settings}
+            />
+          ) : null}
           <Button
             type="button"
             size="xs"

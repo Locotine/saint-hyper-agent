@@ -347,6 +347,8 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
     Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)).check(Schema.isLessThanOrEqualTo(100)),
   ),
   totalProcessedTokens: Schema.optional(NonNegativeInt),
+  // Codex: what the turn has processed so far.
+  turnTokens: Schema.optional(NonNegativeInt),
   // Claude v1 counts API responses once; unversioned Claude totals are unreliable.
   tokenAccountingVersion: Schema.optional(Schema.Literal(1)),
   maxTokens: Schema.optional(PositiveInt),
@@ -423,6 +425,8 @@ const TurnCompletedPayload = Schema.Struct({
   // The part of mainLoopTokens read from the prompt cache.
   mainLoopCacheReadTokens: Schema.optional(NonNegativeInt),
   totalCostUsd: Schema.optional(Schema.Number),
+  // The main loop's part of totalCostUsd, an estimate: Claude reports only the whole turn.
+  mainLoopCostUsd: Schema.optional(Schema.Number),
   cumulativeCostUsd: Schema.optional(Schema.Number),
   errorMessage: Schema.optional(TrimmedNonEmptyStringSchema),
   errorCode: Schema.optional(TrimmedNonEmptyStringSchema),

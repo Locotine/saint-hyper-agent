@@ -848,9 +848,11 @@ export function normalizeOpenCodeModelOptions(
 ): OpenCodeModelOptions | undefined {
   const variant = trimOrNull(modelOptions?.variant);
   const agent = trimOrNull(modelOptions?.agent);
+  const contextWindow = trimOrNull(modelOptions?.contextWindow);
   const nextOptions: OpenCodeModelOptions = {
     ...(variant ? { variant } : {}),
     ...(agent ? { agent } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
   };
   return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
 }

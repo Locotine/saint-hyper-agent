@@ -5,10 +5,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { HttpResponse, http } from "msw";
 import { setupWorker } from "msw/browser";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { cdp } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import ChatMarkdown from "../ChatMarkdown";
 import { downloadUrlAsBlob } from "~/lib/browserDownload";
+import { clearRememberedImageSizes } from "~/lib/imageSizeMemory";
 import { projectLocalPreviewGrantQueryOptions } from "~/lib/projectReactQuery";
 import { GeneratedMarkdownImage } from "./GeneratedMarkdownImage";
 
@@ -58,6 +60,7 @@ beforeAll(async () => {
 });
 afterAll(() => worker.stop());
 beforeEach(() => {
+  clearRememberedImageSizes();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   previousNativeApi = Object.getOwnPropertyDescriptor(window, "nativeApi");
   Object.defineProperty(window, "nativeApi", {
@@ -291,4 +294,99 @@ it.each([
   } else {
     expect(createLocalFilePreviewGrant).not.toHaveBeenCalled();
   }
+});
+
+const twoFrames = () =>
+  new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  );
+
+it.each([
+  ["local", "./workspace.png"],
+  ["remote", "https://images.example/remote.png"],
+])("gives a %s image its loaded size on remount before the bytes arrive", async (_kind, src) => {
+  let release!: () => void;
+  let pending = Promise.resolve();
+  const serve = async () => {
+    await pending;
+    return new HttpResponse(png.slice(), {
+      headers: { "Content-Type": "image/png", "Cache-Control": "no-store" },
+    });
+  };
+  worker.use(
+    http.get("*/api/local-image", serve),
+    http.get("https://images.example/remote.png", serve),
+  );
+  const row = (visit: number) => (
+    <QueryClientProvider client={client}>
+      <div key={visit} data-row style={{ width: 400 }}>
+        <ChatMarkdown text={`![shot](${src})`} cwd="/Users/tester/project" />
+      </div>
+    </QueryClientProvider>
+  );
+  const box = () => {
+    const { width, height } = document.querySelector("[data-row] img")!.getBoundingClientRect();
+    return { width, height, row: document.querySelector("[data-row]")!.clientHeight };
+  };
+  const setCacheDisabled = (cacheDisabled: boolean) =>
+    (cdp() as unknown as { send: (method: string, params?: object) => Promise<unknown> }).send(
+      "Network.setCacheDisabled",
+      { cacheDisabled },
+    );
+  const screen = await render(row(0));
+  try {
+    await expect
+      .poll(() => document.querySelector<HTMLImageElement>("[data-row] img")?.naturalWidth)
+      .toBe(1024);
+    await twoFrames();
+    const loaded = box();
+    expect(loaded.height).toBeGreaterThan(20);
+
+    pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    // Chromium would otherwise hand the new element the decoded image it still holds in memory.
+    await setCacheDisabled(true);
+    await screen.rerender(row(1));
+    expect(document.querySelector<HTMLImageElement>("[data-row] img")!.naturalWidth).toBe(0);
+    expect(box()).toEqual(loaded);
+    expect(document.querySelector(".chat-generated-image__skeleton")).toBeNull();
+
+    release();
+    await expect
+      .poll(() => document.querySelector<HTMLImageElement>("[data-row] img")?.naturalWidth)
+      .toBe(1024);
+    await twoFrames();
+    expect(box()).toEqual(loaded);
+  } finally {
+    release?.();
+    worker.resetHandlers();
+    await setCacheDisabled(false);
+    await screen.unmount();
+  }
+});
+
+it("keeps the loaded size on remount while the file needs a new grant", async () => {
+  const visit = (key: number) => (
+    <div key={key} data-row style={{ width: 400 }}>
+      {image(desktopPath)}
+    </div>
+  );
+  const screen = await render(visit(0));
+  await expectReady();
+  const height = () => document.querySelector("[data-row]")!.clientHeight;
+  const loadedHeight = height();
+
+  await screen.rerender(visit(1));
+  const heights: number[] = [height()];
+  let frame = requestAnimationFrame(function sample() {
+    heights.push(height());
+    frame = requestAnimationFrame(sample);
+  });
+  await expectReady();
+  await twoFrames();
+  cancelAnimationFrame(frame);
+  expect(createLocalFilePreviewGrant).toHaveBeenCalledTimes(2);
+  expect(new Set(heights)).toEqual(new Set([loadedHeight]));
+  await screen.unmount();
 });

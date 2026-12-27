@@ -39,7 +39,8 @@ import {
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
+import { flushSync } from "react-dom";
 import React, { Profiler, type ProfilerOnRenderCallback } from "react";
 import {
   afterAll,
@@ -105,7 +106,7 @@ import {
   sendEffectRpcChunk,
   sendEffectRpcExit,
 } from "../test/effectRpcWebSocketMock";
-import { makeDomainEvent } from "../storeTestFixtures";
+import { makeActivity, makeDomainEvent } from "../storeTestFixtures";
 import {
   acknowledgeStartupAnnouncementsForTest,
   createBrowserTestServerConfig,
@@ -9372,6 +9373,58 @@ describe("ChatView transcript geometry (full app)", () => {
       expect(editor.textContent).toBe("filler user message 21 edited");
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  it("releases replaced tool output across chat switches and reconnects", async () => {
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: MessageId.makeUnsafe("msg-focus-retention"),
+        targetText: "focus retention",
+      }),
+      OTHER_THREAD_ID,
+    );
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    const first = snapshot.threads[0]!;
+    const other = snapshot.threads[1]!;
+    const sync = (status: "starting" | "ready", toolOnly = false) => {
+      fixture.snapshot = {
+        ...snapshot,
+        snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+        threads: [
+          {
+            ...first,
+            session: { ...first.session!, status },
+            // A shared messages array would keep the previous thread alive through the derivation cache.
+            messages: toolOnly ? [] : first.messages,
+            activities: toolOnly
+              ? [makeActivity({ id: "tool", payload: { output: "result" } })]
+              : [],
+          },
+          { ...other, session: { ...other.session!, status } },
+        ],
+      };
+      flushSync(() => useStore.getState().syncServerReadModel(fixture.snapshot));
+    };
+    try {
+      await waitForComposerEditor();
+      sync("ready");
+      await waitForLayout();
+      sync("starting", true);
+      const activity = new WeakRef(useStore.getState().activityByThreadId![THREAD_ID]!.tool!);
+      for (const threadId of [OTHER_THREAD_ID, THREAD_ID, OTHER_THREAD_ID, THREAD_ID]) {
+        await mounted.router.navigate({ to: "/$threadId", params: { threadId } });
+        await waitForLayout();
+        sync(threadId === THREAD_ID ? "starting" : "ready");
+      }
+      await waitForLayout();
+      expect(useStore.getState().activityByThreadId?.[THREAD_ID]?.tool).toBeUndefined();
+      const protocol = cdp() as { send(method: "HeapProfiler.collectGarbage"): Promise<void> };
+      await protocol.send("HeapProfiler.collectGarbage");
+      expect(activity.deref()).toBeUndefined();
+    } finally {
+      await mounted.cleanup();
+      useStore.setState(useStore.getInitialState(), true);
     }
   });
 

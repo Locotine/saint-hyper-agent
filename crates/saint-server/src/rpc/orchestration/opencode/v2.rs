@@ -171,8 +171,10 @@ pub(super) fn providers(providers: &Value, models: &Value) -> Value {
             let variants = model["variants"].as_array().into_iter().flatten();
             let variants = variants.filter_map(|variant| Some((text(&variant["id"])?, json!({}))));
             let variants: Map<_, _> = variants.map(|(id, v)| (id.to_string(), v)).collect();
-            let model_row =
-                json!({ "name": model["name"], "limit": model["limit"], "variants": variants });
+            let model_row = json!({
+                "name": model["name"], "limit": model["limit"], "variants": variants,
+                "cost": model["cost"], "status": model["status"],
+            });
             Some((text(&model["id"])?.to_string(), model_row))
         });
         let own: Map<_, _> = own.collect();

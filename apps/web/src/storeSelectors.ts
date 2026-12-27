@@ -153,10 +153,36 @@ export function createNotificationThreadsSelector(): (state: AppState) => readon
   };
 }
 
+// The root evaluates this on every store write; the scan only depends on these three slices.
+let lastProjectBootstrapCheck:
+  | {
+      readonly projects: AppState["projects"];
+      readonly threadIds: AppState["threadIds"] | undefined;
+      readonly threadShellById: AppState["threadShellById"] | undefined;
+      readonly result: boolean;
+    }
+  | undefined;
+
 /** True when desktop project bootstrap should inspect or repair projects (zero projects or
  *  a thread references a missing project id). Returns a primitive boolean so streaming deltas
  *  do not re-render `DesktopProjectBootstrap`. */
 export function selectNeedsDesktopProjectBootstrap(state: AppState): boolean {
+  const last = lastProjectBootstrapCheck;
+  if (
+    last &&
+    last.projects === state.projects &&
+    last.threadIds === state.threadIds &&
+    last.threadShellById === state.threadShellById
+  ) {
+    return last.result;
+  }
+  const { projects, threadIds, threadShellById } = state;
+  const result = hasMissingProjectRows(state);
+  lastProjectBootstrapCheck = { projects, threadIds, threadShellById, result };
+  return result;
+}
+
+function hasMissingProjectRows(state: AppState): boolean {
   if (state.projects.length === 0) {
     return true;
   }

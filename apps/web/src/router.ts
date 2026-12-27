@@ -1,7 +1,8 @@
-import { createElement } from "react";
+import { createElement, useEffect } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRouter } from "@tanstack/react-router";
 
+import { registerIdleQueryReclaimer } from "./lib/rendererIdleCacheRegistry";
 import { routeTree } from "./routeTree.gen";
 import { StoreProvider } from "./store";
 
@@ -20,12 +21,14 @@ export function getRouter(history: RouterHistory) {
     context: {
       queryClient,
     },
-    Wrap: ({ children }) =>
-      createElement(
+    Wrap: function Wrap({ children }) {
+      useEffect(() => registerIdleQueryReclaimer(queryClient), []);
+      return createElement(
         QueryClientProvider,
         { client: queryClient },
         createElement(StoreProvider, null, children),
-      ),
+      );
+    },
   });
 }
 

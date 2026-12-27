@@ -63,10 +63,10 @@ export const ClaudeServerProviderSettings = Schema.Struct({
   // Claude Code keeps Artifact publishing (and `/design`, `/slides`) off for
   // Agent SDK sessions unless the host opts in.
   enableArtifacts: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
-  // Off by default: embedded (SDK) Claude Code never asks before resuming a
-  // large session after a long pause. When on, Saint asks the way Claude
-  // Code's interactive resume prompt does.
-  confirmColdCacheResume: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // On by default: embedded (SDK) Claude Code never asks before resuming a
+  // large session after a long pause, so Saint asks the way Claude Code's
+  // interactive resume prompt does.
+  confirmColdCacheResume: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
 });
 export type ClaudeServerProviderSettings = typeof ClaudeServerProviderSettings.Type;
 

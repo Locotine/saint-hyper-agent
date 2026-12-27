@@ -227,7 +227,11 @@ fn save_receipt(
 ) {
     if let Some(db) = state.db.as_ref() {
         if let Ok(guard) = db.lock() {
-            let _ = guard.put_project_agent_receipt(request_id, project_id, operation, result);
+            if let Err(err) =
+                guard.put_project_agent_receipt(request_id, project_id, operation, result)
+            {
+                tracing::warn!("Could not record the receipt of {operation}: {err}");
+            }
         }
     }
 }
@@ -1741,7 +1745,11 @@ async fn handle_lifecycle(
         let mut ids = cfg.paused_automation_ids.clone().unwrap_or_default();
         let restore = |ids: &mut Vec<String>| {
             for id in ids.drain(..) {
-                let _ = crate::rpc::features::set_automation_enabled(state, db, &id, true);
+                // The hub itself is open again either way; the automation can be turned on by hand.
+                if let Err(err) = crate::rpc::features::set_automation_enabled(state, db, &id, true)
+                {
+                    tracing::warn!("Automation {id} stayed paused: {}", err.message);
+                }
             }
         };
         let (paused_at, archived_at) = match action {
@@ -1750,7 +1758,13 @@ async fn handle_lifecycle(
                     .list_enabled_project_automation_ids(project_id)
                     .map_err(|e| RpcError::new(e.to_string()))?;
                 for id in enabled {
-                    let _ = crate::rpc::features::set_automation_enabled(state, db, &id, false);
+                    if let Err(err) =
+                        crate::rpc::features::set_automation_enabled(state, db, &id, false)
+                    {
+                        // Nothing records the ones already turned off, so give them back.
+                        restore(&mut ids);
+                        return Err(err);
+                    }
                     if !ids.contains(&id) {
                         ids.push(id);
                     }

@@ -224,6 +224,14 @@ pub(super) async fn handle(
         emit_shell_thread_upserted(state, target, sequence);
     }
     record_command_receipt(state, command_id, "thread", thread_id, sequence);
+    if !archived {
+        // Sending a message tries again, and reports a worktree that cannot come back.
+        for (target, _) in &targets {
+            if let Err(err) = crate::managed_worktrees::restore_for_thread(state, target).await {
+                tracing::warn!(thread_id = %target, %err, "could not restore the worktree of an unarchived thread");
+            }
+        }
+    }
     if archived {
         for (target, _) in &targets {
             crate::thread_lifecycle::after_thread_archived(state, target, now);

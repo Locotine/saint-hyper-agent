@@ -37,15 +37,36 @@ export type WorktreeAssociation = {
   associatedWorktreePath?: string | null | undefined;
 };
 
+function associatedPaths(thread: WorktreeAssociation): Set<string> {
+  const paths = new Set<string>();
+  for (const candidate of [thread.worktreePath, thread.associatedWorktreePath]) {
+    const normalized = candidate?.trim();
+    if (normalized) paths.add(normalized);
+  }
+  return paths;
+}
+
 /** Whether a thread records `worktreePath` as its current or associated worktree. */
 export function isThreadAssociatedWithWorktree(
   thread: WorktreeAssociation,
   worktreePath: string,
 ): boolean {
-  return [thread.worktreePath, thread.associatedWorktreePath].some((candidate) => {
-    const normalized = candidate?.trim();
-    return Boolean(normalized) && normalized === worktreePath;
-  });
+  return associatedPaths(thread).has(worktreePath);
+}
+
+/** Threads by the worktrees they record, under the rule of `isThreadAssociatedWithWorktree`. */
+export function indexThreadsByWorktree<T extends WorktreeAssociation>(
+  threads: readonly T[],
+): Map<string, T[]> {
+  const threadsByPath = new Map<string, T[]>();
+  for (const thread of threads) {
+    for (const path of associatedPaths(thread)) {
+      const linked = threadsByPath.get(path);
+      if (linked) linked.push(thread);
+      else threadsByPath.set(path, [thread]);
+    }
+  }
+  return threadsByPath;
 }
 
 export function formatWorktreePathForDisplay(worktreePath: string): string {

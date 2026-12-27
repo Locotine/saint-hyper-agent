@@ -1,0 +1,169 @@
+// FILE: saint-benchmark.ts
+// Purpose: Tasks, checks and comparison behind `scripts/benchmark-saint.ts`.
+
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+export interface BenchmarkTask {
+  readonly id: string;
+  readonly prompt: string;
+  readonly files: Readonly<Record<string, string>>;
+  /** Module code run in the workspace after the turn. `root` is its URL, `read` reads a file. */
+  readonly check?: string;
+  /** Text the reply has to contain. */
+  readonly answer?: string;
+  readonly solution: {
+    readonly files?: Readonly<Record<string, string>>;
+    readonly reply?: string;
+  };
+}
+
+export interface BenchmarkRun {
+  readonly task: string;
+  readonly passed: boolean;
+  /** Why it did not pass. */
+  readonly failure?: string;
+  /** Null when the provider reports no cost. */
+  readonly costUsd: number | null;
+  /** Requests to the model; null when they cannot be counted for this provider. */
+  readonly modelCalls: number | null;
+  readonly toolCalls: number;
+  readonly seconds: number;
+}
+
+export interface BenchmarkResult {
+  readonly label: string;
+  readonly serverVersion: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly effort: string | null;
+  readonly fake: boolean;
+  /** Set when the cost limit ended the benchmark early. */
+  readonly stoppedEarly: boolean;
+  readonly runs: readonly BenchmarkRun[];
+}
+
+export interface BenchmarkSummary {
+  readonly runs: number;
+  readonly passed: number;
+  readonly costUsd: number | null;
+  readonly modelCalls: number | null;
+  readonly toolCalls: number | null;
+  readonly seconds: number | null;
+}
+
+export function writeTaskFiles(root: string, files: Readonly<Record<string, string>>): void {
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+}
+
+/** Runs the task's check. Returns why it failed, or null when the task is solved. */
+export async function checkTask(
+  task: BenchmarkTask,
+  root: string,
+  reply: string,
+): Promise<string | null> {
+  if (task.answer !== undefined && !reply.includes(task.answer)) {
+    return `The reply does not contain "${task.answer}"`;
+  }
+  if (task.check === undefined) return null;
+  // Editors on Windows may write CRLF; that is not what a task is about.
+  const code = `import { readFileSync } from "node:fs";
+const root = ${JSON.stringify(`${pathToFileURL(root).href}/`)};
+const read = (file) => readFileSync(new URL(file, root), "utf8").replaceAll("\\r\\n", "\\n");
+${task.check}`;
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      ["--input-type=module", "-e", code],
+      { cwd: root, timeout: 30_000, windowsHide: true },
+      (error, _stdout, stderr) => {
+        if (!error) return resolve(null);
+        const reason = stderr.split("\n").find((line) => /^\S*Error\b/.test(line));
+        resolve(reason?.trim() ?? error.message.split("\n")[0]!);
+      },
+    );
+  });
+}
+
+/** The mean of the known values; null as soon as one is unknown, so a gap is never hidden. */
+function mean(values: readonly (number | null)[]): number | null {
+  if (values.length === 0 || values.includes(null)) return null;
+  return values.reduce<number>((sum, value) => sum + value!, 0) / values.length;
+}
+
+export function summarize(runs: readonly BenchmarkRun[]): BenchmarkSummary {
+  return {
+    runs: runs.length,
+    passed: runs.filter((run) => run.passed).length,
+    costUsd: mean(runs.map((run) => run.costUsd)),
+    modelCalls: mean(runs.map((run) => run.modelCalls)),
+    toolCalls: mean(runs.map((run) => run.toolCalls)),
+    seconds: mean(runs.map((run) => run.seconds)),
+  };
+}
+
+const show = (value: number | null, digits: number) =>
+  value === null ? "?" : value.toFixed(digits);
+
+function change(before: number | null, after: number | null, digits: number): string {
+  const values = `${show(before, digits)} → ${show(after, digits)}`;
+  if (before === null || after === null || before === 0) return values;
+  const percent = Math.round((after / before - 1) * 100);
+  return `${values} (${percent > 0 ? "+" : ""}${percent}%)`;
+}
+
+/** Fewer runs than this say little: the same model solves a task differently each time. */
+const RELIABLE_RUNS = 5;
+
+/** A Markdown table of two results over the tasks both of them ran. */
+export function compareResults(before: BenchmarkResult, after: BenchmarkResult): string {
+  const notes: string[] = [];
+  for (const field of ["provider", "model", "effort", "fake"] as const) {
+    if (before[field] !== after[field]) {
+      notes.push(`Not comparable: ${field} is ${before[field]} and ${after[field]}.`);
+    }
+  }
+  const ids = [...new Set(before.runs.map((run) => run.task))].filter((id) =>
+    after.runs.some((run) => run.task === id),
+  );
+  const row = (name: string, left: readonly BenchmarkRun[], right: readonly BenchmarkRun[]) => {
+    const [a, b] = [summarize(left), summarize(right)];
+    const cells = [
+      name,
+      `${a.passed}/${a.runs} → ${b.passed}/${b.runs}`,
+      change(a.costUsd, b.costUsd, 4),
+      change(a.modelCalls, b.modelCalls, 1),
+      change(a.toolCalls, b.toolCalls, 1),
+      change(a.seconds, b.seconds, 1),
+    ];
+    return `| ${cells.join(" | ")} |`;
+  };
+  const of = (result: BenchmarkResult, id: string) => result.runs.filter((run) => run.task === id);
+  const shared = (result: BenchmarkResult) => result.runs.filter((run) => ids.includes(run.task));
+
+  if (ids.some((id) => of(before, id).length !== of(after, id).length)) {
+    notes.push("The two results ran some tasks a different number of times.");
+  }
+  if (ids.some((id) => Math.min(of(before, id).length, of(after, id).length) < RELIABLE_RUNS)) {
+    notes.push(`Fewer than ${RELIABLE_RUNS} runs per task: small differences are chance.`);
+  }
+  const skipped = new Set([...before.runs, ...after.runs].map((run) => run.task)).size - ids.length;
+  if (skipped > 0)
+    notes.push(`${skipped} task(s) ran in only one of the results and are left out.`);
+
+  return [
+    `**${before.label}** → **${after.label}** (${after.provider}, ${after.model})`,
+    "",
+    "| Task | Passed | Cost (USD) | Model calls | Tool calls | Seconds |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...ids.map((id) => row(id, of(before, id), of(after, id))),
+    row("**All, mean per run**", shared(before), shared(after)),
+    ...(notes.length > 0 ? ["", ...notes.map((note) => `- ${note}`)] : []),
+  ].join("\n");
+}

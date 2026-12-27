@@ -135,7 +135,10 @@ async fn opencode(runtime_mode: &str) -> (Fixture, Arc<Fake>) {
     fake.answer("GET /permission", 200, json!([]));
     fake.answer("GET /question", 200, json!([]));
     fake.answer("GET /session/ses_1/message", 200, json!([]));
-    let models = json!({ "m": { "limit": { "context": 1000 } } });
+    let models = json!({
+        "m": { "limit": { "context": 1000 }, "cost": { "input": 5, "output": 20 } },
+        "small": { "cost": { "input": 1, "output": 4 } },
+    });
     fake.answer(
         "GET /config/providers",
         200,
@@ -149,6 +152,7 @@ async fn opencode(runtime_mode: &str) -> (Fixture, Arc<Fake>) {
     let script = format!(
         "#!/bin/sh\n[ \"$1\" = serve ] || {{ echo ran-once; exit 0; }}\n\
          echo \"$OPENCODE_PERMISSION\" > \"$0.asks\"\n\
+         echo \"$OPENCODE_CONFIG_CONTENT\" > \"$0.config\"\n\
          echo 'opencode server listening on {base}'\nexec sleep 60\n"
     );
     let f = provider_fixture("opencode", "p/m", &script, runtime_mode);
@@ -181,6 +185,26 @@ fn said(f: &Fixture) -> Vec<String> {
 async fn ended(f: &Fixture, turns: usize) -> Value {
     f.wait("the end", |f| f.turns_completed() == turns).await;
     f.payloads("turn.completed").pop().unwrap()
+}
+
+#[tokio::test]
+async fn a_chosen_window_starts_the_server_with_it() {
+    let (f, fake) = opencode("full-access").await;
+    let models = json!({ "m": { "limit": { "context": 1_000_000, "output": 64_000 } } });
+    let providers = json!({ "providers": [{ "id": "p", "models": models }] });
+    fake.answer("GET /config/providers", 200, providers);
+    let chosen = json!({ "provider": "opencode", "model": "p/m",
+        "options": { "contextWindow": "200k" } });
+    f.send("hello", json!({ "modelSelection": chosen })).await;
+    prompted(&f, &fake, 1).await;
+    let config = std::fs::read_to_string(format!("{}.config", f.cli.display())).unwrap();
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(
+        config["provider"]["p"]["models"]["m"]["limit"],
+        json!({ "context": 200_000, "output": 64_000 })
+    );
+    fake.reply("msg_2", "hi");
+    f.wait("the end", |f| f.turns_completed() == 1).await;
 }
 
 #[tokio::test]
@@ -869,7 +893,8 @@ async fn a_model_writes_texts_without_tools_or_a_session_left() {
     let suggested = crate::rpc::prompt_suggestion::generate(&f.state, &chat).await;
     assert_eq!(suggested.unwrap()["suggestion"], "Run the tests");
     let asked = fake.got("POST /session/ses_1/message").pop().unwrap();
-    assert_eq!(asked["model"]["modelID"], "m");
+    assert_eq!(asked["model"]["modelID"], "small");
+    assert!(asked["variant"].is_null());
 
     answer("I cannot do that.");
     let refused = ask().await.unwrap_err().message;
@@ -924,14 +949,19 @@ async fn a_subagent_works_in_a_thread_of_its_own() {
             "state": { "status": "completed", "input": { "command": "wc" }, "output": "7" } }),
     );
     part("prt_k4", "msg_k2", "text", "seven");
+    let child = format!("subagent:{THREAD}:ses_kid");
+    let working = |f: &Fixture| f.state_of(&child) == "running/running";
+    f.wait("the subagent to run", working).await;
     fake.part("ses_1", task("completed"));
+    let ready = |f: &Fixture| f.state_of(&child) == "ready/completed";
+    f.wait("the subagent to end before its parent", ready).await;
+    assert_eq!(f.state_of(THREAD), "running/running");
     fake.message(json!({ "id": "msg_2", "role": "assistant", "finish": "tool-calls" }));
     fake.reply("msg_3", "It is seven.");
     assert_eq!(ended(&f, 1).await["state"], "completed");
 
     assert_eq!(said(&f), ["It is seven."]);
     let db = f.state.db.as_ref().unwrap().lock().unwrap();
-    let child = format!("subagent:{THREAD}:ses_kid");
     let shell = db.get_thread_shell_json(&child).unwrap().unwrap();
     assert_eq!(shell["title"], "Count [general]");
     let messages = db.list_thread_messages_json(&child).unwrap();
@@ -948,6 +978,64 @@ async fn a_subagent_works_in_a_thread_of_its_own() {
             .then(|| data["agentStates"]["ses_kid"]["status"].as_str().unwrap())
     });
     assert_eq!(states.collect::<Vec<_>>(), ["running", "completed"]);
+}
+
+#[tokio::test]
+async fn one_subagent_is_stopped_and_the_turn_goes_on() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.status("busy");
+    fake.message(json!({ "id": "msg_2", "role": "assistant" }));
+    let task = |status: &str| {
+        json!({ "id": "prt_1", "messageID": "msg_2", "type": "tool", "tool": "task", "callID": "c1",
+            "state": { "status": status, "error": "Aborted", "metadata": { "sessionId": "ses_kid" },
+                "input": { "description": "Count", "subagent_type": "general", "prompt": "Count it" } } })
+    };
+    fake.part("ses_1", task("running"));
+    let child = format!("subagent:{THREAD}:ses_kid");
+    let working = |f: &Fixture| f.state_of(&child) == "running/running";
+    f.wait("the subagent to run", working).await;
+    let stop = || {
+        let id = uuid::Uuid::new_v4().to_string();
+        let stop = json!({ "type": "thread.turn.interrupt", "commandId": id, "threadId": child, "createdAt": now_iso() });
+        dispatch_command(f.state.clone(), stop)
+    };
+    // A stop OpenCode refuses changes nothing.
+    fake.answer("POST /session/ses_kid/abort", 500, json!({ "message": "no" }));
+    stop().await.unwrap();
+    let aborts = |fake: &Fake| fake.got("POST /session/ses_kid/abort").len();
+    f.wait("the refused stop", |_| aborts(&fake) == 1).await;
+    assert_eq!(f.state_of(&child), "running/running");
+    fake.answer("POST /session/ses_kid/abort", 200, json!(true));
+    stop().await.unwrap();
+    f.wait("the stop", |_| aborts(&fake) == 2).await;
+    fake.part("ses_1", task("error"));
+    let stopped = |f: &Fixture| f.state_of(&child) == "interrupted/interrupted";
+    f.wait("the subagent to stop", stopped).await;
+    assert!(fake.got("POST /session/ses_1/abort").is_empty());
+    fake.message(json!({ "id": "msg_2", "role": "assistant", "finish": "tool-calls" }));
+    fake.reply("msg_3", "Stopped it.");
+    assert_eq!(ended(&f, 1).await["state"], "completed");
+}
+
+#[tokio::test]
+async fn a_subagent_ends_with_the_turn_that_is_stopped() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.status("busy");
+    fake.message(json!({ "id": "msg_2", "role": "assistant" }));
+    let task = json!({ "id": "prt_1", "messageID": "msg_2", "type": "tool", "tool": "task", "callID": "c1",
+        "state": { "status": "running", "metadata": { "sessionId": "ses_kid" },
+            "input": { "description": "Count", "subagent_type": "general", "prompt": "Count it" } } });
+    fake.part("ses_1", task);
+    let child = format!("subagent:{THREAD}:ses_kid");
+    let working = |f: &Fixture| f.state_of(&child) == "running/running";
+    f.wait("the subagent to run", working).await;
+    respond(&f, json!({ "type": "thread.turn.interrupt" })).await;
+    let stopped = |f: &Fixture| f.state_of(&child) == "interrupted/interrupted";
+    f.wait("the subagent to stop", stopped).await;
 }
 
 #[tokio::test]

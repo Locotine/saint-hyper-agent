@@ -14,6 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   applyShellEvent,
+  applyShellEvents,
   applyThreadUpdate,
   clearThreadDetailSyncFailureInClientState,
   evictThreadDetailFromClientState,
@@ -584,6 +585,41 @@ describe("store projection", () => {
       localName: "Local Name",
       cwd: "/tmp/shared-root",
     });
+  });
+
+  it("matches ordered shell updates, removals and re-adds without changing published records", () => {
+    const shell = (id: string, title: string) => ({
+      ...makeReadModelThread({ id: ThreadId.makeUnsafe(id), title }),
+      archivedAt: null,
+    });
+    const upsert = (sequence: number, id: string, title: string) =>
+      ({
+        kind: "thread-upserted",
+        sequence,
+        thread: shell(id, title) as never,
+      }) satisfies OrchestrationShellStreamEvent;
+    const base = [upsert(1, "a", "A"), upsert(2, "b", "B")].reduce(
+      applyShellEvent,
+      makeState(makeThread()),
+    );
+    const published = structuredClone(base);
+    const events: OrchestrationShellStreamEvent[] = [
+      upsert(3, "a", "A2"),
+      upsert(4, "b", "B2"),
+      { kind: "thread-removed", sequence: 5, threadId: ThreadId.makeUnsafe("a") },
+      upsert(6, "c", "C"),
+      upsert(7, "a", "A3"),
+      upsert(8, "a", "A4"),
+      { kind: "thread-removed", sequence: 9, threadId: ThreadId.makeUnsafe("c") },
+    ];
+
+    const batched = applyShellEvents(base, events);
+
+    expect(batched).toEqual(events.reduce(applyShellEvent, base));
+    expect(batched.sidebarThreadSummaryById["a"]?.title).toBe("A4");
+    expect(batched.sidebarThreadSummaryById["c"]).toBeUndefined();
+    expect(base).toEqual(published);
+    expect(applyShellEvents(base, [])).toBe(base);
   });
 
   it("moves shell projects to Void with the deletion timestamp", () => {

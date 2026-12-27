@@ -16,6 +16,7 @@ import { useStore } from "../store";
 import { initialState } from "../storeState";
 import { makeActivity, makeState, makeThread } from "../storeTestFixtures";
 import type { Thread, ThreadSession } from "../types";
+import { runComposerSendOnce } from "./composerSendOwnership";
 import {
   armQueuedComposerSteerGate,
   claimQueuedComposerAutoDispatch,
@@ -125,6 +126,15 @@ function makeLatestTurn(
 
 function seedThread(thread: Thread): void {
   useStore.setState(makeState(thread));
+}
+
+function startHeldSend(): { send: Promise<boolean>; settle: (accepted: boolean) => void } {
+  let settle!: (accepted: boolean) => void;
+  const send = runComposerSendOnce(
+    THREAD_ID,
+    () => new Promise<boolean>((resolve) => (settle = resolve)),
+  );
+  return { send, settle: (accepted) => settle(accepted) };
 }
 
 async function flushDrain(): Promise<void> {
@@ -815,6 +825,67 @@ describe("queued composer drain watcher", () => {
       useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(THREAD_ID)]?.queuedTurns ??
         [],
     ).toEqual([]);
+  });
+
+  it.each(["before", "after"] as const)(
+    "keeps a queued message behind a steer whose turn starts %s the send settles",
+    async (order) => {
+      const queuedIds = () =>
+        useComposerDraftStore
+          .getState()
+          .draftsByThreadId[scopeLocalThread(THREAD_ID)]?.queuedTurns.map(({ id }) => id) ?? [];
+      const showTurn = (state: "running" | "completed", turnId: TurnId) => {
+        seedThread(
+          makeThread({
+            id: THREAD_ID,
+            session: state === "running" ? makeSession("running", turnId) : makeSession("ready"),
+            latestTurn: makeLatestTurn(state, turnId),
+          }),
+        );
+        return flushDrain();
+      };
+      const steerTurnId = TurnId.makeUnsafe("turn-steer");
+
+      await showTurn("running", LIVE_TURN_ID);
+      claimQueuedComposerAutoDispatch(THREAD_ID);
+      useComposerDraftStore
+        .getState()
+        .enqueueQueuedTurn(scopeLocalThread(THREAD_ID), makeQueuedChatTurn("queued-behind-steer"));
+      const steer = startHeldSend();
+      releaseQueuedComposerAutoDispatch(THREAD_ID);
+      await showTurn("completed", LIVE_TURN_ID);
+      expect(dispatch).not.toHaveBeenCalled();
+
+      if (order === "before") await showTurn("running", steerTurnId);
+      steer.settle(true);
+      await steer.send;
+      await flushDrain();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(queuedIds()).toEqual(["queued-behind-steer"]);
+
+      if (order === "after") await showTurn("running", steerTurnId);
+      await showTurn("completed", steerTurnId);
+      await vi.waitFor(() => {
+        expect(dispatch).toHaveBeenCalledTimes(1);
+      });
+      expect(queuedIds()).toEqual([]);
+    },
+  );
+
+  it("drains once a send that was still running fails", async () => {
+    seedThread(makeThread({ id: THREAD_ID, session: makeSession("ready") }));
+    const held = startHeldSend();
+    useComposerDraftStore
+      .getState()
+      .enqueueQueuedTurn(scopeLocalThread(THREAD_ID), makeQueuedChatTurn("after-send"));
+    await flushDrain();
+    expect(dispatch).not.toHaveBeenCalled();
+
+    held.settle(false);
+    await held.send;
+    await vi.waitFor(() => {
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("does not drain while an approval is pending", async () => {

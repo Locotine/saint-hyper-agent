@@ -33,6 +33,8 @@ pub struct ManagedWorktreeThreadRow {
     pub deleted_at: Option<String>,
     pub worktree_path: Option<String>,
     pub associated_worktree_path: Option<String>,
+    /// The newest message or turn. Archiving moves `updated_at`, so it does not count.
+    pub last_activity_at: Option<String>,
 }
 
 /// A live thread as the ownership checks see it (its folders and project).
@@ -110,7 +112,11 @@ impl SqliteStore {
         &self,
     ) -> Result<Vec<ManagedWorktreeThreadRow>, SqliteStoreError> {
         let mut stmt = self.connection().prepare(
-            "SELECT thread_id, archived_at, deleted_at, worktree_path, associated_worktree_path
+            "SELECT thread_id, archived_at, deleted_at, worktree_path, associated_worktree_path,
+               MAX(created_at, COALESCE(latest_user_message_at, created_at), COALESCE(
+                 (SELECT MAX(COALESCE(turn.completed_at, turn.started_at, turn.requested_at))
+                  FROM projection_turns AS turn
+                  WHERE turn.thread_id = projection_threads.thread_id), created_at))
              FROM projection_threads
              WHERE worktree_path IS NOT NULL OR associated_worktree_path IS NOT NULL
              ORDER BY created_at ASC, thread_id ASC",
@@ -123,6 +129,7 @@ impl SqliteStore {
                     deleted_at: r.get(2)?,
                     worktree_path: r.get(3)?,
                     associated_worktree_path: r.get(4)?,
+                    last_activity_at: r.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

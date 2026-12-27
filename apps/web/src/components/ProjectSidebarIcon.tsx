@@ -4,7 +4,13 @@
 // Layer: Sidebar UI component
 // Exports: ProjectSidebarIcon, ProjectEmojiGlyph, ProjectDisclosureChevron
 
-import { useEffect, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 
 import { useHostId } from "~/hosts/hostScope";
 import { CentralIcon } from "~/lib/central-icons";
@@ -27,12 +33,16 @@ import { DisclosureChevron } from "./ui/DisclosureChevron";
 const faviconLoads = new Map<string, boolean>();
 const lastLoadedFaviconByProject = new Map<string, string>();
 const faviconProbes = new Set<string>();
-const faviconListeners = new Set<() => void>();
+// Keyed by `(hostId, cwd)`, so one project's probe never wakes every other project's glyphs.
+const faviconListeners = new Map<string, Set<() => void>>();
 
-function subscribeToFaviconLoads(listener: () => void) {
-  faviconListeners.add(listener);
+function subscribeToFaviconLoads(projectKey: string, listener: () => void) {
+  const listeners = faviconListeners.get(projectKey) ?? new Set<() => void>();
+  listeners.add(listener);
+  faviconListeners.set(projectKey, listeners);
   return () => {
-    faviconListeners.delete(listener);
+    listeners.delete(listener);
+    if (listeners.size === 0) faviconListeners.delete(projectKey);
   };
 }
 
@@ -46,7 +56,7 @@ function recordFaviconLoad(projectKey: string, src: string, loads: boolean) {
   }
   if (prevLoad === loads && lastLoadedFaviconByProject.get(projectKey) === prevLast) return;
   faviconLoads.set(src, loads);
-  for (const listener of faviconListeners) listener();
+  faviconListeners.get(projectKey)?.forEach((listener) => listener());
 }
 
 /** The project's favicon URL once it has loaded; null while probing or when there is none. */
@@ -65,7 +75,11 @@ function useProjectFavicon(cwd: string): string | null {
       src = null;
     }
   }
-  const resolvedSrc = useSyncExternalStore(subscribeToFaviconLoads, () => {
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeToFaviconLoads(projectKey, listener),
+    [projectKey],
+  );
+  const resolvedSrc = useSyncExternalStore(subscribe, () => {
     if (src !== null) {
       const status = faviconLoads.get(src);
       if (status === true) return src;
@@ -130,8 +144,9 @@ export function ProjectSidebarIcon({
   cwd,
   expanded,
   appearance,
-  glyphClassName = "size-4",
+  glyphClassName: glyphClassNameProp,
 }: ProjectGlyphProps & { glyphClassName?: string }) {
+  const glyphClassName = glyphClassNameProp ?? "size-4";
   if (appearance?.kind === "emoji") {
     return <ProjectEmojiGlyph emoji={appearance.emoji} className={glyphClassName} />;
   }

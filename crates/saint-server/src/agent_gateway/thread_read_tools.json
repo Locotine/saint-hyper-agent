@@ -15,8 +15,18 @@
   },
   {
     "name": "saint_capabilities",
-    "description": "List canonical Saint provider/model targets, exact provider option keys, examples, and gateway limits used to validate thread creation. Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true.",
-    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "description": "List the provider/model targets Saint accepts for new threads: each provider's model slugs with the exact option keys and values of each model, its account instances, and gateway limits. Enough to create a thread; pass provider only for that provider's full catalog (display names, descriptions, defaults, construction rules).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["codex", "claudeAgent", "antigravity", "opencode"],
+          "description": "Return this provider's full catalog instead of the summary of all."
+        }
+      },
+      "additionalProperties": false
+    },
     "annotations": {
       "title": "Saint capabilities",
       "readOnlyHint": true,
@@ -29,8 +39,17 @@
   },
   {
     "name": "saint_list_projects",
-    "description": "List Saint projects (id, title, workspace root). System-managed containers (the Chats and Studio surfaces) are not projects and are excluded. Use before creating a thread in another project.",
-    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "description": "List Saint projects (id, title, workspace root): this thread's own, then pinned and recently used ones, 20 at most; search looks through all of them. System-managed containers (the Chats and Studio surfaces) are not projects and are excluded. Use before creating a thread in another project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "search": {
+          "type": "string",
+          "description": "Only projects whose title or workspace root contains this text."
+        }
+      },
+      "additionalProperties": false
+    },
     "annotations": {
       "title": "List Saint projects",
       "readOnlyHint": true,

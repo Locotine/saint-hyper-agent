@@ -399,32 +399,64 @@ async fn a_subagent_works_in_a_thread_of_its_own() {
             "thinking": "Which file?", "content": "I will read it.",
             "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "cat a" } }] }),
     ]);
-    let second = lines(&[
-        json!({ "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
-            "content": "Created At: x\nCompleted At: y\nno such file" }),
+    // It waits for a command in the background, which wakes it.
+    let waits = lines(&[
+        json!({ "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "RUNNING",
+            "content": "Created At: x\nTool is running as a background task with task id: bb/task-2\nTask Description: cat a" }),
         json!({ "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-            "tool_calls": [{ "name": "send_message", "args": { "Message": "It is gone.", "Recipient": "aa" } }] }),
-        json!({ "step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Message sent" }),
+            "content": "Waiting for it." }),
+    ]);
+    let second = lines(&[
+        json!({ "step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] sender=bb/task-2 content=Task id \"bb/task-2\" finished with result:\nCommand exited with code 1.\n</SYSTEM_MESSAGE>" }),
         json!({ "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "cat b" } }] }),
+        json!({ "step_index": 6, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+            "content": "Created At: x\nCompleted At: y\nno such file" }),
+        json!({ "step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Message": "It is gone.", "Recipient": "aa" } }] }),
+        json!({ "step_index": 8, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Message sent" }),
+    ]);
+    // A step tried again after the report is no more work.
+    let third = lines(&[
+        json!({ "step_index": 9, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+            "error": "API error (attempt 1)" }),
+    ]);
+    let fourth = lines(&[
+        json!({ "step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
             "content": "Reported." }),
     ]);
     let log = format!("{brain}/bb/.system_generated/logs/transcript_full.jsonl");
     let work = steps(json!([
         start("in_progress"),
-        start("completed"),
         { "write": format!("{brain}/aa/.system_generated/subagents/bb.json"),
           "text": r#"{"conversationId":"bb","subagentDescriptor":{"role":"Reader"}}"# },
         { "write": log, "text": first, "wait": 1.2 },
         { "sessionUpdate": "tool_call", "toolCallId": "bb:call_9", "status": "in_progress",
           "kind": "execute", "title": "cat a", "rawInput": { "CommandLine": "cat a" } },
-        { "write": log, "text": second, "wait": 1.2 },
+        start("completed"),
+        { "write": log, "text": waits, "wait": 1.2 },
+        { "write": log, "text": second, "wait": 0.7 },
+        { "write": log, "text": third, "wait": 0.7 },
+        { "write": log, "text": fourth, "wait": 0.7 },
         said("Done."),
     ]));
-    let turn = run(&f, &work, json!({})).await;
+    let child = format!("subagent:{THREAD}:bb");
+    let working = async {
+        let runs = |f: &Fixture| f.state_of(&child) == "running/running";
+        f.wait("the subagent to run", runs).await;
+        // The protocol can only stop all of it, and Saint does not pretend otherwise.
+        let stop = json!({ "type": "thread.turn.interrupt", "commandId": "stop-kid",
+            "threadId": child, "createdAt": now_iso() });
+        let refused = dispatch_command(f.state.clone(), stop).await.unwrap_err();
+        assert!(refused.message.contains("cannot stop one subagent"));
+        assert!(runs(&f));
+    };
+    let (turn, ()) = tokio::join!(run(&f, &work, json!({})), working);
     assert_eq!(turn["state"], "completed", "{turn}");
+    assert_eq!(f.state_of(&child), "ready/completed");
 
     let db = f.state.db.as_ref().unwrap().lock().unwrap();
-    let child = format!("subagent:{THREAD}:bb");
     let shell = db.get_thread_shell_json(&child).unwrap().unwrap();
     assert_eq!(shell["title"], "Reader");
     let messages = db.list_thread_messages_json(&child).unwrap();
@@ -434,6 +466,7 @@ async fn a_subagent_works_in_a_thread_of_its_own() {
         [
             "Read it\nnow",
             "I will read it.",
+            "Waiting for it.",
             "It is gone.",
             "Reported."
         ]

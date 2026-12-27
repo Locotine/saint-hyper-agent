@@ -3,13 +3,9 @@
 // Layer: Web Sidebar controller hook
 // Exports: useSidebarProjectRunController
 
-import {
-  type ProjectDiscoveredScriptTarget,
-  type ProjectId,
-  type ServerLocalServerProcess,
-} from "@saint/contracts";
+import { type ProjectId, type ServerLocalServerProcess } from "@saint/contracts";
 import { localServerAddressLabel, localServerMatchesRun } from "@saint/shared/localServers";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { findDeepestWorkspaceRootMatch } from "../components/Sidebar.logic";
@@ -46,13 +42,16 @@ export function useSidebarProjectRunController(input: {
   readonly projectById: ReadonlyMap<ProjectId, Project>;
   readonly homeDir: string | null;
   readonly chatWorkspaceRoot: string | null;
+  /** Project whose context menu is open: its scripts load early, so the dialog opens filled in. */
+  readonly menuProjectId?: ProjectId | null;
 }) {
   const queryClient = useQueryClient();
   const projectRunsByProjectId = useProjectRunStore((state) => state.runsByProjectId);
   const storeUpsertProjectRun = useProjectRunStore((state) => state.upsertRun);
   const storeRemoveProjectRun = useProjectRunStore((state) => state.removeRun);
   const [dialogProjectId, setDialogProjectId] = useState<ProjectId | null>(null);
-  const [dialogCommandDraft, setDialogCommandDraft] = useState("");
+  // The command as typed, with the directory it was meant for; null follows the project's default.
+  const [edit, setEdit] = useState<{ command: string; cwd: string } | null>(null);
 
   const runnableProjects = useMemo(
     () =>
@@ -66,40 +65,34 @@ export function useSidebarProjectRunController(input: {
       ),
     [input.chatWorkspaceRoot, input.homeDir, input.projects],
   );
-  const discoveryQueries = useQueries({
-    queries: runnableProjects.map((project) =>
-      projectDiscoverScriptsQueryOptions({
-        cwd: project.cwd,
-        enabled: !project.scripts.some((script) => !script.runOnWorktreeCreate),
-      }),
-    ),
-  });
-  const discoveredTargetsByProjectId = useMemo(() => {
-    const targetsByProjectId = new Map<ProjectId, readonly ProjectDiscoveredScriptTarget[]>();
-    for (let index = 0; index < runnableProjects.length; index += 1) {
-      const project = runnableProjects[index];
-      if (!project) continue;
-      targetsByProjectId.set(project.id, discoveryQueries[index]?.data?.targets ?? []);
-    }
-    return targetsByProjectId;
-  }, [discoveryQueries, runnableProjects]);
-  const commandByProjectId = useMemo(() => {
-    const commands = new Map<ProjectId, ReturnType<typeof selectPrimaryProjectRunCommand>>();
-    for (const project of runnableProjects) {
-      commands.set(
-        project.id,
-        selectPrimaryProjectRunCommand({
-          project,
-          discoveredTargets: discoveredTargetsByProjectId.get(project.id) ?? [],
-        }),
-      );
-    }
-    return commands;
-  }, [discoveredTargetsByProjectId, runnableProjects]);
-  const commandByProjectIdRef = useRef(commandByProjectId);
-  useEffect(() => {
-    commandByProjectIdRef.current = commandByProjectId;
-  }, [commandByProjectId]);
+  // Only the project whose menu or dialog is open is scanned for package scripts.
+  const targetProjectId = dialogProjectId ?? input.menuProjectId ?? null;
+  const targetProject = targetProjectId ? input.projectById.get(targetProjectId) : undefined;
+  const discoveryEnabled =
+    targetProject !== undefined &&
+    runnableProjects.some((project) => project.id === targetProject.id) &&
+    !targetProject.scripts.some((script) => !script.runOnWorktreeCreate);
+  const discovery = useQuery(
+    projectDiscoverScriptsQueryOptions({
+      cwd: targetProject?.cwd ?? null,
+      enabled: discoveryEnabled,
+    }),
+  );
+  const runCommand = targetProject
+    ? selectPrimaryProjectRunCommand({
+        project: targetProject,
+        // Placeholder data may still be the previous project's.
+        discoveredTargets: discovery.isPlaceholderData ? [] : (discovery.data?.targets ?? []),
+      })
+    : null;
+  const dialogCommandDraft = edit?.command ?? runCommand?.command ?? "";
+  const commandCwd = edit?.cwd ?? runCommand?.cwd ?? targetProject?.cwd ?? null;
+  const setDialogCommandDraft = useCallback(
+    (command: string) => {
+      if (commandCwd !== null) setEdit({ command, cwd: commandCwd });
+    },
+    [commandCwd],
+  );
 
   const hasActiveProjectRun = useMemo(
     () => Object.keys(projectRunsByProjectId).length > 0,
@@ -140,14 +133,12 @@ export function useSidebarProjectRunController(input: {
   }, [serverByProjectId]);
 
   const startProjectRun = useCallback(
-    async (projectId: ProjectId, commandOverride?: string) => {
+    async (projectId: ProjectId, command: string, cwd: string) => {
       const api = readLocalNativeApi();
       const project = input.projectById.get(projectId);
-      const runCommand = commandByProjectIdRef.current.get(projectId);
-      if (!api || !project || !runCommand || projectRunsByProjectId[projectId]) {
+      if (!api || !project || projectRunsByProjectId[projectId]) {
         return;
       }
-      const command = commandOverride?.trim() || runCommand.command;
       const env = projectScriptRuntimeEnv({
         project: { cwd: project.cwd },
         worktreePath: null,
@@ -156,7 +147,7 @@ export function useSidebarProjectRunController(input: {
       storeUpsertProjectRun({
         projectId,
         command,
-        cwd: runCommand.cwd,
+        cwd,
         pid: null,
         startedAt: new Date().toISOString(),
         status: "starting",
@@ -165,7 +156,7 @@ export function useSidebarProjectRunController(input: {
         const { server } = await api.projects.runDevServer({
           projectId,
           command,
-          cwd: runCommand.cwd,
+          cwd,
           env,
         });
         storeUpsertProjectRun(server);
@@ -255,27 +246,29 @@ export function useSidebarProjectRunController(input: {
   );
 
   const openProjectRunDialog = useCallback((projectId: ProjectId) => {
+    setEdit(null);
     setDialogProjectId(projectId);
   }, []);
   const closeProjectRunDialog = useCallback(() => {
+    // Hold the shown command while the dialog plays its exit transition.
+    setDialogCommandDraft(dialogCommandDraft);
     setDialogProjectId(null);
-  }, []);
-  useEffect(() => {
-    if (dialogProjectId === null) return;
-    const defaultCommand = commandByProjectIdRef.current.get(dialogProjectId)?.command ?? "";
-    const settle = window.setTimeout(() => {
-      setDialogCommandDraft(defaultCommand);
-    }, 0);
-    return () => window.clearTimeout(settle);
-  }, [dialogProjectId]);
+  }, [dialogCommandDraft, setDialogCommandDraft]);
   const confirmProjectRun = useCallback(() => {
-    if (!dialogProjectId) return;
+    if (!dialogProjectId || commandCwd === null) return;
     const command = dialogCommandDraft.trim();
     if (!command) return;
-    setDialogProjectId(null);
+    closeProjectRunDialog();
     void persistProjectRunCommand(dialogProjectId, command);
-    void startProjectRun(dialogProjectId, command);
-  }, [dialogCommandDraft, dialogProjectId, persistProjectRunCommand, startProjectRun]);
+    void startProjectRun(dialogProjectId, command, commandCwd);
+  }, [
+    closeProjectRunDialog,
+    commandCwd,
+    dialogCommandDraft,
+    dialogProjectId,
+    persistProjectRunCommand,
+    startProjectRun,
+  ]);
 
   return {
     projectRunsByProjectId,
@@ -290,6 +283,9 @@ export function useSidebarProjectRunController(input: {
     projectRunDialogCommandDraft: dialogCommandDraft,
     setProjectRunDialogCommandDraft: setDialogCommandDraft,
     projectRunDialogCommandIsValid: dialogCommandDraft.trim().length > 0,
+    /** The default command is still being looked up, so an empty field is not an error yet. */
+    projectRunDialogCommandIsPending:
+      edit === null && discoveryEnabled && discovery.isPlaceholderData,
     openProjectRunDialog,
     closeProjectRunDialog,
     handleConfirmProjectRun: confirmProjectRun,

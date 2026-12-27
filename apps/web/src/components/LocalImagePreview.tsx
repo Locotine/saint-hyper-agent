@@ -16,6 +16,7 @@ import { hostConnections } from "~/hosts/hostConnectionRegistry";
 import { useHostId } from "~/hosts/hostScope";
 
 import { downloadUrlAsBlob } from "~/lib/browserDownload";
+import { recallImageSize, rememberImageSize, type ImageSize } from "~/lib/imageSizeMemory";
 import { DownloadIcon, Loader2Icon, ServerIcon, TriangleAlertIcon } from "~/lib/icons";
 import { buildLocalImageUrlOrNull, localImageFileName } from "~/lib/localImageUrls";
 import { cn } from "~/lib/utils";
@@ -45,6 +46,8 @@ export interface LocalImagePreviewState {
       hints the browser to download instead of navigating. */
   downloadName: string;
   status: LocalImagePreviewStatus;
+  /** Set before the image loads when this session has already loaded it. */
+  knownSize: ImageSize | null;
   imgProps: LocalImagePreviewImgProps;
 }
 
@@ -79,6 +82,8 @@ export function useLocalImagePreview(input: {
   const previewUrl = rawPreviewUrl ?? "";
   const downloadUrl = rawDownloadUrl ?? "";
   const fileName = localImageFileName(src);
+  // Without the grant: it changes per visit, the picture does not.
+  const sizeKey = JSON.stringify([hostId, src, cwd ?? null, input.cacheKey ?? null]);
   const isOfflineRemote = hostId !== LOCAL_HOST_ID && hostExplicitUrl === null;
   const initialStatus: LocalImagePreviewStatus = previewUrl
     ? "loading"
@@ -114,7 +119,8 @@ export function useLocalImagePreview(input: {
     loading: "lazy",
     decoding: "async",
     draggable: false,
-    onLoad: () => {
+    onLoad: (event) => {
+      rememberImageSize(sizeKey, event.currentTarget);
       settleLoad("ready");
       input.onPreviewReady?.();
     },
@@ -130,6 +136,7 @@ export function useLocalImagePreview(input: {
     fileName,
     downloadName: fileName || "",
     status: load.status,
+    knownSize: recallImageSize(sizeKey),
     imgProps,
   };
 }

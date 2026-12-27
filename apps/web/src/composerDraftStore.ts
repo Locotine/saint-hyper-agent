@@ -203,6 +203,7 @@ export function finalizePromotedDraftThreads(
   serverThreadIds: ReadonlySet<ThreadId>,
 ): void {
   const store = useComposerDraftStore.getState();
+  if (Object.keys(store.draftThreadsByThreadId).length === 0) return;
   for (const threadId of serverThreadIds) {
     store.finalizePromotedDraftThread(scopeThread(hostId, threadId));
   }

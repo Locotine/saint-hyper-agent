@@ -73,6 +73,7 @@ async fn run(
     model: &str,
     prompt: &str,
     backend: Backend<'_>,
+    cost: &mut Option<f64>,
 ) -> Result<Value, RpcError> {
     let scratch = Scratch::create("generation").map_err(io)?;
     let work = scratch.0.join("work");
@@ -234,6 +235,7 @@ async fn run(
         if result["is_error"] == true || !result["structured_output"].is_object() {
             return Err(invalid());
         }
+        *cost = result["total_cost_usd"].as_f64();
         return Ok(result["structured_output"].take());
     }
     Ok(result)
@@ -441,6 +443,17 @@ pub(super) async fn write(
     field: &str,
     prompt: &str,
 ) -> Result<Value, RpcError> {
+    write_priced(state, payload, field, prompt, &mut None).await
+}
+
+/// Like [`write`], and puts what the answer cost in `cost` when the provider says it.
+pub(super) async fn write_priced(
+    state: &AppState,
+    payload: &Value,
+    field: &str,
+    prompt: &str,
+    cost: &mut Option<f64>,
+) -> Result<Value, RpcError> {
     let settings = load_settings(state);
     let explicit = payload["textGenerationModel"].as_str();
     let selection = payload
@@ -471,7 +484,9 @@ pub(super) async fn write(
         })
         .ok_or_else(|| RpcError::new("Missing text generation model."))?;
     if provider == "opencode" {
-        let answer = opencode(state, &settings, instance, model, selection, field, prompt).await?;
+        let asked = opencode(state, &settings, instance, model, selection, field, prompt);
+        let (answer, spent) = asked.await?;
+        *cost = spent;
         return validate(field, answer);
     }
     if provider == "antigravity" {
@@ -532,7 +547,7 @@ pub(super) async fn write(
             lookup: &lookup,
         }
     };
-    validate(field, run(&bin, &home, model, prompt, backend).await?)
+    validate(field, run(&bin, &home, model, prompt, backend, cost).await?)
 }
 
 /// Asks a model of OpenCode, in an empty folder and without tools.
@@ -544,7 +559,7 @@ async fn opencode(
     selection: &Value,
     field: &str,
     prompt: &str,
-) -> Result<Value, RpcError> {
+) -> Result<(Value, Option<f64>), RpcError> {
     use super::orchestration::opencode::{ask, Account, Question};
     let is_off = |config: &Value| config["enabled"] == false;
     let profile = &settings["providerInstances"][instance];
@@ -565,7 +580,8 @@ async fn opencode(
     };
     let folder = scratch.0.to_string_lossy();
     let answer = ask(state, &account, &folder, &question).await;
-    json_object(&answer.map_err(RpcError::new)?).ok_or_else(invalid)
+    let (answer, cost) = answer.map_err(RpcError::new)?;
+    Ok((json_object(&answer).ok_or_else(invalid)?, cost))
 }
 
 /// Asks a model of Antigravity in an empty folder. It keeps the user's sign-in, so it runs with
@@ -693,11 +709,11 @@ echo {"recap":"fixture"} > "%~2"
 "#,
         )
         .unwrap();
-        let value = run(&bin, &home.0, "fixture", "hello\n", Backend::Codex { field: "summary", lookup: &|_| None })
+        let value = run(&bin, &home.0, "fixture", "hello\n", Backend::Codex { field: "summary", lookup: &|_| None }, &mut None)
             .await
             .unwrap();
         assert_eq!(value, json!({"recap":"fixture"}));
-        assert!(run(&bin, &home.0, "fixture", "wrong\n", Backend::Codex { field: "summary", lookup: &|_| None })
+        assert!(run(&bin, &home.0, "fixture", "wrong\n", Backend::Codex { field: "summary", lookup: &|_| None }, &mut None)
             .await
             .is_err());
         std::fs::write(&bin, r#"@echo off
@@ -715,12 +731,12 @@ if "%request%"=="hello" (echo {"structured_output":{"recap":"fixture"}}) else (e
             environment: Vec::new(),
         };
         assert_eq!(
-            run(&bin, &home.0, "fixture", "hello\n", claude())
+            run(&bin, &home.0, "fixture", "hello\n", claude(), &mut None)
                 .await
                 .unwrap(),
             value
         );
-        assert!(run(&bin, &home.0, "fixture", "wrong\n", claude())
+        assert!(run(&bin, &home.0, "fixture", "wrong\n", claude(), &mut None)
             .await
             .is_err());
     }
@@ -746,7 +762,7 @@ echo '{"recap":"fixture"}' > "$2"
         std::fs::write(home.0.join("config.toml"), "notify = ['untrusted']").unwrap();
         let generate = || async {
             let backend = Backend::Codex { field: "summary", lookup: &|_| None };
-            run(&bin, &home.0, "fixture", "hello", backend).await
+            run(&bin, &home.0, "fixture", "hello", backend, &mut None).await
         };
         let missing = generate().await.unwrap_err().message;
         assert!(missing.contains("login required"), "{missing}");
@@ -796,7 +812,7 @@ echo '{"recap":"fixture"}' > "$2"
         let bin = PathBuf::from(std::env::var_os("CODEX_BIN").expect("CODEX_BIN"));
         let lookup = |name: &str| (name == "FAKE_KEY").then(|| "k".to_string());
         let backend = Backend::Codex { field: "summary", lookup: &lookup };
-        let done = run(&bin, &home.0, "fixture-model", "hello", backend).await;
+        let done = run(&bin, &home.0, "fixture-model", "hello", backend, &mut None).await;
         assert_eq!(done.unwrap(), json!({ "recap": "real" }));
         let tools = requests.recv().await.unwrap()["tools"].clone();
         let names = tools.as_array().into_iter().flatten().map(|tool| {

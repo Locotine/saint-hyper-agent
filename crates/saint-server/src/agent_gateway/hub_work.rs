@@ -12,6 +12,7 @@ use super::automation_tools::{db_read, hub_role, require_thread_shell, HubRole};
 use super::creation_input::{decode_hub_work_progress, stable_gateway_digest};
 use super::inline_visual_spec::Js;
 use super::tool_input::read_string;
+use super::hub_quota;
 use super::{load_tools, GatewayCaller, GatewayTool, ToolFailure, ToolGroup};
 use crate::AppState;
 use saint_sqlite::repo_hub_work::HubWorkError;
@@ -1087,9 +1088,10 @@ fn save_unless_conflict(
 }
 
 /// TypeScript `reconcile`: queue reasons, then each mapped item's worker lifecycle.
-async fn reconcile(state: &AppState, project_id: &str) -> Result<(), ToolFailure> {
+async fn reconcile(state: &Arc<AppState>, project_id: &str) -> Result<(), ToolFailure> {
     let config = require_config(state, project_id)?;
     let records = db_read(state, |db| db.list_hub_work(project_id))?;
+    let held = hub_quota::held(state, &config, &records);
     for record in records.iter().filter(|r| r["state"] == "queued") {
         let target = record["targetProjectId"].as_str().unwrap_or_default();
         let queue_reason = if !config.enabled
@@ -1099,6 +1101,8 @@ async fn reconcile(state: &AppState, project_id: &str) -> Result<(), ToolFailure
             "Resume this hub before starting work"
         } else if target != project_id && !config.linked_project_ids.iter().any(|id| id == target) {
             "Link this repository before starting"
+        } else if let Some(reason) = record["id"].as_str().and_then(|id| held.get(id)) {
+            reason.as_str()
         } else {
             "Waiting for an available worker slot"
         };
@@ -1352,9 +1356,15 @@ async fn process_project_queue(state: &Arc<AppState>, project_id: &str) -> Resul
         start(state, record).await?;
     }
     loop {
-        require_config(state, project_id)?;
+        let config = require_config(state, project_id)?;
+        // Starting an item takes a while, and new ones may have come in meanwhile.
+        let queued = db_read(state, |db| db.list_hub_work(project_id))?;
+        let held: Vec<String> = hub_quota::held(state, &config, &queued).into_keys().collect();
         let now = crate::rpc::features::now_iso();
-        let Some(claimed) = db_read(state, |db| db.claim_next_hub_work(project_id, &now))? else {
+        let Some(claimed) = db_read(state, |db| {
+            db.claim_next_hub_work(project_id, &now, &held)
+        })?
+        else {
             break;
         };
         notify(state, &claimed);
@@ -1395,14 +1405,7 @@ pub(super) mod tests {
     use super::*;
     use crate::agent_gateway::flow_tools::tests::{body_of, call_as, running, text_of};
 
-    /// A Hub `hub` whose coordinator is `coord`, with one item `w-1` worked by `worker`.
-    pub(in crate::agent_gateway) fn hub_with_item(state: &AppState) {
-        let db = state.db.as_ref().unwrap().lock().unwrap();
-        let now = crate::rpc::features::now_iso();
-        db.upsert_project(
-            "hub", "group", "Hub", "/tmp/hub", None, "[]", false, None, &now, &now,
-        )
-        .unwrap();
+    fn save_hub_config(db: &saint_sqlite::SqliteStore, limits: &Value) {
         db.upsert_project_agent_config_full(
             &saint_sqlite::repo_project_agent::ProjectAgentConfigFullParams {
                 project_id: "hub".into(),
@@ -1412,8 +1415,7 @@ pub(super) mod tests {
                     .into(),
                 coordinator_provider_options_json: None,
                 worker_routing_json: None,
-                limits_json: saint_sqlite::repo_project_agent::default_project_agent_limits_json()
-                    .to_string(),
+                limits_json: limits.to_string(),
                 capture_enabled: false,
                 enabled: true,
                 automation_id: None,
@@ -1430,6 +1432,20 @@ pub(super) mod tests {
         )
         .unwrap()
         .unwrap();
+    }
+
+    /// A Hub `hub` whose coordinator is `coord`, with one item `w-1` worked by `worker`.
+    pub(in crate::agent_gateway) fn hub_with_item(state: &AppState) {
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        let now = crate::rpc::features::now_iso();
+        db.upsert_project(
+            "hub", "group", "Hub", "/tmp/hub", None, "[]", false, None, &now, &now,
+        )
+        .unwrap();
+        save_hub_config(
+            &db,
+            &saint_sqlite::repo_project_agent::default_project_agent_limits_json(),
+        );
         let record = json!({
             "id": "w-1", "projectId": "hub", "targetProjectId": "hub", "requestId": "r",
             "scopeKey": "s", "fingerprint": "f", "taskIndex": 0, "taskKey": "docs",
@@ -1449,6 +1465,62 @@ pub(super) mod tests {
             records: vec![record],
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_work_waits_while_its_account_is_nearly_out_of_quota() {
+        let (state, _tmp) = crate::rpc::features::tests::test_state();
+        hub_with_item(&state);
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let mut item = db.list_hub_work("hub").unwrap().remove(0);
+            item["creationSpec"]["target"] = json!({ "provider": "codex", "model": "gpt-5.4" });
+            item["revision"] = json!(1);
+            db.save_hub_work(&item, 0).unwrap();
+        }
+        let set_limit = |percent: Value| {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let mut limits = saint_sqlite::repo_project_agent::default_project_agent_limits_json();
+            limits["pauseAtUsagePercent"] = percent;
+            save_hub_config(&db, &limits);
+        };
+        let used = |percent: f64| {
+            let limits = json!([{ "window": "5h", "usedPercent": percent }]);
+            let snapshot = json!({ "instanceId": "codex", "limits": limits });
+            state.hub_quota.set("codex", vec![snapshot]);
+        };
+        let item = || db_read(&state, |db| db.list_hub_work("hub")).unwrap().remove(0);
+
+        used(93.0);
+        set_limit(json!(90));
+        process_project_queue(&state, "hub").await.unwrap();
+        assert_eq!(item()["state"], "queued");
+        assert_eq!(
+            item()["queueReason"],
+            "Waiting for quota: Codex 5h limit is 93% used"
+        );
+
+        // The quota opening, a higher limit or none lets it start.
+        for (limit, percent) in [(json!(95), 93.0), (Value::Null, 93.0), (json!(90), 12.0)] {
+            set_limit(json!(90));
+            used(93.0);
+            reconcile(&state, "hub").await.unwrap();
+            assert_ne!(
+                item()["queueReason"],
+                "Waiting for an available worker slot"
+            );
+            set_limit(limit);
+            used(percent);
+            reconcile(&state, "hub").await.unwrap();
+            assert_eq!(
+                item()["queueReason"],
+                "Waiting for an available worker slot"
+            );
+        }
+        let held = ["w-1".to_string()];
+        let claim = |held: &[String]| db_read(&state, |db| db.claim_next_hub_work("hub", "now", held));
+        assert!(claim(&held).unwrap().is_none());
+        assert_eq!(claim(&[]).unwrap().unwrap()["id"], "w-1");
     }
 
     #[tokio::test]
@@ -1488,7 +1560,7 @@ pub(super) mod tests {
         assert!(listed["workItems"][0].get("projectId").is_none());
 
         // The queue starts the item and a worker attaches.
-        let claimed = db_read(&state, |db| db.claim_next_hub_work("hub", "now"))
+        let claimed = db_read(&state, |db| db.claim_next_hub_work("hub", "now", &[]))
             .unwrap()
             .unwrap();
         assert_eq!(claimed["state"], "starting");

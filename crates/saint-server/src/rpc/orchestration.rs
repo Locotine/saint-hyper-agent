@@ -29,16 +29,19 @@ use crate::{
 };
 
 mod acp;
+pub(crate) use shell_output::ShellOutputs;
 pub(crate) use acp::OWN_ENV as ANTIGRAVITY_ENV;
 pub(crate) mod opencode;
 pub(crate) mod cache_review;
 mod claude_compaction;
-mod effort_router;
+pub(super) mod effort_router;
 mod first_turn_names;
 pub mod idle_compaction;
 pub mod goals;
+mod claude_hooks;
 pub(crate) mod claude_inspect;
 pub(crate) mod claude_live;
+pub(crate) mod claude_login;
 mod claude_requests;
 #[cfg(all(test, unix))]
 mod codex_requests_tests;
@@ -51,9 +54,11 @@ mod checkpoint_revert;
 pub mod startup_recovery;
 pub mod thread_snooze;
 mod turn_diff;
+mod unanswered;
 pub(crate) mod turn_tasks;
 mod user_requests;
 pub mod sidechat;
+mod shell_output;
 mod subagent_effort;
 mod thread_archive;
 pub(crate) mod thread_metadata;
@@ -701,7 +706,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing spaceId."))?;
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().soft_delete_space(space_id, &now);
+                db.lock().unwrap().soft_delete_space(space_id, &now).map_err(db_error)?;
             }
             let seq = emit_domain_event(
                 &state,
@@ -739,7 +744,7 @@ pub(crate) async fn dispatch_command_scoped(
                 })
                 .unwrap_or_default();
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().reorder_spaces(&ordered, &now);
+                db.lock().unwrap().reorder_spaces(&ordered, &now).map_err(db_error)?;
             }
             let seq = emit_domain_event(
                 &state,
@@ -780,10 +785,10 @@ pub(crate) async fn dispatch_command_scoped(
                 })
                 .unwrap_or_default();
             if let Some(db) = &state.db {
-                let _ = db
-                    .lock()
+                db.lock()
                     .unwrap()
-                    .assign_projects_to_space(space_id, &project_ids, &now);
+                    .assign_projects_to_space(space_id, &project_ids, &now)
+                    .map_err(db_error)?;
             }
             let mut last_seq = 0;
             for pid in &project_ids {
@@ -843,12 +848,16 @@ pub(crate) async fn dispatch_command_scoped(
             } else {
                 let p = Path::new(raw_root);
                 if !p.exists() && create_if_missing {
-                    let _ = std::fs::create_dir_all(p);
+                    std::fs::create_dir_all(p).map_err(|error| {
+                        RpcError::new(format!("Failed to create workspace directory: {error}"))
+                    })?;
                 }
                 let chats = &state.config.chat_workspace_root;
                 if kind == "chat" && create_if_missing && p != chats && p.starts_with(chats) {
                     for folder in ["work", "outputs"] {
-                        let _ = std::fs::create_dir_all(p.join(folder));
+                        std::fs::create_dir_all(p.join(folder)).map_err(|error| {
+                            RpcError::new(format!("Failed to create workspace directory: {error}"))
+                        })?;
                     }
                 }
                 let studio = &state.config.studio_workspace_root;
@@ -1030,7 +1039,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing projectId."))?;
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().soft_delete_project(project_id);
+                db.lock().unwrap().soft_delete_project(project_id).map_err(db_error)?;
             }
             let seq = emit_domain_event(
                 &state,
@@ -1073,10 +1082,10 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .unwrap_or("full-access");
             if let Some(db) = &state.db {
-                let _ =
-                    db.lock()
-                        .unwrap()
-                        .update_thread_runtime_mode(thread_id, runtime_mode, &now);
+                db.lock()
+                    .unwrap()
+                    .update_thread_runtime_mode(thread_id, runtime_mode, &now)
+                    .map_err(db_error)?;
             }
             let seq = emit_domain_event(
                 &state,
@@ -1109,11 +1118,8 @@ pub(crate) async fn dispatch_command_scoped(
                 let previous = db.get_thread_shell_json(thread_id).ok().flatten();
                 left_plan_mode = interaction_mode != "plan"
                     && previous.is_some_and(|thread| thread["interactionMode"] == "plan");
-                let _ = db.update_thread_interaction_mode(
-                    thread_id,
-                    interaction_mode,
-                    &now,
-                );
+                db.update_thread_interaction_mode(thread_id, interaction_mode, &now)
+                    .map_err(db_error)?;
             }
             let seq = emit_domain_event(
                 &state,
@@ -1156,7 +1162,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             let pinned = cmd_type == "thread.pin";
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().set_thread_pinned(thread_id, pinned);
+                db.lock().unwrap().set_thread_pinned(thread_id, pinned).map_err(db_error)?;
             }
             let seq = emit_domain_event(
                 &state,
@@ -1181,7 +1187,7 @@ pub(crate) async fn dispatch_command_scoped(
             state.claude_processes.invalidate(thread_id);
             cancel_active_turn(&state, thread_id).await;
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().soft_delete_thread(thread_id);
+                db.lock().unwrap().soft_delete_thread(thread_id).map_err(db_error)?;
             }
             remove_inline_visuals(&state, thread_id);
             goals::prune(&state, thread_id, "");
@@ -1218,8 +1224,13 @@ pub(crate) async fn dispatch_command_scoped(
             state.computer.stop(&state, thread_id);
             state.turn_runtime.clear_queued_turns(&state, thread_id).await;
             // The end of a subagent settles its thread; the turn around it goes on.
-            let had_active = turn_tasks::stop_subagent(&state, thread_id).await
-                || cancel_active_turn(&state, thread_id).await;
+            let stopped = turn_tasks::stop_subagent(&state, thread_id).await;
+            if !stopped && turn_tasks::runs_for_its_parent(&state, thread_id) {
+                return Err(RpcError::new(
+                    "This provider cannot stop one subagent. Stop the chat that started it to end both.",
+                ));
+            }
+            let had_active = stopped || cancel_active_turn(&state, thread_id).await;
             let mut ev_payload = json!({ "threadId": thread_id, "createdAt": now });
             if let Some(tid) = turn_id {
                 ev_payload["turnId"] = json!(tid);
@@ -1319,9 +1330,21 @@ pub(crate) async fn dispatch_command_scoped(
                 .resolve_pending_approval(&state, thread_id, request_id, decision, command_id)
                 .await;
             if !resolved {
-                return Err(RpcError::new(
-                    "Request is no longer pending or could not be delivered.",
-                ));
+                let answered = state.db.as_ref().is_some_and(|db| {
+                    let db = db.lock().unwrap();
+                    db.interaction_is_settled(thread_id, "approval", request_id)
+                        .unwrap_or(false)
+                });
+                // The app refreshes the chat when it reads "was already answered."
+                // (`APPROVAL_ALREADY_ANSWERED_INVARIANT_MARKER` in packages/shared).
+                return Err(if answered {
+                    RpcError::with_code(
+                        format!("Orchestration command invariant failed ({cmd_type}): Approval request '{request_id}' on thread '{thread_id}' was already answered."),
+                        "ORCHESTRATION_COMMAND_REJECTED",
+                    )
+                } else {
+                    RpcError::new("Request is no longer pending or could not be delivered.")
+                });
             }
             let seq = emit_domain_event(
                 &state,
@@ -1423,6 +1446,15 @@ pub(crate) async fn dispatch_command_scoped(
                     "ORCHESTRATION_COMMAND_REJECTED",
                 ));
             }
+            // Without its folder the provider would start in the server's own.
+            crate::managed_worktrees::restore_for_thread(&state, thread_id)
+                .await
+                .map_err(|err| {
+                    RpcError::with_code(
+                        format!("Orchestration command invariant failed ({cmd_type}): This chat's worktree was removed and could not be restored: {err}"),
+                        "ORCHESTRATION_COMMAND_REJECTED",
+                    )
+                })?;
             let additional_directories = thread_folders(&state, thread_id)?;
 
             if let Some(ms) = payload.get("modelSelection") {
@@ -1506,7 +1538,7 @@ pub(crate) async fn dispatch_command_scoped(
                 }
                 let (removed_msg_ids, removed_turn_ids) = if let Some(db_mutex) = &state.db {
                     let db = db_mutex.lock().unwrap();
-                    let msgs = db.list_thread_messages_json(thread_id).unwrap_or_default();
+                    let msgs = db.list_thread_messages_json(thread_id).map_err(db_error)?;
                     let target_idx = msgs
                         .iter()
                         .position(|m| m["id"].as_str() == Some(target_msg_id) && m["role"].as_str() == Some("user"))
@@ -1526,10 +1558,10 @@ pub(crate) async fn dispatch_command_scoped(
                         ));
                     }
                     let (r_msgs, r_turns_vec) = db.messages_and_turns(thread_id, &msgs[target_idx..]);
-                    let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
-                    let _ = db.delete_thread_turns_by_ids(thread_id, &r_turns_vec);
-                    let _ = db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec);
-                    let _ = db.clear_provider_session_runtime(thread_id);
+                    db.delete_thread_messages_by_ids(thread_id, &r_msgs).map_err(db_error)?;
+                    db.delete_thread_turns_by_ids(thread_id, &r_turns_vec).map_err(db_error)?;
+                    db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec).map_err(db_error)?;
+                    db.clear_provider_session_runtime(thread_id).map_err(db_error)?;
                     (r_msgs, r_turns_vec)
                 } else {
                     (Vec::new(), Vec::new())
@@ -1653,91 +1685,13 @@ pub(crate) async fn dispatch_command_scoped(
                     &effective_interaction_mode,
                     effective_cwd.as_deref(),
                 );
-            let mut image_attachments: Vec<(PathBuf, String)> = Vec::new();
-            let mut file_attachment_lines: Vec<String> = Vec::new();
-            let mut all_attachment_paths: Vec<PathBuf> = Vec::new();
-            let mut managed_claim_ids: Vec<String> = Vec::new();
-            if !attachments.is_empty() {
-                for att in &attachments {
-                    if att.get("type").and_then(Value::as_str) == Some("assistant-selection") {
-                        continue;
-                    }
-                    if let Some(id) = att.get("id").and_then(Value::as_str) {
-                        let name = att
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("attachment");
-                        let Some(p) = find_attachment_path(&state.config.attachments_dir, id)
-                        else {
-                            return Err(RpcError::with_code(
-                                format!("Attachment '{name}' ({id}) could not be found on disk."),
-                                "ATTACHMENT_NOT_FOUND",
-                            ));
-                        };
-                        if id.starts_with("att_v2_") {
-                            managed_claim_ids.push(id.to_string());
-                        }
-                        let mime = att
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| {
-                                mime_guess::from_path(&p)
-                                    .first_or_octet_stream()
-                                    .to_string()
-                            });
-                        let is_image = att.get("type").and_then(Value::as_str) == Some("image")
-                            || mime.starts_with("image/");
-                        all_attachment_paths.push(p.clone());
-                        if is_image {
-                            image_attachments.push((p.clone(), mime.clone()));
-                        } else {
-                            let size_bytes = att
-                                .get("sizeBytes")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_else(|| {
-                                    std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
-                                });
-                            file_attachment_lines.push(format!(
-                                "- name={} mime={} bytes={} path={}",
-                                serde_json::to_string(name)
-                                    .unwrap_or_else(|_| format!("\"{name}\"")),
-                                mime,
-                                size_bytes,
-                                p.display()
-                            ));
-                        }
-                    }
-                }
-                let supports_native_images = matches!(
-                    provider.as_str(),
-                    "claudeAgent"
-                        | "codex"
-                        | "antigravity"
-                        | "opencode"
-                );
-                if !supports_native_images {
-                    for (p, mime) in &image_attachments {
-                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("image");
-                        let size_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                        file_attachment_lines.push(format!(
-                            "- name={} mime={} bytes={} path={}",
-                            serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\"")),
-                            mime,
-                            size_bytes,
-                            p.display()
-                        ));
-                    }
-                }
-                if !file_attachment_lines.is_empty() {
-                    if !base_prompt.is_empty() {
-                        base_prompt.push_str("\n\n");
-                    }
-                    base_prompt.push_str("<attached_files>\n");
-                    base_prompt.push_str(&file_attachment_lines.join("\n"));
-                    base_prompt.push_str("\n</attached_files>");
-                }
-            }
+            let AttachmentInputs {
+                images: image_attachments,
+                paths: all_attachment_paths,
+                managed_ids: managed_claim_ids,
+                file_lines,
+            } = AttachmentInputs::read(&state.config.attachments_dir, &attachments)?;
+            append_attached_files(&mut base_prompt, &file_lines);
 
             // If this is the first turn on a forked/handed-off thread (no provider session cursor yet),
             // prepend prior transcript bootstrap context so the new provider knows the conversation so far.
@@ -1801,11 +1755,13 @@ pub(crate) async fn dispatch_command_scoped(
 
             // Claim managed attachment blobs atomically on turn submission.
             if !managed_claim_ids.is_empty() {
-                if let Some(db_mutex) = &state.db {
-                    if let Ok(db) = db_mutex.lock() {
-                        let cid = command_id.unwrap_or(&turn_id);
-                        let _ = db.claim_managed_attachments(&managed_claim_ids, cid, &message_id);
-                    }
+                if let Some(db) = &state.db {
+                    let cid = command_id.unwrap_or(&turn_id);
+                    // An unclaimed file is deleted later, under the message that shows it.
+                    db.lock()
+                        .unwrap()
+                        .claim_managed_attachments(&managed_claim_ids, cid, &message_id)
+                        .map_err(db_error)?;
                 }
             }
 
@@ -1842,7 +1798,7 @@ pub(crate) async fn dispatch_command_scoped(
             if steer_attempt == Some(crate::provider_runtime::SteerAttempt::Delivered) {
                 if let Some(db_mutex) = &state.db {
                     let db = db_mutex.lock().unwrap();
-                    let _ = db.upsert_thread_message_full(
+                    let saved = db.upsert_thread_message_full(
                         thread_id,
                         &message_id,
                         None,
@@ -1858,6 +1814,8 @@ pub(crate) async fn dispatch_command_scoped(
                         &now,
                         &now,
                     );
+                    // The agent has it already, so an error would make the user send it twice.
+                    warn_unsaved("steered message", saved);
                 }
                 let seq = emit_domain_event(
                     &state,
@@ -1902,7 +1860,7 @@ pub(crate) async fn dispatch_command_scoped(
                         (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
                     let mn_json =
                         (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
-                    let _ = db.upsert_thread_message_full(
+                    db.upsert_thread_message_full(
                         thread_id,
                         &message_id,
                         None,
@@ -1917,7 +1875,8 @@ pub(crate) async fn dispatch_command_scoped(
                         dispatch_origin,
                         &now,
                         &now,
-                    );
+                    )
+                    .map_err(db_error)?;
                 }
                 let msg_payload = json!({
                     "threadId": thread_id,
@@ -2051,7 +2010,7 @@ pub(crate) async fn dispatch_command_scoped(
                     (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
                 let mn_json =
                     (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
-                let _ = db.upsert_thread_message_full(
+                if let Err(error) = db.upsert_thread_message_full(
                     thread_id,
                     &message_id,
                     None,
@@ -2066,15 +2025,22 @@ pub(crate) async fn dispatch_command_scoped(
                     dispatch_origin,
                     &now,
                     &now,
+                ) {
+                    // No turn starts for a message that is not there after a restart.
+                    state.turn_runtime.release(thread_id, &turn_id);
+                    return Err(db_error(error));
+                }
+                warn_unsaved(
+                    "queue state",
+                    db.promote_waiting_message(thread_id, &message_id),
                 );
-                let _ = db.promote_waiting_message(thread_id, &message_id);
-                let _ = db.update_thread_last_message_at(
-                    thread_id,
-                    &now,
-                    dispatch_origin.is_none() || dispatch_origin == Some("user"),
+                let by_user = dispatch_origin.is_none() || dispatch_origin == Some("user");
+                warn_unsaved(
+                    "last message time",
+                    db.update_thread_last_message_at(thread_id, &now, by_user),
                 );
                 if review.is_none() {
-                    let _ = db.upsert_projection_turn(
+                    let saved = db.upsert_projection_turn(
                         thread_id,
                         &turn_id,
                         Some(&message_id),
@@ -2088,8 +2054,12 @@ pub(crate) async fn dispatch_command_scoped(
                         None,
                         "[]",
                     );
+                    warn_unsaved("turn", saved);
                     save_source_plan(&db, thread_id, &turn_id, source_proposed_plan.as_ref());
-                    let _ = db.update_thread_latest_turn(thread_id, Some(&turn_id), &now);
+                    warn_unsaved(
+                        "latest turn",
+                        db.update_thread_latest_turn(thread_id, Some(&turn_id), &now),
+                    );
                     (session_status, session_turn_id) = turn_start_session(
                         Some(&db),
                         thread_id,
@@ -2100,7 +2070,7 @@ pub(crate) async fn dispatch_command_scoped(
                 } else {
                     (session_status, session_turn_id) = ("ready", None);
                 }
-                let _ = db.upsert_thread_session(
+                let saved = db.upsert_thread_session(
                     thread_id,
                     session_status,
                     Some(&provider),
@@ -2110,6 +2080,7 @@ pub(crate) async fn dispatch_command_scoped(
                     None,
                     &now,
                 );
+                warn_unsaved("session", saved);
             }
 
             // 2. Emit 100% schema-valid `thread.message-sent`, `thread.turn-start-requested`, and `thread.session-set`.
@@ -2296,15 +2267,15 @@ pub(crate) async fn dispatch_command_scoped(
             let num_turns = payload.get("numTurns").and_then(Value::as_u64).unwrap_or(1);
             let (removed_msg_ids, removed_turn_ids) = if let Some(db_mutex) = &state.db {
                 let db = db_mutex.lock().unwrap();
-                let msgs = db.list_thread_messages_json(thread_id).unwrap_or_default();
+                let msgs = db.list_thread_messages_json(thread_id).map_err(db_error)?;
                 if let Some(target_idx) = msgs.iter().position(|m| {
                     m["id"].as_str() == Some(message_id) && m["role"].as_str() == Some("user")
                 }) {
                     let (r_msgs, r_turns_vec) = db.messages_and_turns(thread_id, &msgs[target_idx..]);
-                    let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
-                    let _ = db.delete_thread_turns_by_ids(thread_id, &r_turns_vec);
-                    let _ = db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec);
-                    let _ = db.clear_provider_session_runtime(thread_id);
+                    db.delete_thread_messages_by_ids(thread_id, &r_msgs).map_err(db_error)?;
+                    db.delete_thread_turns_by_ids(thread_id, &r_turns_vec).map_err(db_error)?;
+                    db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec).map_err(db_error)?;
+                    db.clear_provider_session_runtime(thread_id).map_err(db_error)?;
                     (r_msgs, r_turns_vec)
                 } else {
                     (Vec::new(), Vec::new())
@@ -2491,7 +2462,7 @@ pub(super) fn apply_thread_create(
             &now,
         )
         .map_err(|e| RpcError::new(e.to_string()))?;
-        let _ = db.update_thread_lineage(
+        db.update_thread_lineage(
             &thread_id,
             is_pinned,
             parent_thread_id,
@@ -2502,8 +2473,9 @@ pub(super) fn apply_thread_create(
             source_thread_id,
             source_turn_id,
             &now,
-        );
-        let _ = db.update_thread_subagent_fields(
+        )
+        .map_err(db_error)?;
+        db.update_thread_subagent_fields(
             &thread_id,
             subagent_agent_id,
             subagent_nickname,
@@ -2511,7 +2483,8 @@ pub(super) fn apply_thread_create(
             gateway_operation_id,
             gateway_operation_index,
             &now,
-        );
+        )
+        .map_err(db_error)?;
         db.update_thread_meta_patch(
             &thread_id,
             None,
@@ -2583,7 +2556,7 @@ pub(super) fn apply_thread_create(
                     .and_then(Value::as_str)
                     .unwrap_or(created);
                 let att_json = m.get("attachments").map(Value::to_string);
-                let _ = db.upsert_thread_message_full(
+                db.upsert_thread_message_full(
                     &thread_id,
                     &mid,
                     None,
@@ -2598,7 +2571,8 @@ pub(super) fn apply_thread_create(
                     m.get("dispatchOrigin").and_then(Value::as_str),
                     created,
                     updated,
-                );
+                )
+                .map_err(db_error)?;
                 imported_events_payload.push(json!({
                     "id": mid,
                     "role": role,
@@ -3095,11 +3069,10 @@ fn handle_pinned_message_command(
     };
 
     if let Some(db) = &state.db {
-        let _ = db.lock().unwrap().update_thread_pinned_messages(
-            thread_id,
-            &Value::Array(pins).to_string(),
-            now,
-        );
+        db.lock()
+            .unwrap()
+            .update_thread_pinned_messages(thread_id, &Value::Array(pins).to_string(), now)
+            .map_err(db_error)?;
     }
     let seq = emit_domain_event(
         state, "thread", thread_id, event_type, command_id, ev_payload,
@@ -3199,6 +3172,18 @@ fn resolve_thread_execution_context(
     )
 }
 
+/// A command whose change was not saved fails; reporting it as done would lose it on restart.
+fn db_error(error: impl std::fmt::Display) -> RpcError {
+    RpcError::new(format!("Saint could not save the change: {error}"))
+}
+
+/// For state beside a turn that goes on anyway.
+fn warn_unsaved<T>(what: &str, saved: Result<T, saint_sqlite::SqliteStoreError>) {
+    if let Err(error) = saved {
+        tracing::warn!(%error, what, "Could not save the state of a turn");
+    }
+}
+
 /// Remembers on the turn's row which proposed plan it implements.
 fn save_source_plan(
     db: &saint_sqlite::SqliteStore,
@@ -3208,7 +3193,10 @@ fn save_source_plan(
 ) {
     let Some(source) = source else { return };
     if let (Some(thread), Some(plan)) = (source["threadId"].as_str(), source["planId"].as_str()) {
-        let _ = db.set_turn_source_plan(thread_id, turn_id, thread, plan);
+        warn_unsaved(
+            "source plan",
+            db.set_turn_source_plan(thread_id, turn_id, thread, plan),
+        );
     }
 }
 
@@ -3319,7 +3307,7 @@ fn start_turn_execution(
     );
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
-            let _ = db.upsert_projection_turn(
+            let saved = db.upsert_projection_turn(
                 thread_id,
                 &queued.turn_id,
                 Some(queued.message_id.as_str()).filter(|id| !id.is_empty()),
@@ -3333,10 +3321,17 @@ fn start_turn_execution(
                 None,
                 "[]",
             );
+            warn_unsaved("turn", saved);
             let source = queued.source_proposed_plan.as_ref();
             save_source_plan(&db, thread_id, &queued.turn_id, source);
-            let _ = db.promote_waiting_message(thread_id, &queued.message_id);
-            let _ = db.update_thread_latest_turn(thread_id, Some(&queued.turn_id), &now);
+            warn_unsaved(
+                "queue state",
+                db.promote_waiting_message(thread_id, &queued.message_id),
+            );
+            warn_unsaved(
+                "latest turn",
+                db.update_thread_latest_turn(thread_id, Some(&queued.turn_id), &now),
+            );
             (session_status, session_turn_id) = turn_start_session(
                 Some(&db),
                 thread_id,
@@ -3344,7 +3339,7 @@ fn start_turn_execution(
                 &provider_instance_id,
                 &queued.turn_id,
             );
-            let _ = db.upsert_thread_session(
+            let saved = db.upsert_thread_session(
                 thread_id,
                 session_status,
                 Some(&provider),
@@ -3354,6 +3349,7 @@ fn start_turn_execution(
                 None,
                 &now,
             );
+            warn_unsaved("session", saved);
         }
     }
 
@@ -3583,7 +3579,7 @@ fn announce_claude_turn(
     let now = now_iso();
     if let Some(db) = &req.state.db {
         if let Ok(db) = db.lock() {
-            let _ = db.upsert_thread_session(
+            let saved = db.upsert_thread_session(
                 &req.thread_id,
                 "running",
                 Some(provider),
@@ -3593,6 +3589,7 @@ fn announce_claude_turn(
                 None,
                 &now,
             );
+            warn_unsaved("session", saved);
         }
     }
     let seq = session_set("running", Some(&req.turn_id), &now);
@@ -3671,7 +3668,7 @@ fn settle_thread_session(
     let rt = runtime_mode.unwrap_or("full-access");
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
-            let _ = db.upsert_thread_session(
+            let saved = db.upsert_thread_session(
                 thread_id,
                 status,
                 provider_name,
@@ -3681,6 +3678,7 @@ fn settle_thread_session(
                 last_error,
                 &now,
             );
+            warn_unsaved("session", saved);
             if let Ok(Some(latest)) = db.get_latest_turn_json(thread_id) {
                 if latest["state"].as_str() == Some("running") {
                     if let Some(tid) = latest["turnId"].as_str() {
@@ -3689,7 +3687,7 @@ fn settle_thread_session(
                             "interrupted" | "stopped" => "interrupted",
                             _ => "completed",
                         };
-                        let _ = db.upsert_projection_turn(
+                        let saved = db.upsert_projection_turn(
                             thread_id,
                             tid,
                             None,
@@ -3703,6 +3701,7 @@ fn settle_thread_session(
                             None,
                             "[]",
                         );
+                        warn_unsaved("turn", saved);
                     }
                 }
             }
@@ -4394,6 +4393,75 @@ pub async fn handle_with_scope(
 // Real Streaming Provider Execution (Claude, Antigravity `agy`, Codex, CLIs)
 // ---------------------------------------------------------------------------
 
+/// What a turn gives its provider of a message's attachments.
+#[derive(Default)]
+struct AttachmentInputs {
+    images: Vec<(PathBuf, String)>,
+    /// How the prompt names each attached file that is not an image.
+    file_lines: Vec<String>,
+    paths: Vec<PathBuf>,
+    managed_ids: Vec<String>,
+}
+
+impl AttachmentInputs {
+    fn read(attachments_dir: &Path, attachments: &[Value]) -> Result<Self, RpcError> {
+        let mut inputs = Self::default();
+        for att in attachments {
+            if att["type"] == "assistant-selection" {
+                continue;
+            }
+            let Some(id) = att["id"].as_str() else {
+                continue;
+            };
+            let name = att["name"].as_str().unwrap_or("attachment");
+            let Some(path) = find_attachment_path(attachments_dir, id) else {
+                return Err(RpcError::with_code(
+                    format!("Attachment '{name}' ({id}) could not be found on disk."),
+                    "ATTACHMENT_NOT_FOUND",
+                ));
+            };
+            if id.starts_with("att_v2_") {
+                inputs.managed_ids.push(id.to_string());
+            }
+            let mime = att["mimeType"].as_str().map_or_else(
+                || {
+                    mime_guess::from_path(&path)
+                        .first_or_octet_stream()
+                        .to_string()
+                },
+                ToString::to_string,
+            );
+            inputs.paths.push(path.clone());
+            // Every provider takes images as they are.
+            if att["type"] == "image" || mime.starts_with("image/") {
+                inputs.images.push((path, mime));
+                continue;
+            }
+            let size_bytes = att["sizeBytes"]
+                .as_u64()
+                .unwrap_or_else(|| std::fs::metadata(&path).map_or(0, |m| m.len()));
+            inputs.file_lines.push(format!(
+                "- name={} mime={mime} bytes={size_bytes} path={}",
+                json!(name),
+                path.display()
+            ));
+        }
+        Ok(inputs)
+    }
+}
+
+fn append_attached_files(prompt: &mut String, file_lines: &[String]) {
+    if file_lines.is_empty() {
+        return;
+    }
+    if !prompt.is_empty() {
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("<attached_files>\n");
+    prompt.push_str(&file_lines.join("\n"));
+    prompt.push_str("\n</attached_files>");
+}
+
 struct LiveTurnRequest {
     state: Arc<AppState>,
     thread_id: String,
@@ -5008,6 +5076,15 @@ fn emit_claude_notice(
     if let Some(notice) = notices.on_line(line, &open) {
         emit_notice(req, notice);
     }
+    let moved = match line["subtype"].as_str() {
+        Some("task_started") => line["is_backgrounded"].as_bool(),
+        Some("task_updated") => line["patch"]["is_backgrounded"].as_bool(),
+        _ => None,
+    };
+    if let (Some(id), Some(background)) = (notices.subagent_of(line), moved) {
+        calls.set_background(id, background);
+        children.set_background(id, background);
+    }
     // Claude does not forward what a background or resumed subagent was told.
     let started = notices.subagent_of(line).filter(|_| line["subtype"] == "task_started");
     if let Some(id) = started {
@@ -5023,7 +5100,8 @@ fn emit_claude_notice(
                 subagents.record_brief(&req.state, &child, call, &brief);
             }
         }
-        subagents.revive(&req.state, id);
+        let turn_id = children.turn_of(&subagents.child_thread_id(id)).to_string();
+        subagents.begin(&req.state, id, &turn_id);
     }
     // A subagent's task reports that subagent's own usage.
     let usage = crate::token_usage::normalize_claude_token_usage(&line["usage"], None)
@@ -5035,7 +5113,7 @@ fn emit_claude_notice(
         }
     }
     if let Some((id, status)) = finished {
-        subagents.settle(&req.state, &id, status);
+        end_claude_subagent(req, subagents, children, &id, status);
         let row = calls
             .agent_finished(&id, status)
             .map(|row| (req.thread_id.clone(), row))
@@ -5046,6 +5124,25 @@ fn emit_claude_notice(
     }
 }
 
+fn end_claude_subagent(
+    req: &LiveTurnRequest,
+    subagents: &mut native_subagents::NativeSubagentMaterializer,
+    children: &mut native_subagents::ChildConversationStreams,
+    tool_use_id: &str,
+    status: &str,
+) {
+    native_subagents::end_claude_subagent(
+        &req.state,
+        subagents,
+        children,
+        tool_use_id,
+        status,
+        &emit_activity,
+        &emit_reasoning_activity,
+        &seal_segment_message,
+    );
+}
+
 /// Shows a line of Claude that is not part of its main conversation. False when that is all
 /// there is to it: a subagent's conversation, or news of a run that is over.
 fn route_claude_line(
@@ -5053,6 +5150,7 @@ fn route_claude_line(
     work: &mut claude_live::ClaudeWork<'_>,
     line: &mut Value,
 ) -> bool {
+    req.state.shell_outputs.restore(&req.thread_id, line);
     let call = line["tool_use_id"].as_str();
     let call = call.and_then(|id| work.calls.call(id).or_else(|| work.children.call(id)));
     let tool = call.map(|(tool, _)| tool.clone());
@@ -5357,6 +5455,9 @@ struct FastToolsMcpTurnConfig {
     connectors: Vec<(String, String)>,
     url: String,
     token: String,
+    /// Saint's MCP servers in Claude's format.
+    claude_servers: Option<Value>,
+    /// The same as a file, for a Claude that takes them only when it starts.
     temp_config_path: Option<PathBuf>,
     /// The session may write workspace files through Saint tools (`workspace:write`).
     writable: bool,
@@ -5423,6 +5524,7 @@ fn prepare_fast_tools_mcp_config(
     writable: bool,
     cwd: Option<&str>,
     caller: Option<crate::agent_gateway::GatewayCaller>,
+    config_file: bool,
 ) -> Option<FastToolsMcpTurnConfig> {
     let port = state.config.port;
     if port == 0 {
@@ -5447,28 +5549,26 @@ fn prepare_fast_tools_mcp_config(
     } else {
         Vec::new()
     };
-    let temp_config_path = if provider == "claudeAgent" {
-        let path =
-            std::env::temp_dir().join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
-        let mut cfg = json!({
-            "mcpServers": {
-                "saint": {
-                    "type": "http",
-                    "url": url,
-                    "headers": {
-                        "Authorization": format!("Bearer {token}")
-                    }
-                }
-            }
-        });
+    let claude_servers = (provider == "claudeAgent").then(|| {
+        let server = |url: &str| {
+            json!({ "type": "http", "url": url,
+                "headers": { "Authorization": format!("Bearer {token}") } })
+        };
+        let mut servers = json!({ "saint": server(&url) });
         for (name, endpoint) in &connectors {
-            cfg["mcpServers"][name] = json!({"type":"http","url":endpoint,
-                "headers":{"Authorization":format!("Bearer {token}")}});
+            servers[name] = server(endpoint);
         }
-        crate::keybindings::write_file_atomically(&path, cfg.to_string().as_bytes()).ok()?;
-        Some(path)
-    } else {
-        None
+        servers
+    });
+    let temp_config_path = match &claude_servers {
+        Some(servers) if config_file => {
+            let path =
+                std::env::temp_dir().join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
+            let cfg = json!({ "mcpServers": servers });
+            crate::keybindings::write_file_atomically(&path, cfg.to_string().as_bytes()).ok()?;
+            Some(path)
+        }
+        _ => None,
     };
     state.fast_tools_grants.lock().ok()?.insert(
         token.clone(),
@@ -5485,6 +5585,7 @@ fn prepare_fast_tools_mcp_config(
         connectors,
         url,
         token: token.to_string(),
+        claude_servers,
         temp_config_path,
         writable,
         computer,
@@ -5549,8 +5650,11 @@ fn build_claude_stream_json_user_line(
 const THINKING_DISPLAY_FLAG: &str = "--thinking-display";
 /// Sends what a subagent writes and thinks, not only the tools it calls.
 const SUBAGENT_TEXT_FLAG: &str = "--forward-subagent-text";
+/// The request that gives a running Claude its MCP servers. With `--mcp-config` instead, Claude
+/// starts only after every MCP server of the user has connected or timed out.
+const SET_MCP_SERVERS: &str = "mcp_set_servers";
 
-/// Flags a Claude binary rejected during this server run.
+/// Flags and requests a Claude binary rejected during this server run.
 static CLAUDE_REJECTED_FLAGS: std::sync::Mutex<Vec<(PathBuf, &str)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -5567,6 +5671,11 @@ fn remember_claude_rejected_flag(bin_path: &Path, stderr: &str) -> bool {
     let Some(flag) = unknown_claude_flag(stderr) else {
         return false;
     };
+    remember_claude_rejects(bin_path, flag)
+}
+
+/// Returns whether that is news.
+fn remember_claude_rejects(bin_path: &Path, flag: &'static str) -> bool {
     if claude_rejects(bin_path, flag) {
         return false;
     }
@@ -5959,7 +6068,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         .model_selection
         .pointer("/options/contextWindow")
         .and_then(Value::as_str)
-        .and_then(saint_providers::context_window::tokens);
+        .and_then(|selected| {
+            let model = model.as_deref().unwrap_or_default();
+            crate::agent_gateway::codex_context_window(model, selected)
+        });
     req.prompt = goals::with_goal(&req.state, &req.thread_id, req.prompt);
 
     let Some((bin_path, _default_bin)) =
@@ -6015,7 +6127,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         )
         .await;
     let mut tasks_rx = tokio::sync::mpsc::unbounded_channel().1;
-    if matches!(provider.as_str(), "codex" | "claudeAgent") {
+    if matches!(provider.as_str(), "codex" | "claudeAgent" | "opencode") {
         let runtime = &req.state.turn_runtime;
         tasks_rx = runtime.accept_tasks(&req.thread_id, &req.turn_id).await;
     }
@@ -6034,6 +6146,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
 
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
+    unanswered::carry_over(&mut req, &provider, current_resume_id.as_deref());
     let (mut claude_tasks, mut claude_cache) = if provider == "claudeAgent" {
         load_claude_state(&req.state, &req.thread_id)
     } else {
@@ -6130,6 +6243,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let mut claude_notices = crate::claude_notices::ClaudeNotices::default();
     let mut monitor_events = crate::claude_monitor::MonitorEvents::since(chrono::Utc::now());
     let mut claude_task_requests = turn_tasks::ClaudeTasks::default();
+    // The saved Claude login no longer works, whatever the CLI calls it.
+    let mut login_expired = false;
+    let mut login_retried = false;
     // What Claude wrote while Saint waited for the answer to a request.
     let mut skipped_lines = std::collections::VecDeque::new();
 
@@ -6159,6 +6275,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 turn_id: Some(req.turn_id.clone()),
                 workspace_write: writable,
             }),
+            claude_rejects(&bin_path, SET_MCP_SERVERS),
         )
         // Other clients of the account's own OpenCode server would share the credential.
         .filter(|_| !external_opencode);
@@ -6227,7 +6344,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     bin_path.clone(),
                     model.as_deref(),
                 );
-                let account = match account {
+                let mut account = match account {
                     Ok(account) => account,
                     Err(message) => {
                         stream_error = Some(message);
@@ -6235,6 +6352,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     }
                 };
                 let option = |name: &str| req.model_selection["options"][name].as_str();
+                if let (Some(model), Some(window)) = (model.as_deref(), option("contextWindow")) {
+                    let cwd = Path::new(req.cwd.as_deref().unwrap_or("/"));
+                    account.limit_window(&req.state, &instance_id, cwd, model, window).await;
+                }
                 let turn = opencode::OpenCodeTurn {
                     state: &req.state,
                     account,
@@ -6253,7 +6374,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     gateway,
                     connectors,
                 };
-                let (outcome, cost) = opencode::run_turn(&turn, &mut cancel_rx, output).await;
+                let (outcome, cost) = opencode::run_turn(&turn, &mut cancel_rx, &mut tasks_rx, output).await;
+                // The plain CLI, which may take over, stops nothing.
+                tasks_rx.close();
                 turn_accounting = cost.map(|cost| json!({ "totalCostUsd": cost }));
                 outcome
             } else {
@@ -6615,6 +6738,32 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             }
         }
 
+        // Ahead of the first message, so that its answer has Saint's tools.
+        let mut claude_registered = false;
+        if let Some(servers) = claude_session
+            .as_ref()
+            .filter(|_| !reused_claude)
+            .and_then(|session| session.mcp.as_ref())
+            .filter(|mcp| mcp.temp_config_path.is_none())
+            .and_then(|mcp| mcp.claude_servers.clone())
+        {
+            if let (Some(mut pipe), Some(lines)) = (child.stdin.take(), stdout_lines.as_mut()) {
+                claude_registered = true;
+                let _ = write_claude_line(&mut pipe, &claude_hooks::register_line(true)).await;
+                let refused =
+                    claude_live::refuses_mcp_servers(&mut pipe, lines, &mut skipped_lines, servers)
+                        .await;
+                claude_live_stdin = Some(pipe);
+                if refused && remember_claude_rejects(&bin_path, SET_MCP_SERVERS) {
+                    skipped_lines.clear();
+                    tree.kill();
+                    let _ = child.kill().await;
+                    let _ = stderr_task.await;
+                    continue;
+                }
+            }
+        }
+
         if provider == "claudeAgent" && !claude_announced {
             claude_announced = true;
             announce_claude_turn(
@@ -6633,7 +6782,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 let mut first = String::new();
                 if claude_live_stdin.is_none() {
                     claude_live_stdin = child.stdin.take();
-                    first = subagent_effort::register_line();
+                }
+                if !reused_claude && !claude_registered {
+                    let mcp = claude_session.as_ref().and_then(|session| session.mcp.as_ref());
+                    first = claude_hooks::register_line(mcp.is_some());
                 }
                 claude_unanswered.sent(&payload_str);
                 if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
@@ -6651,6 +6803,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         let mut claude_reusable = false;
         // A login or billing failure: the process keeps the credentials it started with.
         let mut claude_account_error = false;
+        let mut claude_assistant_error: Option<String> = None;
         let mut claude_requests = claude_requests::ClaudeRequests::default();
         // Claude says something nobody asked for: news of a background task.
         let mut claude_own_answer = false;
@@ -6848,7 +7001,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                 calls: &mut claude_calls,
                                                 agents: &mut claude_agents,
                                             };
-                                            if let Some(answer) = subagent_effort::answer(&req, &mut work, &val) {
+                                            if let Some(answer) = claude_hooks::answer(&req, &mut work, &val) {
                                                 if let Some(pipe) = claude_live_stdin.as_mut() {
                                                     let _ = write_claude_line(pipe, &answer).await;
                                                 }
@@ -7033,6 +7186,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                     claude_account_error |= val["error"]
                                                         .as_str()
                                                         .is_some_and(claude_live::is_account_error);
+                                                    if let Some(code) = val["error"].as_str() {
+                                                        claude_assistant_error = Some(code.to_string());
+                                                    }
                                                     if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                                                         for blk in blocks {
                                                             let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
@@ -7104,6 +7260,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                                 let Some(done) = claude_calls.finished(blk, &val["tool_use_result"]) else {
                                                                     continue;
                                                                 };
+                                                                let ended = native_subagents::claude_subagent_result(&done, blk);
+                                                                if let (Some(status), Some(id)) = (ended, blk["tool_use_id"].as_str()) {
+                                                                    end_claude_subagent(&req, &mut subagents, &mut child_streams, id, status);
+                                                                }
                                                                 if let Some(row) = done.row {
                                                                     emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
                                                                 }
@@ -7187,6 +7347,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                                     .map(ToString::to_string)
                                                             })
                                                             .unwrap_or_else(|| "Claude turn failed.".to_string());
+                                                        claude_account_error |= claude_login::is_expired(&msg);
                                                         stream_error = Some(msg);
                                                     } else if let Some(res) = val.get("result").and_then(Value::as_str) {
                                                         if !res.trim().is_empty() {
@@ -7479,6 +7640,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 emit_notice(&req, notice);
             }
         }
+        // The turn waited for these, so they do not outlive it.
+        for id in claude_calls.open_subagents() {
+            end_claude_subagent(&req, &mut subagents, &mut child_streams, &id, ended);
+        }
         for row in claude_calls.close(finished) {
             emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
         }
@@ -7528,11 +7693,28 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         }
         let _ = stderr_task.await;
         stderr_text = stderr.take();
+        login_expired = provider == "claudeAgent"
+            && !interrupted
+            && {
+                let error = stream_error.as_deref().unwrap_or(&stderr_text);
+                claude_login::is_expired(error)
+                    || claude_login::is_refused(claude_assistant_error.as_deref(), error)
+            }
+            && claude_login::uses_saved_login(&req.state.config, &settings, &instance_id);
         if woken {
             break;
         }
         if died_idle {
             continue;
+        }
+        if login_expired {
+            // Another process may have been renewing the login, so one more start can work. The
+            // conversation is intact and must not be dropped as below.
+            if failed_before_output && !login_retried {
+                login_retried = true;
+                continue;
+            }
+            break;
         }
         // Older Claude CLIs do not know every flag and name one at a time; start again without it.
         if provider == "claudeAgent"
@@ -7700,6 +7882,14 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         }
     };
 
+    let login_expired = login_expired && turn_state == "error";
+    let last_error = if login_expired {
+        turn_accounting = Some(claude_login::with_error_code(turn_accounting));
+        Some(claude_login::MESSAGE.to_string())
+    } else {
+        last_error
+    };
+
     // Only persist a newly observed session/conversation ID once the turn actually succeeded or
     // produced output so an interrupted first turn never poisons subsequent turns with a dead `--resume`.
     // OpenCode has a session on disk before the first prompt, so its id is never a dead one.
@@ -7782,6 +7972,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     }
 
     if let Some(ref err_msg) = last_error {
+        let mut payload = json!({ "provider": provider });
+        if login_expired {
+            payload = claude_login::with_error_code(Some(payload));
+        }
         emit_activity(
             &req.state,
             &req.thread_id,
@@ -7789,7 +7983,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             "error",
             "runtime.error",
             err_msg,
-            json!({ "provider": provider }),
+            payload,
         );
     }
 
@@ -8214,7 +8408,7 @@ mod search_tests {
         )
         .unwrap();
         let prepare = |writable| {
-            prepare_fast_tools_mcp_config("claudeAgent", &state, writable, root.to_str(), None)
+            prepare_fast_tools_mcp_config("claudeAgent", &state, writable, root.to_str(), None, true)
                 .unwrap()
         };
         assert!(prepare(false).connectors.is_empty());
@@ -8257,7 +8451,7 @@ mod search_tests {
         let root = std::env::temp_dir();
         for provider in ["claudeAgent", "codex", "antigravity", "opencode"] {
             let config =
-                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)
+                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None, true)
                     .unwrap();
             let path = config.temp_config_path.clone();
             assert!(state
@@ -8700,9 +8894,13 @@ mod ts_parity_tests {
             .is_err());
         assert_eq!(flags(), (true, true));
         command["decision"] = json!("decline");
-        assert!(super::dispatch_command(state.clone(), command)
+        assert!(super::dispatch_command(state.clone(), command.clone())
             .await
             .is_ok());
+        command["commandId"] = json!("cmd-2");
+        let again = super::dispatch_command(state.clone(), command).await;
+        let again = again.unwrap_err().message;
+        assert!(again.ends_with("was already answered."), "{again}");
         assert_eq!(snapshot()[0]["status"], "responding");
         assert_eq!(snapshot()[0]["responseCommandId"], "cmd");
         assert_eq!(approval.unwrap().await.unwrap(), "decline");

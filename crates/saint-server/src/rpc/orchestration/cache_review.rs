@@ -1,6 +1,7 @@
 //! Asks before a message goes to a large Claude conversation that rested long enough to have
 //! left the prompt cache (TypeScript `ProviderCommandReactor.ts`, `reviewsColdCache` and
-//! `processClaudeCacheResponse`). Off unless the user turns `confirmColdCacheResume` on.
+//! `processClaudeCacheResponse`). The user can turn it off with
+//! `confirmColdCacheResume`.
 //!
 //! The held message lives in memory: after a restart its review can only be cancelled, and the
 //! message is still in the conversation to be sent again.

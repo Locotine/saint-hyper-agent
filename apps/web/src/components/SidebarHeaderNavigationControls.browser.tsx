@@ -354,7 +354,9 @@ describe("sidebar leading controls dock", () => {
       await screen.unmount();
       if (previousRuntime === undefined) delete document.documentElement.dataset.runtime;
       else document.documentElement.dataset.runtime = previousRuntime;
-      await protocol.send("Emulation.setEmulatedMedia", { features: [] });
+      await protocol.send("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+      });
     }
   });
 

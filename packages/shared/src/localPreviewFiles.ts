@@ -2,8 +2,8 @@
 // Purpose: Single source of truth for the /api/local-image route shape consumed by
 //          both the server (HTTP route + filesystem allowlist) and the web client
 //          (URL builder + markdown image source detection). The route serves every
-//          allowlisted preview file: images (rendered via <img>) and PDFs (rendered
-//          by the browser's built-in viewer in an <iframe>).
+//          allowlisted preview file: images (rendered via <img>), videos, PDFs and
+//          Office documents (drawn by the in-app viewers).
 // Layer: Shared utility (no runtime dependencies)
 // Exports: route path, preview-file extension allowlists, and helper predicates
 //          derived from them.
@@ -50,6 +50,21 @@ export function isSupportedLocalPdfPath(filePath: string): boolean {
   return lowerCaseExtensionOf(filePath) === SUPPORTED_LOCAL_PDF_EXTENSION;
 }
 
+export type OfficePreviewKind = "docx" | "xlsx" | "pptx";
+
+// The formats before Office 2007 are listed so the viewer can explain why it cannot show them;
+// read as text they are only binary noise. Keep in sync with `preview_kind` in http_native.rs.
+const OFFICE_KIND_BY_EXTENSION: ReadonlyMap<string, OfficePreviewKind> = new Map([
+  ...[".docx", ".docm", ".dotx", ".doc"].map((extension) => [extension, "docx"] as const),
+  ...[".xlsx", ".xlsm", ".xltx", ".xls"].map((extension) => [extension, "xlsx"] as const),
+  ...[".pptx", ".pptm", ".ppsx", ".potx", ".ppt"].map((extension) => [extension, "pptx"] as const),
+]);
+
+/** Which Office viewer shows a file, or null when it is not a Word, Excel or PowerPoint file. */
+export function officePreviewKindOf(filePath: string): OfficePreviewKind | null {
+  return OFFICE_KIND_BY_EXTENSION.get(lowerCaseExtensionOf(filePath) ?? "") ?? null;
+}
+
 export const SUPPORTED_LOCAL_VIDEO_EXTENSIONS = [
   ".m4v",
   ".mkv",
@@ -75,7 +90,8 @@ export function isSupportedLocalPreviewFilePath(filePath: string): boolean {
   return (
     isSupportedLocalImagePath(filePath) ||
     isSupportedLocalVideoPath(filePath) ||
-    isSupportedLocalPdfPath(filePath)
+    isSupportedLocalPdfPath(filePath) ||
+    officePreviewKindOf(filePath) !== null
   );
 }
 

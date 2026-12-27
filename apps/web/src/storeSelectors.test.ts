@@ -20,6 +20,7 @@ import {
   createThreadShellsSelector,
   createThreadWorkspaceMetadataSelector,
   isSidebarThreadVisible,
+  selectNeedsDesktopProjectBootstrap,
 } from "./storeSelectors";
 import type { SidebarThreadSummary, ThreadShell } from "./types";
 
@@ -788,5 +789,32 @@ describe("createSidechatSummariesForGitHubItemSelector", () => {
       number: 7,
     });
     expect(select(state).map((thread) => thread.id)).toEqual([newer.id, older.id]);
+  });
+});
+
+describe("selectNeedsDesktopProjectBootstrap", () => {
+  it("rescans threads only when projects or thread shells change", () => {
+    let reads = 0;
+    const threadShellById = {
+      get [threadIdA]() {
+        reads += 1;
+        return shellA;
+      },
+    };
+    const state = {
+      projects: [{ id: projectId }],
+      threadIds: [threadIdA],
+      threadShellById,
+    } as unknown as AppState;
+    expect(selectNeedsDesktopProjectBootstrap(state)).toBe(false);
+    expect(selectNeedsDesktopProjectBootstrap({ ...state, messageByThreadId: {} })).toBe(false);
+    expect(reads).toBe(1);
+    expect(
+      selectNeedsDesktopProjectBootstrap({
+        ...state,
+        projects: [{ id: "other" }],
+      } as unknown as AppState),
+    ).toBe(true);
+    expect(selectNeedsDesktopProjectBootstrap({ ...state, projects: [] })).toBe(true);
   });
 });

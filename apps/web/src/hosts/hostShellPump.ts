@@ -12,10 +12,16 @@ import {
   type ThreadId,
 } from "@saint/contracts";
 
-import type { HostId } from "@saint/shared/hostId";
+import { scopeThread, type HostId } from "@saint/shared/hostId";
 
-import { finalizePromotedDraftThreads, markPromotedDraftThreads } from "../composerDraftStore";
+import {
+  finalizePromotedDraftThreads,
+  markPromotedDraftThreads,
+  useComposerDraftStore,
+} from "../composerDraftStore";
+import { canBatchBackgroundShell } from "../routes/-backgroundShellBatch";
 import type { HostStore } from "../store";
+import { isRemoteHostThreadFollowed } from "./hostThreadDetail";
 import { createShellFence } from "./shellFence";
 
 /** `connecting` until the first snapshot lands, `live` after it, `stale` once the host is out of reach. */
@@ -54,10 +60,21 @@ export function createHostShellPump(input: {
     );
   };
   let stopped = false;
-  const fence = createShellFence({
-    syncServerShellSnapshot: (snapshot) => store.getState().syncServerShellSnapshot(snapshot),
-    applyShellEvent: (event) => store.getState().applyShellEvent(event),
-  });
+  const fence = createShellFence(
+    {
+      syncServerShellSnapshot: (snapshot) => store.getState().syncServerShellSnapshot(snapshot),
+      applyShellEvents: (events) => store.getState().applyShellEvents(events),
+    },
+    {
+      canWait: ({ thread }) =>
+        hostId !== undefined &&
+        !isRemoteHostThreadFollowed(hostId, thread.id) &&
+        !(
+          scopeThread(hostId, thread.id) in useComposerDraftStore.getState().draftThreadsByThreadId
+        ) &&
+        canBatchBackgroundShell(store.getState(), thread),
+    },
+  );
 
   const status = (next: HostShellStatus, message?: string) => {
     if (!stopped) onStatus?.(next, message);

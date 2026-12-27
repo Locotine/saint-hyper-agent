@@ -3,6 +3,7 @@
 //! `ClaudeAdapter.ts`, with the activities `providerRuntimeActivityProjection.ts` made of them).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::{json, Value};
 
@@ -74,6 +75,33 @@ fn row(
         summary: summary.into(),
         payload,
     }
+}
+
+/// Whether the shell did not find the command of a failed hook.
+fn hook_is_missing(line: &Value) -> bool {
+    // The answers of a POSIX shell and of cmd.exe.
+    matches!(line["exit_code"].as_i64(), Some(127 | 9009))
+}
+
+/// Says once per session that a hook's command is gone. It fails on every event it is set for,
+/// which can be each tool call, and does no harm beyond that.
+fn missing_hook(line: &Value, message: Option<&str>) -> Option<Notice> {
+    static TOLD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let message = message.unwrap_or("The shell did not find the command.");
+    let first = TOLD.lock().ok()?.insert(json!([line["session_id"], message]).to_string());
+    if !first {
+        return None;
+    }
+    let message = format!(
+        "{}\nA hook in Claude's settings runs a command that no longer exists. Your chat is not \
+         affected. Remove the hook from settings.json, or install the app that added it again.",
+        cut(message, 500, "...")
+    );
+    let payload = json!({
+        "message": message, "detail": message, "hookId": line["hook_id"],
+        "outcome": line["outcome"],
+    });
+    Some(row("info", "runtime.warning", "Hook command not found", payload))
 }
 
 /// An object of the fields that have a value.
@@ -215,12 +243,14 @@ impl ClaudeNotices {
                 if matches!(outcome, "success" | "cancelled") {
                     return None;
                 }
-                let summary = "Lifecycle hook failed";
                 let message = ["stderr", "output", "stdout"]
                     .iter()
-                    .find_map(|key| text(&line[*key]))
-                    .unwrap_or(summary);
-                let message = cut(message, 500, "...");
+                    .find_map(|key| text(&line[*key]));
+                if hook_is_missing(line) {
+                    return missing_hook(line, message);
+                }
+                let summary = "Lifecycle hook failed";
+                let message = cut(message.unwrap_or(summary), 500, "...");
                 let payload = json!({
                     "message": message, "detail": message, "hookId": line["hook_id"],
                     "outcome": outcome,
@@ -694,6 +724,18 @@ mod tests {
             on(system("hook_response", json!({ "outcome": "success" }))),
             None
         );
+        let hook = |session: &str, code: i64| {
+            system("hook_response", json!({ "outcome": "error", "exit_code": code,
+                "session_id": session, "stderr": "bash: gone.cmd: No such file or directory" }))
+        };
+        let row = on(hook("notices-a", 127)).unwrap();
+        assert_eq!((row.tone, row.summary.as_str()), ("info", "Hook command not found"));
+        assert!(row.payload["message"].as_str().unwrap().starts_with("bash: gone.cmd"));
+        assert_eq!(on(hook("notices-a", 127)), None);
+        assert!(on(hook("notices-b", 127)).is_some());
+        for _ in 0..2 {
+            assert_eq!(on(hook("notices-a", 1)).unwrap().summary, "Lifecycle hook failed");
+        }
         let login = json!({ "type": "auth_status", "isAuthenticating": true,
             "output": ["https://login/secret"] });
         let row = on(login).unwrap();

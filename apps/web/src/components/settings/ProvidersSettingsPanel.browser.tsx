@@ -18,6 +18,7 @@ const harness = vi.hoisted(() => ({
   usage: [] as ServerProviderUsageSnapshot[],
   reconciled: true,
   refresh: vi.fn(),
+  refreshModels: vi.fn(),
   invalidate: vi.fn(async () => {}),
   terminalListener: null as ((event: TerminalEvent) => void) | null,
   api: {
@@ -60,6 +61,9 @@ vi.mock("~/lib/serverReactQuery", async (importOriginal) => ({
 }));
 vi.mock("~/hooks/useProviderStatusesForLocalConfig", () => ({
   useProviderStatusesForLocalConfig: () => harness.statuses,
+}));
+vi.mock("~/hooks/useProviderModelCatalog", () => ({
+  refreshProviderInstanceModels: harness.refreshModels,
 }));
 vi.mock("~/hooks/useProviderStatusRefresh", () => ({
   useRefreshProviderStatusesNow: () => harness.refresh,
@@ -148,6 +152,26 @@ it("saves provider CPU priority opt-out and exposes reset to the default", async
   expect(control.element().closest('[data-slot="settings-row"]')?.textContent).toContain(
     "Restart existing sessions",
   );
+});
+
+it("asks every enabled Claude account for its models again", async () => {
+  harness.refreshModels.mockReset().mockResolvedValue(undefined);
+  const claude = (enabled: boolean) => ({ driver: "claudeAgent", enabled, config: {} });
+  await render(
+    <ProvidersSettingsPanel
+      {...props}
+      providerTarget="claudeAgent"
+      settings={{
+        ...props.settings,
+        providerInstances: { claude_work: claude(true), claude_off: claude(false) },
+      }}
+    />,
+  );
+  await page.getByRole("button", { name: "Refresh models", exact: true }).click();
+  await expect.poll(() => harness.refreshModels.mock.calls.length).toBe(2);
+  const asked = harness.refreshModels.mock.calls.map(([input]) => input);
+  expect(asked.map((input) => input.instanceId)).toEqual(["claudeAgent", "claude_work"]);
+  expect(asked[0]).toMatchObject({ provider: "claudeAgent", refresh: "now" });
 });
 
 it("shows installation and auth beside activity switches", async () => {

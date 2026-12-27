@@ -12,7 +12,8 @@ type Scenario = {
     method: string,
     payload: unknown,
     verify?: (value: unknown) => string | null,
-    mustSucceed?: boolean,
+    /** True, or the failure that is the right answer. */
+    mustSucceed?: boolean | RegExp,
   ) => Promise<unknown>;
 };
 
@@ -278,6 +279,8 @@ export async function compareForge({ home, call }: Scenario): Promise<void> {
   const works = (name: string, method: string, payload: unknown, value?: Check) =>
     call(name, method, payload, value, true);
   type Check = (value: unknown) => string | null;
+  const refused = (name: string, method: string, payload: unknown, reason: RegExp) =>
+    call(name, method, payload, undefined, reason);
 
   await works("inbox with pull requests and issues", "githubInbox.list", { state: "open" }, (it) =>
     (it as { items: unknown[] }).items.length === 2 ? null : "expected both items",
@@ -295,15 +298,18 @@ export async function compareForge({ home, call }: Scenario): Promise<void> {
   fs.rmSync(path.join(home, "gh-stdin.txt"), { force: true });
   await works("pull request comment", "pullRequests.comment", { ...pullRequest, body }, posted);
   await works("close pull request", "pullRequests.action", { ...pullRequest, action: "close" });
-  await call("merge with a method the repository refuses", "pullRequests.action", {
-    ...pullRequest,
-    action: "merge",
-    mergeMethod: "rebase",
-  });
-  await call("detail of a foreign repository", "pullRequests.detail", {
-    ...pullRequest,
-    repository: "acme/foreign",
-  });
+  await refused(
+    "merge with a method the repository refuses",
+    "pullRequests.action",
+    { ...pullRequest, action: "merge", mergeMethod: "rebase" },
+    /does not allow the rebase merge method/,
+  );
+  await refused(
+    "detail of a foreign repository",
+    "pullRequests.detail",
+    { ...pullRequest, repository: "acme/foreign" },
+    /does not belong to the selected project/,
+  );
   await works("pull request snapshot", "git.pullRequestSnapshot", {
     cwd,
     reference: `${webUrl}/pull/5`,
@@ -326,12 +332,18 @@ export async function compareForge({ home, call }: Scenario): Promise<void> {
   );
   const again = { commandId: crypto.randomUUID(), projectId: crypto.randomUUID() };
   await works("reuse a cloned project", method, { ...provision, ...again });
-  await call("clone over another repository", method, {
-    ...provision,
-    ...again,
-    directoryName: "widgets",
-  });
-  await call("clone an invalid repository", method, { ...provision, repository: "no repository" });
+  await refused(
+    "clone over another repository",
+    method,
+    { ...provision, ...again, directoryName: "widgets" },
+    /^DESTINATION_CONFLICT:/,
+  );
+  await refused(
+    "clone an invalid repository",
+    method,
+    { ...provision, repository: "no repository" },
+    /^INVALID_REPOSITORY:/,
+  );
 
   const opened = path.join(home, "editor.txt");
   const target = `${path.join(cwd, "a.txt")}:1:2`;
@@ -342,7 +354,12 @@ export async function compareForge({ home, call }: Scenario): Promise<void> {
       ? null
       : "the editor was not started with the position",
   );
-  await call("open in a missing editor", "shell.openInEditor", { cwd, editor: "android-studio" });
+  await refused(
+    "open in a missing editor",
+    "shell.openInEditor",
+    { cwd, editor: "android-studio" },
+    /Editor command not found/,
+  );
 
   const writer = "fake-writer";
   const update = (config: unknown) =>
@@ -379,14 +396,18 @@ export async function compareForge({ home, call }: Scenario): Promise<void> {
 
   // Codex refuses to start without its folder.
   fs.mkdirSync(path.join(home, "codex"), { recursive: true });
-  await call("reset credit without an account", "server.consumeCodexResetCredit", {
-    accountId: "nobody",
-    idempotencyKey: "one",
-  });
+  await refused(
+    "reset credit without an account",
+    "server.consumeCodexResetCredit",
+    { accountId: "nobody", idempotencyKey: "one" },
+    /^error: .*Codex/i,
+  );
   // An unknown account is refused before any updater could run.
-  await call("update an unknown account", "server.updateProvider", {
-    provider: "codex",
-    instanceId: "missing-account",
-  });
+  await refused(
+    "update an unknown account",
+    "server.updateProvider",
+    { provider: "codex", instanceId: "missing-account" },
+    /Provider instance is not configured/,
+  );
   await call("stop a server that is gone", "server.stopLocalServer", { pid: 4_194_303, port: 9 });
 }
