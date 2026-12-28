@@ -115,6 +115,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p apps/web/dist
+          bun run --cwd apps/desktop-rust build:bridge
           cargo test --manifest-path apps/desktop-rust/Cargo.toml --lib -- cua_host
 
       - name: Test the Computer tools of the server
