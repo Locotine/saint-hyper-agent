@@ -263,7 +263,10 @@ class FrameCollector {
 const sleep = (ms: number) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
 const ATTACH_TIMEOUT_MS = 120_000;
-const DESCRIBE_UI_READY_TIMEOUT_MS = 30_000;
+// Each accessibility request inside the helper gives up after 5s, so a cold
+// simulator gets only a few attempts out of a short budget: 30s was not enough
+// on a hosted runner (macos-15 / Xcode 16.4).
+const DESCRIBE_UI_READY_TIMEOUT_MS = 120_000;
 
 type UiTree = { role?: string; children?: unknown[] };
 
@@ -274,13 +277,19 @@ type UiTree = { role?: string; children?: unknown[] };
  * error still fails at once.
  */
 async function describeUiWhenReady(client: HelperClient): Promise<UiTree> {
-  const deadline = Date.now() + DESCRIBE_UI_READY_TIMEOUT_MS;
+  const started = Date.now();
+  const deadline = started + DESCRIBE_UI_READY_TIMEOUT_MS;
+  let attempts = 0;
   for (;;) {
+    attempts += 1;
     let notReady: string;
     try {
       const described = await client.call("describe-ui", { maxDepth: 6 });
       const tree = described["tree"] as UiTree | undefined;
-      if (tree && (tree.children ?? []).length > 0) return tree;
+      if (tree && (tree.children ?? []).length > 0) {
+        info(`accessibility ready after ${Date.now() - started}ms (${attempts} attempts)`);
+        return tree;
+      }
       notReady = tree ? "accessibility tree has no children" : "describe-ui returned no tree";
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -288,7 +297,9 @@ async function describeUiWhenReady(client: HelperClient): Promise<UiTree> {
       notReady = message;
     }
     if (Date.now() >= deadline) {
-      throw new Error(`${notReady} (still after ${DESCRIBE_UI_READY_TIMEOUT_MS / 1000}s)`);
+      throw new Error(
+        `${notReady} (still after ${Math.round((Date.now() - started) / 1000)}s, ${attempts} attempts)`,
+      );
     }
     await sleep(1000);
   }
