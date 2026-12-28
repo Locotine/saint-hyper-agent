@@ -650,7 +650,7 @@ async fn read_macos_keychain_json(service: &str) -> Option<Value> {
     {
         let out = tokio::time::timeout(
             Duration::from_secs(4),
-            Command::new("security")
+            tokio::process::Command::new("security")
                 .args(["find-generic-password", "-s", service, "-w"])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
