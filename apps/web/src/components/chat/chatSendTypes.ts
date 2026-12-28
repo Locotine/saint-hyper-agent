@@ -24,6 +24,7 @@ import type { useChatTimelineMessages } from "./useChatTimelineMessages";
 import type { useChatTranscriptScroll } from "./useChatTranscriptScroll";
 import type { useComposerReferences } from "./useComposerReferences";
 import type { useComposerVoiceController } from "./useComposerVoiceController";
+import type { FollowUpDispatchMode } from "../../appSettings";
 
 export interface PlanFollowUpSubmission {
   text: string;
@@ -50,7 +51,7 @@ export interface PlanFollowUpSubmission {
 export interface LateComposerSendHandlers {
   readonly send: (
     event?: { preventDefault: () => void },
-    dispatchMode?: "queue" | "steer",
+    dispatchMode?: FollowUpDispatchMode,
     queuedTurn?: QueuedComposerChatTurn,
   ) => Promise<boolean>;
   readonly submitPlanFollowUp: (submission: PlanFollowUpSubmission) => Promise<boolean>;
@@ -213,27 +214,6 @@ export interface ChatTurnSubmissionInput {
   composerPullRequestContextsRef: ReturnType<
     typeof useChatComposerDraft
   >["composerPullRequestContextsRef"];
-  setPrompt: ReturnType<typeof useChatComposerDraft>["setPrompt"];
-  addComposerImagesToDraft: ReturnType<typeof useChatComposerDraft>["addComposerImagesToDraft"];
-  addComposerFilesToDraft: ReturnType<typeof useChatComposerDraft>["addComposerFilesToDraft"];
-  addComposerAssistantSelectionToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerAssistantSelectionToDraft"];
-  addComposerDraftBrowserAnnotations: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerDraftBrowserAnnotations"];
-  addComposerFileCommentToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerFileCommentToDraft"];
-  addComposerTerminalContextsToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerTerminalContextsToDraft"];
-  addComposerPastedTextsToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerPastedTextsToDraft"];
-  addComposerPullRequestContextsToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerPullRequestContextsToDraft"];
   selectedComposerSkillsRef: ReturnType<typeof useComposerReferences>["selectedComposerSkillsRef"];
   selectedComposerMentionsRef: ReturnType<
     typeof useComposerReferences

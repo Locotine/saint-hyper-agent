@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::hashline::is_likely_binary_bytes;
-use super::paths::write_workspace_file_atomic;
+use super::paths::{lock_workspace_writes, write_workspace_file_atomic};
 use super::search::walk_workspace_files;
 use super::{FastToolsError, FAST_TOOLS_MAX_REPLACE_FILES};
 
@@ -248,6 +248,20 @@ pub fn execute_replace_in_files(
         });
     }
 
+    // Searching a large workspace takes a while, so the files are checked again under the lock.
+    let _writing = lock_workspace_writes();
+    let changed = |item: &&PlannedReplace| {
+        fs::read(&item.absolute_path).ok().as_ref() != Some(&item.original_bytes)
+    };
+    if let Some(item) = planned.iter().find(changed) {
+        return Err(FastToolsError::new(
+            "write_failed",
+            format!(
+                "File \"{}\" changed while the replacement was prepared. Nothing was written; retry.",
+                item.relative_path
+            ),
+        ));
+    }
     let mut written_indices: Vec<usize> = Vec::with_capacity(planned.len());
     for (idx, item) in planned.iter().enumerate() {
         #[cfg(unix)]

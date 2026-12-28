@@ -100,6 +100,7 @@ async fn main() {
             }
         }
         state.start_keep_awake();
+        saint_server::rpc::projects_and_git::finish_handoffs(&std::sync::Arc::new(state.clone())).await;
         saint_server::rpc::orchestration::resume_after_quit(&state).await;
         saint_server::rpc::orchestration::startup_recovery::send_waiting_messages(&state).await;
         saint_server::rpc::orchestration::goals::resume_after_start(&state);

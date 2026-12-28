@@ -255,7 +255,15 @@ pub(crate) fn capture_turn_end(
 }
 
 fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<Value>, String> {
-    let lines = git(cwd).paths(&["diff", "--numstat", "--no-renames", "-z", from, to])?;
+    let lines = git(cwd).paths(&[
+        "diff",
+        "--relative",
+        "--numstat",
+        "--no-renames",
+        "-z",
+        from,
+        to,
+    ])?;
     let files = lines.iter().filter_map(|line| {
         let mut columns = line.splitn(3, '\t');
         // `-` stands for a binary file.
@@ -275,8 +283,9 @@ fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<Value>, String>
 pub(crate) fn diff(cwd: &Path, from: &str, to: &str, ignore_whitespace: bool) -> Option<String> {
     let git = git(cwd);
     let (from, to) = (git.commit(from)?, git.commit(to)?);
-    let mut args = vec![
+        let mut args = vec![
         "diff",
+        "--relative",
         "--patch",
         "--minimal",
         "--no-color",
@@ -539,6 +548,28 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         capture_turn_start(repo.dir(), "t", "late", 2, &cancelled).unwrap();
         assert!(!exists(repo.dir(), &turn_start_ref("t", "late")));
+    }
+
+    #[test]
+    fn a_project_in_a_subfolder_sees_its_paths_and_can_undo() {
+        let repo = Repo::new();
+        repo.write("app/b.txt", "one\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "app"]);
+        let app = repo.dir().join("app");
+        let live = AtomicBool::new(false);
+        capture_turn_start(&app, "t", "turn-1", 1, &live).unwrap();
+        repo.write("app/b.txt", "two\n");
+        repo.write("a.txt", "someone else's\n");
+        let (end, files) = capture_turn_end(&app, "t", "turn-1", 1).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "b.txt");
+        let start = turn_start_ref("t", "turn-1");
+        let patch = diff(&app, &start, &end, false).unwrap();
+        assert!(patch.contains("+++ b/b.txt\n"), "{patch}");
+        undo_changes(&app, &start, &end).unwrap();
+        assert_eq!(repo.read("app/b.txt").unwrap(), "one\n");
+        assert_eq!(repo.read("a.txt").unwrap(), "someone else's\n");
     }
 
     #[test]

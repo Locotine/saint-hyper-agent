@@ -119,7 +119,10 @@ pub async fn send_waiting_messages(state: &AppState) {
                 command["message"][key] = message[key].clone();
             }
         }
-        for key in ["modelSelection", "runtimeMode", "interactionMode", "dispatchOrigin"] {
+        let kept = [
+            "modelSelection", "runtimeMode", "interactionMode", "dispatchOrigin", "intoLiveTurn",
+        ];
+        for key in kept {
             if !entry.queued[key].is_null() {
                 command[key] = entry.queued[key].clone();
             }

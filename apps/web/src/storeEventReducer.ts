@@ -370,6 +370,8 @@ function isUnboundTurnRequest(message: Thread["messages"][number]): boolean {
   return (
     message.role === "user" &&
     message.startsNewTurn !== false &&
+    // One that waits belongs to a later turn, or to none of its own.
+    !message.waiting &&
     (message.turnId === undefined || message.turnId === null)
   );
 }
@@ -732,6 +734,9 @@ function mergeStreamingMessage(
     incomingMessage.startsNewTurn !== undefined
       ? incomingMessage.startsNewTurn
       : existingMessage.startsNewTurn;
+  // The server repeats a waiting message without the mark once the agent has it.
+  const nextWaiting = incomingMessage.waiting ?? false;
+  const nextReadAt = incomingMessage.readAt ?? existingMessage.readAt;
   const nextSource = incomingMessage.source ?? existingMessage.source;
   // Segments from a mid-stream snapshot must follow the deltas that land after
   // it, or a settled reply renders only the text the snapshot had.
@@ -764,13 +769,18 @@ function mergeStreamingMessage(
     existingMessage.dispatchMode === nextDispatchMode &&
     existingMessage.dispatchOrigin === nextDispatchOrigin &&
     existingMessage.startsNewTurn === nextStartsNewTurn &&
+    (existingMessage.waiting ?? false) === nextWaiting &&
+    existingMessage.readAt === nextReadAt &&
     existingMessage.source === nextSource
   ) {
     return null;
   }
 
-  const { textSegments: _previousTextSegments, ...existingMessageWithoutSegments } =
-    existingMessage;
+  const {
+    textSegments: _previousTextSegments,
+    waiting: _previousWaiting,
+    ...existingMessageWithoutSegments
+  } = existingMessage;
   return {
     ...existingMessageWithoutSegments,
     text: nextText,
@@ -785,6 +795,8 @@ function mergeStreamingMessage(
     ...(nextDispatchMode !== undefined ? { dispatchMode: nextDispatchMode } : {}),
     ...(nextDispatchOrigin !== undefined ? { dispatchOrigin: nextDispatchOrigin } : {}),
     ...(nextStartsNewTurn !== undefined ? { startsNewTurn: nextStartsNewTurn } : {}),
+    ...(nextWaiting ? { waiting: true } : {}),
+    ...(nextReadAt !== undefined ? { readAt: nextReadAt } : {}),
     ...(nextSource !== undefined ? { source: nextSource } : {}),
     ...(nextCompletedAt !== undefined ? { completedAt: nextCompletedAt } : {}),
   };
@@ -812,6 +824,8 @@ function applyThreadMessageSentEvent(thread: Thread, event: ThreadMessageSentEve
       dispatchMode: payload.dispatchMode,
       dispatchOrigin: payload.dispatchOrigin,
       startsNewTurn: payload.startsNewTurn,
+      ...(payload.waiting ? { waiting: true } : {}),
+      ...(payload.readAt !== undefined ? { readAt: payload.readAt } : {}),
       turnId: payload.turnId,
       attachments: payload.attachments ?? [],
       ...(payload.skills !== undefined ? { skills: payload.skills } : {}),

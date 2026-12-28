@@ -12,7 +12,7 @@ use std::path::Path;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 use super::hashline::compute_file_etag;
-use super::paths::{read_workspace_text_file, write_workspace_file_atomic};
+use super::paths::{lock_workspace_writes, read_workspace_text_file, write_workspace_file_atomic};
 use super::{FastToolsError, FAST_TOOLS_MAX_STRUCTURED_OPS};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -832,6 +832,7 @@ pub fn execute_patch_structured(
         ));
     }
 
+    let _writing = lock_workspace_writes();
     let loaded = read_workspace_text_file(&request.cwd, &request.path)?;
     let current_etag = compute_file_etag(&loaded.bytes);
     let format = detect_format(&loaded.file.relative_path, request.format.as_deref())?;

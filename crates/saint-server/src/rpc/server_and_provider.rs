@@ -183,6 +183,7 @@ fn default_server_settings_json() -> Value {
         "enableProviderUpdateChecks": true,
         "backgroundCompactionEnabled": false,
         "idleCompactionEnabled": false,
+        "claudeUsageChecksEnabled": true,
         "keepAwakeMode": "off",
         "lowerProviderProcessPriority": true,
         "defaultThreadEnvMode": "local",

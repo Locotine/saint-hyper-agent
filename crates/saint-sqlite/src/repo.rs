@@ -2071,6 +2071,23 @@ impl SqliteStore {
                  WHERE thread_id = ?1 AND turn_id IN (SELECT turn_id FROM ended)
                    AND (kind LIKE 'tool.%' OR (kind = 'task.progress' AND tone = 'tool'))
                )
+             ), stopped AS (
+               -- The user stopped the thread before the agent read these, and no turn since then
+               -- did anything. What the stopped turn itself said does not answer them.
+               SELECT q.message_id FROM queued_turn_promotions q
+               JOIN projection_thread_messages waited
+                 ON waited.thread_id = q.thread_id AND waited.message_id = q.message_id
+               WHERE q.thread_id = ?1 AND q.state = 'cancelled' AND q.claim_owner = 'stopped'
+                 AND COALESCE(waited.dispatch_origin, 'user') = 'user'
+                 AND NOT EXISTS (SELECT 1 FROM projection_turns t
+                   WHERE t.thread_id = ?1 AND t.turn_id != ?2 AND t.requested_at > q.updated_at
+                     AND (t.state = 'completed'
+                       OR EXISTS (SELECT 1 FROM projection_thread_messages said
+                         WHERE said.thread_id = ?1 AND said.turn_id = t.turn_id
+                           AND said.role = 'assistant')
+                       OR EXISTS (SELECT 1 FROM projection_thread_activities did
+                         WHERE did.thread_id = ?1 AND did.turn_id = t.turn_id
+                           AND did.kind LIKE 'tool.%')))
              )
              SELECT m.message_id FROM projection_thread_messages m
              WHERE m.thread_id = ?1 AND m.role = 'user'
@@ -2086,10 +2103,12 @@ impl SqliteStore {
                      WHERE t.thread_id = ?1 AND t.pending_message_id = m.message_id)
                    AND NOT EXISTS (SELECT 1 FROM queued_turn_promotions q
                      WHERE q.thread_id = ?1 AND q.message_id = m.message_id
-                       AND q.state != 'promoted')))
+                       AND q.state != 'promoted'))
+                 OR m.message_id IN (SELECT message_id FROM stopped))
                AND m.message_id NOT IN (SELECT pending_message_id FROM projection_turns
                  WHERE thread_id = ?1 AND turn_id = ?2 AND pending_message_id IS NOT NULL)
-               AND m.created_at > COALESCE((SELECT last FROM output), '')
+               AND (m.created_at > COALESCE((SELECT last FROM output), '')
+                 OR m.message_id IN (SELECT message_id FROM stopped))
              ORDER BY m.rowid ASC",
         )?;
         let ids = stmt
@@ -2120,8 +2139,14 @@ impl SqliteStore {
                     COALESCE(json_extract(text_json, '$'), text) AS body,
                     is_streaming, created_at, updated_at,
                     attachments_json, source, skills_json, mentions_json,
-                    dispatch_mode, dispatch_origin, starts_new_turn, async_user_input_json
+                    dispatch_mode, dispatch_origin, starts_new_turn, async_user_input_json,
+                    queue.state, queue.promoted_at
              FROM projection_thread_messages
+             LEFT JOIN (
+               SELECT message_id AS queued_id, state, promoted_at,
+                 MAX(queued_event_sequence)
+               FROM queued_turn_promotions WHERE thread_id = ?1 GROUP BY message_id
+             ) queue ON queue.queued_id = message_id
              WHERE thread_id = ?1 AND (?2 IS NULL OR message_id = ?2) ORDER BY rowid ASC",
         )?;
         let rows = stmt
@@ -2188,6 +2213,17 @@ impl SqliteStore {
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 {
                     obj["asyncUserInput"] = aui;
+                }
+                match r.get::<_, Option<String>>(16)?.as_deref() {
+                    // The agent has not read it yet.
+                    Some("queued" | "promoting") => obj["waiting"] = Value::Bool(true),
+                    // It read it in the middle of a turn, some time after it was sent.
+                    Some("promoted") if obj["startsNewTurn"] == false => {
+                        if let Some(read_at) = r.get::<_, Option<String>>(17)? {
+                            obj["readAt"] = Value::String(read_at);
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(obj)
             })?
@@ -3595,6 +3631,26 @@ impl SqliteStore {
         (message_ids, turn_ids)
     }
 
+    /// Takes messages out of a conversation with everything their turns did, and the provider
+    /// session that knew them. `replace` saves what stands in their place. All of it happens or
+    /// nothing does. Returns the ids of the removed messages and turns.
+    pub fn roll_back_messages(
+        &self,
+        thread_id: &str,
+        messages: &[serde_json::Value],
+        replace: impl FnOnce(&Self) -> Result<(), SqliteStoreError>,
+    ) -> Result<(Vec<String>, Vec<String>), SqliteStoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let (message_ids, turn_ids) = self.messages_and_turns(thread_id, messages);
+        self.delete_thread_messages_by_ids(thread_id, &message_ids)?;
+        self.delete_thread_turns_by_ids(thread_id, &turn_ids)?;
+        self.delete_thread_activities_by_turn_ids(thread_id, &turn_ids)?;
+        self.clear_provider_session_runtime(thread_id)?;
+        replace(self)?;
+        transaction.commit()?;
+        Ok((message_ids, turn_ids))
+    }
+
     /// After an undo a turn changes no files any more.
     pub fn clear_checkpoint_files(
         &self,
@@ -3803,6 +3859,26 @@ impl SqliteStore {
             params![command_id, thread_id, input_json, phase, result_json, now],
         )?;
         Ok(())
+    }
+
+    /// The handoffs whose files moved while their thread still points at the old folder: command,
+    /// thread, input and result. One the thread has moved on from since is not among them.
+    #[allow(clippy::type_complexity)]
+    pub fn unfinished_git_handoffs(
+        &self,
+    ) -> Result<Vec<(String, String, String, String)>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT command_id, thread_id, input_json, result_json FROM git_handoff_operations o
+             WHERE phase = 'git_applied' AND result_json IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM git_handoff_operations later
+                 WHERE later.thread_id = o.thread_id AND later.rowid > o.rowid
+                   AND later.phase IN ('git_applied', 'completed'))
+             ORDER BY rowid",
+        )?;
+        let rows = rows.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn get_git_handoff_operation(

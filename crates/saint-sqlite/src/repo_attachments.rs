@@ -50,8 +50,8 @@ impl SqliteStore {
         self.release_attachments(&which, thread, "projection-pruned", now)
     }
 
-    /// Gives up what was uploaded and never sent. An upload still `uploading` since before
-    /// `cutoff` has failed.
+    /// Gives up what was uploaded and never sent, and what a deleted thread left to a fork that no
+    /// longer shows it either. An upload still `uploading` since before `cutoff` has failed.
     pub fn release_expired_attachments(
         &self,
         cutoff: &str,
@@ -59,7 +59,11 @@ impl SqliteStore {
     ) -> Result<usize, SqliteStoreError> {
         let which = format!(
             "((state = 'staged' AND staging_expires_at <= ?2)
-              OR (state = 'uploading' AND updated_at <= ?3)) AND NOT {USED}"
+              OR (state = 'uploading' AND updated_at <= ?3)
+              OR (state = 'claimed' AND updated_at <= ?3 AND NOT EXISTS (
+                    SELECT 1 FROM projection_threads t
+                    WHERE t.thread_id = owner_thread_id AND t.deleted_at IS NULL)))
+             AND NOT {USED}"
         );
         self.release_attachments(&which, cutoff, "staging-expired", now)
     }

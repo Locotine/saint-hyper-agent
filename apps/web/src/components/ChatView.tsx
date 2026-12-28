@@ -4942,15 +4942,6 @@ export default function ChatView({
     composerTerminalContextsRef,
     composerPastedTextsRef,
     composerPullRequestContextsRef,
-    setPrompt,
-    addComposerImagesToDraft,
-    addComposerFilesToDraft,
-    addComposerAssistantSelectionToDraft,
-    addComposerDraftBrowserAnnotations,
-    addComposerFileCommentToDraft,
-    addComposerTerminalContextsToDraft,
-    addComposerPastedTextsToDraft,
-    addComposerPullRequestContextsToDraft,
     selectedComposerSkillsRef,
     selectedComposerMentionsRef,
     updateSelectedComposerSkills,
@@ -5787,6 +5778,26 @@ export default function ChatView({
   const onCloseEditorTerminal = useCallback(() => {
     void closeTerminal(terminalState.activeTerminalId);
   }, [closeTerminal, terminalState.activeTerminalId]);
+  const onSendMessageNow = useStableCallback((messageId: MessageId) => {
+    const api = chatHost.api();
+    if (!api || !activeThread) return;
+    void api.orchestration
+      .dispatchCommand({
+        type: "thread.message.send-now",
+        commandId: newCommandId(),
+        threadId: activeThread.id,
+        messageId,
+        createdAt: new Date().toISOString(),
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: "Could not send the message now",
+          description:
+            error instanceof Error ? error.message : "The message still waits. Try again.",
+        });
+      });
+  });
   const onRevertUserMessage = useCallback(
     (messageId: MessageId) => {
       const targetTurnCount = revertTurnCountByUserMessageId.get(messageId);
@@ -7435,6 +7446,7 @@ export default function ChatView({
                     onEnableComputerControl={handleEnableComputerControlFromDenial}
                     revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
                     onRevertUserMessage={onRevertUserMessage}
+                    onSendMessageNow={onSendMessageNow}
                     onUndoTurnFiles={onUndoTurnFiles}
                     onEditUserMessage={onEditUserMessage}
                     onRespondToAsyncUserInput={onRespondToAsyncUserInput}

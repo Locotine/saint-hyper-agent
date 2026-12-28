@@ -162,7 +162,7 @@
       "properties": {
         "topic": {
           "type": "string",
-          "enum": ["browser", "linux", "recovery", "attachments", "clipboard", "all"],
+          "enum": ["browser", "input", "linux", "recovery", "attachments", "clipboard", "all"],
           "description": "Which chapter to read. Omit for the index of chapters; \"all\" reads every chapter."
         },
         "tool": {
@@ -329,6 +329,285 @@
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_click",
+    "description": "Press a control of a desktop app by the ref that computer_get_state({window_id}) returned, or click at a place. Prefer the ref: the app acts itself and the user's pointer and focus stay where they are. A menu or list opens first and shows its entries on the next read. x and y are for what offers no ref. On macOS and Windows they are pixels of the last picture of that window and the click stays in the background. On Linux they are pixels of the last picture of the whole screen (leave window_id out), and the click takes the user's own pointer: use it only when the user asked for that; they are asked in every turn. effect \"verified\" proves a change; \"dispatched-unknown\" means look at the window for the result. A ref dies when its control goes away or gets another label: read again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The window the ref or the picture came from. Leave it out for a place on Linux."
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The control's ref from the last computer_get_state of this window. Pass this or x and y."
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Pixels from the left of the last picture."
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Pixels from the top of the last picture."
+        },
+        "button": {
+          "type": "string",
+          "enum": ["left", "right", "middle"],
+          "description": "Default left."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3,
+          "description": "2 for a double click. Default 1."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Click",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_set_value",
+    "description": "Replace the whole content of a text field, or set a slider or number field, of a desktop app by its ref. Only elements marked editable take a value. effect \"verified\" means that the field now holds exactly this value; it does not prove that the app saved it. Password fields are refused: hand them to the user.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The window the ref was read in."
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The control's ref from the last computer_get_state of this window."
+        },
+        "value": {
+          "type": "string",
+          "maxLength": 100000,
+          "description": "The new content, or the number for a slider."
+        }
+      },
+      "required": ["window_id", "ref", "value"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Fill a field",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_launch_app",
+    "description": "Open an installed app by the name the user sees in the menu, and return the windows that appeared. Look with computer_list_windows first: the app may be open already. Terminals cannot be opened. An unknown name is refused, on Linux with similar names.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The app's name, such as \"Firefox\". Not a path, a command or an address."
+        }
+      },
+      "required": ["app"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Open an app",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_type_text",
+    "description": "Type text at the cursor of a window. To replace what a field holds use computer_set_value, which works on every system without the keyboard. On macOS and Windows the text goes to the window in the background, or into the field that ref names. On Linux it takes the user's own keyboard and reaches only the window that has the focus: use it only when the user asked for that; they are asked in every turn. Password fields are the user's.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The window the text is meant for."
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "macOS and Windows: the field to type into."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "On Linux only characters that every keyboard has."
+        }
+      },
+      "required": ["window_id", "text"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Type text",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_press_key",
+    "description": "Press one key or a shortcut in a window. On Linux, and for shortcuts on Windows, this takes the user's own keyboard: use it only when the user asked for that; they are asked in every turn. On Linux the window must have the focus.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The window the key is meant for."
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "One character, or Enter, Tab, Space, Backspace, Delete, Insert, Escape, Home, End, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, F1 to F12."
+        },
+        "modifiers": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "enum": ["ctrl", "shift", "alt", "meta"]
+          },
+          "description": "Held while the key is pressed. meta is Command on a Mac and the Windows key on Windows."
+        }
+      },
+      "required": ["window_id", "key"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Press a key",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_scroll",
+    "description": "Scroll at a place, or on macOS and Windows at a control by ref. computer_get_state often lists what lies outside the view, so read before you scroll. x and y are pixels as for computer_click. On Linux this takes the user's own pointer: use it only when the user asked for that; they are asked in every turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The window the ref or the picture came from. Leave it out on Linux."
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "macOS and Windows: the control to scroll."
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["up", "down", "left", "right"]
+        },
+        "amount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Notches of the wheel. Default 3."
+        }
+      },
+      "required": ["direction"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Scroll",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_drag",
+    "description": "Press at one place, move to another and let go. Places are pixels as for computer_click. On Linux this takes the user's own pointer: use it only when the user asked for that; they are asked in every turn.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The window the picture came from. Leave it out on Linux."
+        },
+        "from_x": {
+          "type": "number",
+          "minimum": 0
+        },
+        "from_y": {
+          "type": "number",
+          "minimum": 0
+        },
+        "to_x": {
+          "type": "number",
+          "minimum": 0
+        },
+        "to_y": {
+          "type": "number",
+          "minimum": 0
+        },
+        "button": {
+          "type": "string",
+          "enum": ["left", "right", "middle"],
+          "description": "Default left."
+        }
+      },
+      "required": ["from_x", "from_y", "to_x", "to_y"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Drag",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
     },
     "requiredCapability": "computer:control",
     "requiresActiveTurn": true

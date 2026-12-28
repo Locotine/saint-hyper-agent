@@ -67,8 +67,8 @@ it would give the answer away. Turn it off in
 
 ## Settings on connected hosts
 
-Background compaction and Compact when idle run on the machine that holds the chat. Saint sends both
-settings to each connected host when it connects and when you change them. The host needs a Saint
+Background compaction, Compact when idle and Check Claude usage apply on the machine that holds the
+chat. Saint sends these settings to each connected host when it connects and when you change them. The host needs a Saint
 version that knows the setting.
 
 ## Supported providers
@@ -87,6 +87,32 @@ gateway for one of them gets an error that lists the supported providers.
 
 Provider availability can differ between the current stable release and development builds. Use the
 provider settings in your installed Saint version as the authoritative list for that build.
+
+## Claude sign-in and usage
+
+Saint runs your own Claude Code with the login it keeps. It never sends a Claude token anywhere,
+never renews one, and does not pretend to be Claude Code. It only checks on this computer whether a
+saved login exists and is still valid.
+
+To show how much of your plan limits is left, Saint starts a short Claude Code session that sends no
+prompt and asks it. Each account is asked at most every 15 minutes, one after another; **Refresh**
+asks sooner, but not twice within a minute. If Claude Code cannot answer, the last values stay
+visible for up to an hour with a note. Claude Code marks this answer as experimental, so an update
+of it can make usage unavailable until Saint follows.
+
+Turn it off in **Settings → Usage → Check Claude usage**. Hubs that wait for quota then do not wait
+for Claude.
+
+## Antigravity usage and voice input
+
+Antigravity quota comes from `agy usage` (version 1.5.22 or newer), and only when you press
+**Refresh** in **Settings → Usage**: Google does not support apps that poll the quota of personal
+plans. Saint never reads the Antigravity token. The answer stays shown with its age for up to five
+hours or until Saint closes, and a window that has started anew is left out. A hub that waits for
+quota knows only this last answer. Signing in with a Gemini API key gives no quota.
+
+Voice input sends the recording to ChatGPT with the sign-in of your Codex CLI, and Saint names itself
+in that request.
 
 ## What Saint manages
 
@@ -216,6 +242,24 @@ account color dots as the model picker. Existing custom selections keep their ch
 Temporarily disabled accounts keep their saved selection and reappear when re-enabled.
 Usage checks follow each account's configured credentials; unassigned thread telemetry and
 provider-wide local totals are not used as a fallback for an individual account.
+
+### Messages during a running turn
+
+`thread.turn.start` with `intoLiveTurn` saves the message, keeps it in the server's queue and offers it
+to the running turn. It leaves the queue only when the provider reports that the agent read it, so a
+message is never lost or answered twice when the turn ends first.
+
+| Provider    | How the message reaches the turn        | What reports it as read                  |
+| ----------- | --------------------------------------- | ---------------------------------------- |
+| Claude      | user line on stdin, with its `uuid`     | `command_lifecycle` with state `started` |
+| Codex       | `turn/steer` with `clientUserMessageId` | `item/started` with that `clientId`      |
+| OpenCode 2  | session prompt with `delivery: "steer"` | `session.inbox.delivered`                |
+| OpenCode 1  | not supported; it runs as the next turn | –                                        |
+| Antigravity | not supported; it runs as the next turn | –                                        |
+
+`thread.message.send-now` interrupts the running turn and starts the next one with that message. An
+unread message is withdrawn from the provider before the interrupt (`cancel_queued` for Claude, the
+session inbox for OpenCode 2).
 
 ## Fast Tools in the Rust server
 

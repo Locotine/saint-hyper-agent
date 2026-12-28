@@ -286,13 +286,22 @@ or **Copy error** to copy every line. **Unblock thread** is available for provid
 quarantine; it abandons the ambiguous delivery rather than resending it. The error banner does
 not offer a generic Retry because an error message alone cannot prove that resending is safe.
 
-Messages queued above the composer while a turn runs are sent one by one after it completes.
+A message sent while a turn runs goes straight into the conversation and does not stop the agent. It
+says **Waiting to be read** until the agent reads it at its next pause, images included. **Send now**
+under it interrupts the current step, so the agent reads it right away and keeps the work done so
+far. Some messages wait for the turn to end instead: slash commands, a message sent with another
+model or access mode, and every message for a provider that cannot read during a turn (see
+[providers](providers.md#messages-during-a-running-turn)). After a Stop, waiting messages stay in the
+conversation and reach the agent together with your next message.
+
+Choose **Queue** in **Settings → Chat behavior → Follow-up behavior** to hold messages above the composer
+instead; Ctrl+Enter (Cmd+Enter on macOS) does the opposite of the setting for one message. Queued
+messages are sent one by one after the turn completes.
 If you press Stop, or the turn fails or hits a usage limit, the queue pauses instead: it
 stays visible with **Queue paused** and the reason. **Resume** sends the queue in order;
 **Edit** moves the next queued message back into the composer. Sending a new message
 yourself goes first, and the queue resumes once that turn completes. The pause is per
-thread and survives a reload. A message already shown in the conversation was accepted by
-the server rather than queued here, and the server still sends it after a Stop.
+thread and survives a reload.
 
 Turn off **Settings → General → Move sent messages to top** to keep new messages at the bottom
 of the conversation and follow replies as they stream.
@@ -480,6 +489,9 @@ when the two differ. Without a transcript file, the prompt says so and the agent
 status hints and the workspace. Start it from the thread header's handoff menu or the sidebar's
 **Handoff** submenu; the source provider can also be the target.
 
+When Saint closes in the middle of a handoff to a worktree or back, the next start finishes it or
+puts the changes back.
+
 A handoff does not remove the need to inspect the diff or verify the new provider's work.
 
 ## Git, checkpoints, and review
@@ -494,6 +506,10 @@ The intended loop is:
 4. Run verification.
 5. Commit only the intended changes.
 6. Push and open a pull request when appropriate.
+
+A project that is a folder inside a repository shows, stages, commits, and reverts only the files of
+that folder, with paths that start there. Stashes, branch handoffs, and pulls still cover the whole
+repository.
 
 Create PR can include uncommitted changes and create a feature branch from the default branch.
 When you supply a PR title, Saint also uses it as the commit message unless a separate commit

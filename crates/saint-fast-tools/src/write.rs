@@ -8,7 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::hashline::{compute_file_etag, is_likely_binary_bytes, split_file_text};
-use super::paths::{is_contained_path, normalize_workspace_path, write_workspace_file_atomic};
+use super::paths::{
+    is_contained_path, lock_workspace_writes, normalize_workspace_path, write_workspace_file_atomic,
+};
 use super::syntax::check_syntax_text;
 use super::{FastToolsError, FastToolsSyntaxResult, FAST_TOOLS_MAX_WRITE_BYTES};
 
@@ -116,6 +118,7 @@ pub fn execute_write_file(
 
     verify_nearest_existing_ancestor_contained(&canonical_root, &candidate, &relative_path)?;
 
+    let writing = lock_workspace_writes();
     let mut existed = false;
     #[cfg(unix)]
     let mut existing_mode: Option<u32> = None;
@@ -241,6 +244,7 @@ pub fn execute_write_file(
     }
 
     write_workspace_file_atomic(&write_target, bytes, existing_mode)?;
+    drop(writing);
     let new_etag = compute_file_etag(bytes);
     let total_lines = split_file_text(&request.content).lines.len();
     let syntax = check_syntax_text(&relative_path, &request.content);

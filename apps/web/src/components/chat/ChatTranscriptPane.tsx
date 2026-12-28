@@ -120,6 +120,7 @@ interface ChatTranscriptPaneProps {
   computerControlEnabled?: ComponentProps<typeof MessagesTimeline>["computerControlEnabled"];
   onEnableComputerControl?: ComponentProps<typeof MessagesTimeline>["onEnableComputerControl"];
   onRevertUserMessage: (messageId: MessageId) => void;
+  onSendMessageNow?: ComponentProps<typeof MessagesTimeline>["onSendMessageNow"];
   onUndoTurnFiles?: ComponentProps<typeof MessagesTimeline>["onUndoTurnFiles"];
   onRespondToAsyncUserInput?: ComponentProps<typeof MessagesTimeline>["onRespondToAsyncUserInput"];
   onEditUserMessage?: (messageId: MessageId, text: string) => boolean | Promise<boolean>;
@@ -225,6 +226,7 @@ export function ChatTranscriptPane({
   computerControlEnabled,
   onEnableComputerControl,
   onRevertUserMessage,
+  onSendMessageNow,
   onUndoTurnFiles,
   onEditUserMessage,
   onRespondToAsyncUserInput,
@@ -448,6 +450,7 @@ export function ChatTranscriptPane({
               {...(onEnableComputerControl ? { onEnableComputerControl } : {})}
               revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
               onRevertUserMessage={onRevertUserMessage}
+              onSendMessageNow={onSendMessageNow}
               {...(onUndoTurnFiles ? { onUndoTurnFiles } : {})}
               {...(onEditUserMessage ? { onEditUserMessage } : {})}
               {...(onRespondToAsyncUserInput ? { onRespondToAsyncUserInput } : {})}

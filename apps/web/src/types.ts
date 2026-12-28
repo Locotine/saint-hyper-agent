@@ -94,6 +94,8 @@ export interface ChatMessage {
   dispatchMode?: TurnDispatchMode;
   dispatchOrigin?: MessageDispatchOrigin;
   startsNewTurn?: boolean;
+  waiting?: boolean;
+  readAt?: string;
   turnId?: TurnId | null;
   createdAt: string;
   updatedAt?: string;

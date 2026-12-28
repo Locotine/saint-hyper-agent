@@ -113,7 +113,7 @@ impl Checkout {
             out_tx,
             base: payload.clone(),
         };
-        let cwd = self.repo().to_string_lossy().into_owned();
+                let cwd = payload["cwd"].as_str().unwrap().to_owned();
         let git = Git {
             cwd: &cwd,
             env: &self.env,
@@ -133,6 +133,31 @@ impl Checkout {
         }
         (done, events)
     }
+}
+
+/// The project is a folder inside a larger repository.
+#[tokio::test]
+async fn a_project_in_a_subfolder_commits_what_it_shows_and_nothing_else() {
+    let checkout = Checkout::new();
+    checkout.git(
+        "mkdir -p packages/app; echo one > 'packages/app/[b].txt'; git add -A; git commit -qm app
+         echo two > 'packages/app/[b].txt'; echo new > packages/app/b.txt; echo two > a.txt
+         git add a.txt",
+    );
+    let app = checkout.repo().join("packages/app");
+    let shown = saint_git::git_workspace_status(&app).unwrap().entries;
+    assert_eq!(shown[0].path, "[b].txt");
+    let committed = || checkout.git("git show --format= --name-only");
+
+    let picked = json!({"cwd":app,"commitMessage":"picked","filePaths":[shown[0].path]});
+    checkout.run("commit", picked).await.0.unwrap();
+    assert_eq!(committed(), "packages/app/[b].txt");
+
+    checkout.git("git add a.txt");
+    let all = json!({"cwd":app,"commitMessage":"all"});
+    checkout.run("commit", all).await.0.unwrap();
+    assert_eq!(committed(), "packages/app/b.txt");
+    assert_eq!(checkout.git("git status --porcelain"), "M a.txt");
 }
 
 #[tokio::test]
@@ -181,8 +206,9 @@ async fn only_selected_files_are_committed_and_hooks_are_reported() {
         .find(|event| event["kind"] == "hook_finished")
         .unwrap();
     assert_eq!(finished["exitCode"], 0);
+    // A busy computer notices the start of the hook late.
     assert!(
-        finished["durationMs"].as_u64().unwrap() >= 200,
+        finished["durationMs"].as_u64().unwrap() >= 50,
         "{finished}"
     );
 

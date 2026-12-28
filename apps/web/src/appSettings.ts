@@ -295,7 +295,9 @@ export const DEFAULT_TASKS_VIEW_MODE: TasksViewMode = "list";
 export type SidebarThreadSortOrder = typeof SidebarThreadSortOrder.Type;
 export const DEFAULT_SIDEBAR_THREAD_SORT_ORDER: SidebarThreadSortOrder = "created_at";
 export const DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST = false;
-export const FollowUpBehavior = Schema.Literals(["queue", "steer"]);
+/** What happens to a message sent while the agent works: it goes into the chat, where the agent
+ *  reads it at its next pause, or it waits above the composer until the turn has ended. */
+export const FollowUpMode = Schema.Literals(["send", "queue"]);
 /** The inbox status filter. Merged is the closed list narrowed to merged pull requests. */
 export const GitHubInboxStateFilter = Schema.Literals(["open", "closed", "merged"]);
 export type GitHubInboxStateFilter = typeof GitHubInboxStateFilter.Type;
@@ -317,11 +319,13 @@ export type GitHubInboxInvolvementFilter = typeof GitHubInboxInvolvementFilter.T
 export const GitHubLinkOpenTarget = Schema.Literals(["app", "browser", "external"]);
 export type GitHubLinkOpenTarget = typeof GitHubLinkOpenTarget.Type;
 export const DEFAULT_GITHUB_LINK_OPEN_TARGET: GitHubLinkOpenTarget = "app";
-export type FollowUpBehavior = typeof FollowUpBehavior.Type;
+export type FollowUpMode = typeof FollowUpMode.Type;
+/** A follow-up can also redirect the running turn, which only an explicit Steer does. */
+export type FollowUpDispatchMode = FollowUpMode | "steer";
 // Sound the chat message trail moves with (desktop on macOS).
 export const MessageTrailAudioSource = Schema.Literals(["off", "system", "microphone", "both"]);
 export type MessageTrailAudioSource = typeof MessageTrailAudioSource.Type;
-export const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "queue";
+export const DEFAULT_FOLLOW_UP_MODE: FollowUpMode = "send";
 /** Which account windows each app-rail usage ring draws: both, or only one of them. */
 export const RailUsageWindow = Schema.Literals(["both", "fiveHour", "weekly"]);
 export type RailUsageWindow = typeof RailUsageWindow.Type;
@@ -589,12 +593,14 @@ export const AppSettingsSchema = Schema.Struct({
   // command reachable elsewhere (keybinding, Environment panel, sidebar thread menu).
   showHeaderHandoff: Schema.Boolean.pipe(withDefaults(() => true)),
   showHeaderActions: Schema.Boolean.pipe(withDefaults(() => true)),
-  followUpBehavior: FollowUpBehavior.pipe(withDefaults(() => DEFAULT_FOLLOW_UP_BEHAVIOR)),
+  // Replaces `followUpBehavior`, whose stored value does not tell a choice from the old default.
+  followUpMode: FollowUpMode.pipe(withDefaults(() => DEFAULT_FOLLOW_UP_MODE)),
   voiceEnterBehavior: VoiceEnterBehavior.pipe(withDefaults(() => DEFAULT_VOICE_ENTER_BEHAVIOR)),
   // Client only: the composer asks the chat's host for a suggestion when this is on.
   enablePromptSuggestions: Schema.Boolean.pipe(withDefaults(() => true)),
   backgroundCompactionEnabled: Schema.Boolean.pipe(withDefaults(() => false)),
   idleCompactionEnabled: Schema.Boolean.pipe(withDefaults(() => false)),
+  claudeUsageChecksEnabled: Schema.Boolean.pipe(withDefaults(() => true)),
   enableAssistantStreaming: Schema.Boolean.pipe(withDefaults(() => true)),
   // Fold each finished turn's tool calls and intermediate messages behind one
   // "Worked for…" line. Off keeps every step of finished turns visible.
@@ -1567,6 +1573,7 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     sidechatExpiry: settings.sidechatExpiry,
     backgroundCompactionEnabled: settings.backgroundCompactionEnabled ?? false,
     idleCompactionEnabled: settings.idleCompactionEnabled ?? false,
+    claudeUsageChecksEnabled: settings.claudeUsageChecksEnabled ?? true,
     enableAssistantStreaming: settings.enableAssistantStreaming,
     enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
     keepAwakeMode: settings.keepAwakeMode,
@@ -1708,6 +1715,9 @@ export function appSettingsPatchToServerSettingsPatch(
   }
   if (typeof patch.idleCompactionEnabled === "boolean") {
     serverPatch.idleCompactionEnabled = patch.idleCompactionEnabled;
+  }
+  if (typeof patch.claudeUsageChecksEnabled === "boolean") {
+    serverPatch.claudeUsageChecksEnabled = patch.claudeUsageChecksEnabled;
   }
   if (hasOwn(patch, "enableAssistantStreaming")) {
     serverPatch.enableAssistantStreaming = Boolean(patch.enableAssistantStreaming);
@@ -1901,6 +1911,7 @@ export function buildInitialServerSettingsMigrationPatch(
     "defaultThreadEnvMode",
     "backgroundCompactionEnabled",
     "idleCompactionEnabled",
+    "claudeUsageChecksEnabled",
     "enableAssistantStreaming",
     "enableProviderUpdateChecks",
     "keepAwakeMode",
@@ -2431,17 +2442,15 @@ export function resolveAssistantDeliveryMode(
  * while a turn is live; Ctrl/Cmd+Enter temporarily selects the opposite mode.
  */
 export function resolveFollowUpDispatchMode(input: {
-  behavior: FollowUpBehavior;
+  behavior: FollowUpMode;
   hasLiveTurn: boolean;
   useOppositeBehavior?: boolean;
-}): FollowUpBehavior {
-  if (!input.hasLiveTurn) {
-    return "queue";
-  }
-  if (!input.useOppositeBehavior) {
+}): FollowUpMode {
+  // Without a live turn both start one. The server may still know of one, so it gets the choice.
+  if (!input.hasLiveTurn || !input.useOppositeBehavior) {
     return input.behavior;
   }
-  return input.behavior === "queue" ? "steer" : "queue";
+  return input.behavior === "queue" ? "send" : "queue";
 }
 
 export function getCustomBinaryPathForProvider(
@@ -2648,6 +2657,9 @@ export function useAppSettings() {
           await queryClient
             .invalidateQueries({ queryKey: githubInboxQueryKeys.all })
             .catch(() => undefined);
+        }
+        if (hasOwn(patch, "claudeUsageChecksEnabled")) {
+          await invalidateProviderUsageQueries(queryClient).catch(() => undefined);
         }
         if (hasOwn(patch, "disabledProviders")) {
           await refreshProvidersAfterEnablementChange();

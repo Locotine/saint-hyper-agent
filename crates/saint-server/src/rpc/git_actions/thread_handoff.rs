@@ -220,13 +220,11 @@ fn to_local(request: &Request) -> Result<Value, String> {
                 target
             } else {
                 let name = format!("saint/rescued-{}", &commit[..commit.len().min(8)]);
-                match git(worktree, &["branch", "--force", name.as_str(), commit.as_str()]) {
-                    Ok(_) => Some(name),
-                    Err(error) => {
-                        tracing::warn!(%error, "Could not rescue a detached-HEAD commit before handoff");
-                        target
-                    }
-                }
+                // Without it the commits would go with the worktree, so nothing moves.
+                git(worktree, &["branch", "--force", name.as_str(), commit.as_str()]).map_err(
+                    |error| format!("The worktree has commits without a branch, and they could not be given one: {error}"),
+                )?;
+                Some(name)
             }
         }
         _ => target,
@@ -591,6 +589,27 @@ mod tests {
         assert_eq!(moved["branch"], "saint/work");
         assert_eq!(branch(&cwd).unwrap().as_deref(), Some("main"));
         assert_eq!(repo.read(&worktree, "c.txt"), "not committed\n");
+    }
+
+    #[test]
+    fn commits_without_a_branch_get_one_or_stay_where_they_are() {
+        let repo = Repo::new();
+        let (worktree, back) = repo.in_worktree();
+        git(&worktree, &["checkout", "-q", "--detach"]).unwrap();
+        repo.write(&worktree, "b.txt", "loose\n");
+        repo.commit(&worktree, "loose");
+        let commit = head(&worktree).unwrap();
+        // A branch named `saint/rescued-<commit>/x` leaves no room for the one that is needed.
+        let blocked = format!("saint/rescued-{}/x", &commit[..8]);
+        git(&repo.cwd(), &["branch", &blocked]).unwrap();
+        let error = repo.run(&back).unwrap_err();
+        assert!(error.contains("commits without a branch"), "{error}");
+        assert_eq!(head(&worktree).as_deref(), Some(commit.as_str()));
+
+        git(&repo.cwd(), &["branch", "-D", &blocked]).unwrap();
+        repo.run(&back).unwrap();
+        assert_eq!(head(&repo.cwd()).as_deref(), Some(commit.as_str()));
+        assert_eq!(repo.read(&repo.cwd(), "b.txt"), "loose\n");
     }
 
     #[test]

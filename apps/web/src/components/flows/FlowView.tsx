@@ -41,12 +41,8 @@ import {
 import { cn } from "~/lib/utils";
 import { ensureLocalNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
-import {
-  FLOW_NODE_STATUS_LABEL,
-  FlowCanvas,
-  flowNodeStatusClassName,
-  type FlowCanvasSelection,
-} from "./FlowCanvas";
+import { FlowCanvas, FlowNodeStatusChip, type FlowCanvasSelection } from "./FlowCanvas";
+import { heldHandOffs } from "./flowAttention.logic";
 import {
   addFlowNode,
   blankFlowSpec,
@@ -636,6 +632,7 @@ function RunInspector({ view, selection }: { view: FlowRunView; selection: FlowC
   const nodeAction = (kind: FlowActionInput["action"]) => () =>
     action.mutate({ action: kind, nodeId: node.nodeId });
   const gate = node.lastGate ?? null;
+  const handOffs = heldHandOffs(view, node.nodeId);
   const effectiveModel =
     node.modelOverride ??
     flowNodeModelSelection(nodeSpec, view.run.modelSelection.provider) ??
@@ -644,12 +641,7 @@ function RunInspector({ view, selection }: { view: FlowRunView; selection: FlowC
     <>
       <div className="flex flex-col gap-1">
         <p className="text-ui-lg font-medium">{nodeSpec.role}</p>
-        <StatusChip
-          pulse={node.status === "running" || node.status === "gating"}
-          className={flowNodeStatusClassName(node.status)}
-        >
-          {node.nodeId} · {FLOW_NODE_STATUS_LABEL[node.status]} · attempt {node.attempts}
-        </StatusChip>
+        <FlowNodeStatusChip run={node} before={node.nodeId} after={` · attempt ${node.attempts}`} />
         <p className="flex items-center gap-1.5 text-ui-sm text-muted-foreground">
           <ProviderIcon provider={effectiveModel.provider} className="size-3.5 shrink-0" />
           <span className="truncate">
@@ -672,6 +664,16 @@ function RunInspector({ view, selection }: { view: FlowRunView; selection: FlowC
             Open chat
           </Button>
         ) : null}
+        {handOffs.map((edge) => (
+          <Button
+            key={edgeKey(edge)}
+            size="xs"
+            disabled={action.isPending}
+            onClick={() => action.mutate({ action: "approveEdge", from: edge.from, to: edge.to })}
+          >
+            {handOffs.length > 1 ? `Approve hand-off from ${edge.from}` : "Approve hand-off"}
+          </Button>
+        ))}
         {node.status === "needs_you" ? (
           <Button size="xs" disabled={action.isPending} onClick={nodeAction("approveNode")}>
             Approve

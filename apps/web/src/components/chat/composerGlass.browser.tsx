@@ -7,6 +7,7 @@ import { ComposerColumnFrame } from "./ComposerColumnFrame";
 import { ComposerMenuPanel } from "./ComposerMenuPanel";
 import { ComposerStackedPanel } from "./ComposerStackedPanel";
 import {
+  APP_TRANSLUCENT_POPUP_SURFACE_CLASS_NAME,
   COMPOSER_COMMAND_MENU_FLOATING_WRAPPER_CLASS_NAME,
   COMPOSER_INPUT_SURFACE_CLASS_NAME,
 } from "./composerPickerStyles";
@@ -23,6 +24,7 @@ beforeEach(() => {
       "data-window-transparent",
       "data-window-material",
       "data-window-translucency",
+      "data-backdrop-blur",
     ].map((name) => [name, root.getAttribute(name)]),
   );
   root.style.setProperty("--popover", "rgb(40, 50, 60)");
@@ -144,6 +146,39 @@ describe("chat composer on sidebar-only macOS glass", () => {
         .poll(() => fillAlpha(surface(name)))
         .toBeCloseTo(name === "composer" ? 0.4 : 0.2, 2);
     }
+  });
+});
+
+describe("surfaces without backdrop blur (Linux desktop)", () => {
+  function NoBlurFixture() {
+    return (
+      <>
+        <ComposerFixture />
+        <div className={APP_TRANSLUCENT_POPUP_SURFACE_CLASS_NAME} data-testid="popup" />
+        <button type="button" className="backdrop-blur-md" data-testid="utility" />
+      </>
+    );
+  }
+
+  it.each(["light", "dark"])("drops every blur and uses dense fills in %s mode", async (theme) => {
+    root.classList.toggle("dark", theme === "dark");
+    root.dataset.windowMaterial = "opaque";
+    root.dataset.windowTranslucency = "none";
+    await render(<NoBlurFixture />, { container: appRoot });
+    const popup = appRoot.querySelector<HTMLElement>('[data-testid="popup"]')!;
+    const utility = appRoot.querySelector<HTMLElement>('[data-testid="utility"]')!;
+    expect(getComputedStyle(popup, "::before").backdropFilter).not.toBe("none");
+    expect(getComputedStyle(utility).backdropFilter).not.toBe("none");
+
+    root.dataset.backdropBlur = "off";
+    for (const element of appRoot.querySelectorAll("*")) {
+      for (const pseudo of [undefined, "::before", "::after"]) {
+        expect(getComputedStyle(element, pseudo).backdropFilter).toBe("none");
+      }
+    }
+    await expect.poll(() => fillAlpha(surface("composer"))).toBeGreaterThanOrEqual(0.9);
+    await expect.poll(() => fillAlpha(surface("stacked"))).toBeGreaterThanOrEqual(0.75);
+    await expect.poll(() => fillAlpha(popup)).toBeGreaterThanOrEqual(0.95);
   });
 });
 

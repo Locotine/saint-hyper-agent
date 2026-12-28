@@ -7,6 +7,8 @@
    restyled the full app. Anchoring the same condition as `:where(group):has(…) &`
    matches the same elements with the same specificity and keeps invalidation local. */
 @custom-variant project-header-focus (:where(.group\/project-header):has(:focus-visible) &);
+/* Denser fills for glass that has no blur behind it; see "No backdrop blur" below. */
+@custom-variant no-blur (:where(:root[data-backdrop-blur="off"]) &);
 @custom-variant menu-item-has-action (:where(.group\/menu-item):has([data-sidebar="menu-action"]) &);
 
 @theme inline {
@@ -3569,6 +3571,35 @@ diffs-container {
   mask-image:
     var(--scroll-edge-fade-edges), var(--scroll-edge-fade-layer, linear-gradient(#000, #000)),
     var(--scroll-edge-fade-glass);
+}
+
+/* ─── No backdrop blur (Linux desktop) ────────────────────────────────────────────
+   WebKitGTK can freeze the window when a blurred element appears during a scroll, see
+   lib/desktopBackdropBlur.ts. The rule covers every element, so a blur added later is
+   covered too. Surfaces that relied on the blur to hide the content behind them get
+   the dense fills that translucent windows already use; those windows keep their own
+   overlay fills above. */
+:root[data-backdrop-blur="off"] *,
+:root[data-backdrop-blur="off"] *::before,
+:root[data-backdrop-blur="off"] *::after,
+:root[data-backdrop-blur="off"] *::backdrop {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-backdrop-blur="off"] {
+  --composer-glass-filter: none;
+  --composer-glass-opacity: 92%;
+  --composer-glass-stacked-opacity: 80%;
+}
+
+:root[data-backdrop-blur="off"]:not([data-window-material="translucent"])
+  :is(.app-popup-surface, .composer-picker-menu-surface) {
+  background: color-mix(in srgb, var(--popover) 96%, transparent);
+}
+
+:root[data-backdrop-blur="off"] .chat-generated-image__overlay-pill {
+  background: color-mix(in srgb, #000 75%, transparent);
 }
 
 /* Recessed track: a hairline border + faint inner shadow read the base as a sunken

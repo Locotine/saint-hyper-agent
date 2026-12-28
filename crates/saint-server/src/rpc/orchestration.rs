@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     async_questions, attachment_cleanup,
+    provider_runtime::LiveMessage,
     rpc::{server_and_provider::load_settings, spawn_broadcast_stream, validate_effort_value},
     rpc_ws::{encode_chunk, RpcError, RpcOutcome},
     AppState,
@@ -38,6 +39,7 @@ pub(super) mod effort_router;
 mod first_turn_names;
 pub mod idle_compaction;
 pub mod goals;
+mod history;
 mod claude_hooks;
 pub(crate) mod claude_inspect;
 pub(crate) mod claude_live;
@@ -47,7 +49,11 @@ mod claude_requests;
 mod codex_requests_tests;
 #[cfg(all(test, unix))]
 mod opencode_tests;
+#[cfg(all(test, unix))]
+mod waiting_messages_tests;
+mod project_folder;
 mod provider_handoff;
+
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
 mod checkpoint_revert;
@@ -846,21 +852,9 @@ pub(crate) async fn dispatch_command_scoped(
                 crate::project_agent::ensure_group_workspace_instructions(&candidate);
                 normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate))
             } else {
-                let p = Path::new(raw_root);
-                // A relative path would resolve against the server's own working directory and
-                // silently create a project folder there (and `create_dir_all` would materialize
-                // it). Only an absolute path names a real location the user meant.
-                if !p.is_absolute() {
-                    return Err(RpcError::with_code(
-                        format!("Project path must be an absolute path: {raw_root}"),
-                        "ORCHESTRATION_COMMAND_REJECTED",
-                    ));
-                }
-                if !p.exists() && create_if_missing {
-                    std::fs::create_dir_all(p).map_err(|error| {
-                        RpcError::new(format!("Failed to create workspace directory: {error}"))
-                    })?;
-                }
+                                let p = Path::new(raw_root);
+                let root = project_folder::existing(raw_root, create_if_missing)?;
+
                 let chats = &state.config.chat_workspace_root;
                 if kind == "chat" && create_if_missing && p != chats && p.starts_with(chats) {
                     for folder in ["work", "outputs"] {
@@ -875,23 +869,9 @@ pub(crate) async fn dispatch_command_scoped(
                         RpcError::new(format!("Failed to create workspace directory: {error}"))
                     })?;
                 }
-                if !p.exists() {
-                    return Err(RpcError::with_code(
-                        format!("Project directory does not exist: {raw_root}"),
-                        "ORCHESTRATION_COMMAND_REJECTED",
-                    ));
-                }
-                normalize_display_path(
-                    &std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
-                )
+                                root
             };
 
-            if !Path::new(&workspace_root).is_dir() {
-                return Err(RpcError::with_code(
-                    format!("Project directory does not exist: {workspace_root}"),
-                    "ORCHESTRATION_COMMAND_REJECTED",
-                ));
-            }
 
             let default_model_val = payload
                 .get("defaultModelSelection")
@@ -976,7 +956,14 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing projectId."))?;
             let title = payload.get("title").and_then(Value::as_str);
-            let workspace_root = payload.get("workspaceRoot").and_then(Value::as_str);
+                        let create = payload["createWorkspaceRootIfMissing"] == true;
+            let workspace_root = payload
+                .get("workspaceRoot")
+                .and_then(Value::as_str)
+                .map(|root| project_folder::existing(root, create))
+                .transpose()?;
+            let workspace_root = workspace_root.as_deref();
+            let mut moving = Vec::new();
             let kind = payload.get("kind").and_then(Value::as_str);
             let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
             let scripts_json = payload.get("scripts").map(Value::to_string);
@@ -998,9 +985,39 @@ pub(crate) async fn dispatch_command_scoped(
                             workspace_root
                                 .or_else(|| project["workspaceRoot"].as_str())
                                 .unwrap_or(""),
-                            project.get("additionalFolders"),
+                                                        project.get("additionalFolders"),
                         )?;
+                        let old = project["workspaceRoot"].as_str().unwrap_or_default();
+                        if let Some(root) = workspace_root.filter(|root| *root != old) {
+                            let owner = project["ownerClientId"].as_str();
+                            let user = db
+                                .find_project_by_workspace_root_for_owner(root, owner)
+                                .map_err(db_error)?;
+                            if let Some(user) = user.filter(|user| user != project_id) {
+                                return Err(RpcError::with_code(
+                                    format!(
+                                        "Orchestration command invariant failed (project.meta.update): Project '{user}' already uses workspace root '{root}'."
+                                    ),
+                                    "ORCHESTRATION_COMMAND_REJECTED",
+                                ));
+                            }
+                            if project["kind"] == "project" {
+                                let threads = db.list_threads_shell_json().map_err(db_error)?;
+                                moving = project_folder::threads_that_move(
+                                    &threads, project_id, old, root,
+                                )?;
+                            }
+                        }
                     }
+                }
+                let saving = db.connection().unchecked_transaction().map_err(db_error)?;
+                for (thread_id, folder) in &moving {
+                    let folder = Some(Some(folder.as_str()));
+                    db.update_thread_meta_patch(
+                        thread_id, None, None, None, None, folder, None, None, None, None, None,
+                        &now,
+                    )
+                    .map_err(db_error)?;
                 }
                 db.update_project_meta(
                     project_id,
@@ -1010,11 +1027,13 @@ pub(crate) async fn dispatch_command_scoped(
                     default_model_patch.as_ref().map(|o| o.as_deref()),
                     scripts_json.as_deref(),
                     is_pinned,
-                    space_id_patch,
+                                        space_id_patch,
                     &now,
                 )
                 .map_err(|e| RpcError::new(e.to_string()))?;
+                saving.commit().map_err(db_error)?;
             }
+
 
             let mut ev_payload = json!({ "projectId": project_id, "updatedAt": now });
             for key in [
@@ -1026,11 +1045,14 @@ pub(crate) async fn dispatch_command_scoped(
                 "isPinned",
                 "spaceId",
             ] {
-                if let Some(v) = payload.get(key) {
+                                if let Some(v) = payload.get(key) {
                     ev_payload[key] = v.clone();
                 }
             }
-            let seq = emit_domain_event(
+            if let Some(root) = workspace_root {
+                ev_payload["workspaceRoot"] = json!(root);
+            }
+            let mut seq = emit_domain_event(
                 &state,
                 "project",
                 project_id,
@@ -1039,6 +1061,17 @@ pub(crate) async fn dispatch_command_scoped(
                 ev_payload,
             );
             emit_shell_project_upserted(&state, project_id, seq);
+            for (thread_id, folder) in moving {
+                seq = emit_domain_event(
+                    &state,
+                    "thread",
+                    &thread_id,
+                    "thread.meta-updated",
+                    command_id,
+                    json!({ "threadId": thread_id, "workingDirectory": folder, "updatedAt": now }),
+                );
+                emit_shell_thread_upserted(&state, &thread_id, seq);
+            }
             record_command_receipt(&state, command_id, "project", project_id, seq);
             Ok(json!({ "sequence": seq }))
         }
@@ -1231,7 +1264,7 @@ pub(crate) async fn dispatch_command_scoped(
             let turn_id = payload.get("turnId").and_then(Value::as_str);
             goals::pause(&state, thread_id);
             state.computer.stop(&state, thread_id);
-            state.turn_runtime.clear_queued_turns(&state, thread_id).await;
+            drop_waiting_messages(&state, thread_id).await;
             // The end of a subagent settles its thread; the turn around it goes on.
             let stopped = turn_tasks::stop_subagent(&state, thread_id).await;
             if !stopped && turn_tasks::runs_for_its_parent(&state, thread_id) {
@@ -1268,6 +1301,44 @@ pub(crate) async fn dispatch_command_scoped(
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
         }
+        "thread.message.send-now" => {
+            let field = |name: &str| {
+                let value = payload.get(name).and_then(Value::as_str);
+                value.ok_or_else(|| RpcError::new(format!("Missing {name}.")))
+            };
+            let (thread_id, message_id) = (field("threadId")?, field("messageId")?);
+            if !state.turn_runtime.bring_forward(thread_id, message_id).await {
+                let known = match state.db.as_ref().and_then(|db| db.lock().ok()) {
+                    Some(db) => db.thread_message_json(thread_id, message_id).map_err(db_error)?,
+                    None => None,
+                };
+                if known.is_none() {
+                    return Err(RpcError::with_code(
+                        format!("Orchestration command invariant failed ({cmd_type}): Message '{message_id}' does not exist in this chat."),
+                        "ORCHESTRATION_COMMAND_REJECTED",
+                    ));
+                }
+                // The agent read it, or its turn started, before the click arrived.
+                let seq = match state.db.as_ref().and_then(|db| db.lock().ok()) {
+                    Some(db) => db.orchestration_max_sequence().map_err(db_error)?.max(0),
+                    None => 0,
+                };
+                record_command_receipt(&state, command_id, "thread", thread_id, seq);
+                return Ok(json!({ "sequence": seq }));
+            }
+            let seq = emit_domain_event(
+                &state,
+                "thread",
+                thread_id,
+                "thread.turn-interrupt-requested",
+                command_id,
+                json!({ "threadId": thread_id, "createdAt": now }),
+            );
+            // The turn that ends starts the message at the front of the queue.
+            cancel_active_turn(&state, thread_id).await;
+            record_command_receipt(&state, command_id, "thread", thread_id, seq);
+            Ok(json!({ "sequence": seq }))
+        }
         "thread.session.stop" => {
             let thread_id = payload
                 .get("threadId")
@@ -1275,7 +1346,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             goals::pause(&state, thread_id);
             state.computer.stop(&state, thread_id);
-            state.turn_runtime.clear_queued_turns(&state, thread_id).await;
+            drop_waiting_messages(&state, thread_id).await;
             cache_review::drop_held(&state, thread_id);
             // First, so the cancelled turn stops its Claude process instead of keeping it.
             forget_claude_session(&state, thread_id);
@@ -1538,7 +1609,9 @@ pub(crate) async fn dispatch_command_scoped(
                             "Missing messageId for edit-and-resend.",
                             "ORCHESTRATION_COMMAND_REJECTED",
                         )
-                    })?;
+                    })?
+                    .to_string();
+                let target_msg_id = target_msg_id.as_str();
                 if state.turn_runtime.has_active_turn(thread_id).await {
                     return Err(RpcError::with_code(
                         "Cannot edit and resend while a turn is running.",
@@ -1566,12 +1639,37 @@ pub(crate) async fn dispatch_command_scoped(
                             "ORCHESTRATION_COMMAND_REJECTED",
                         ));
                     }
-                    let (r_msgs, r_turns_vec) = db.messages_and_turns(thread_id, &msgs[target_idx..]);
-                    db.delete_thread_messages_by_ids(thread_id, &r_msgs).map_err(db_error)?;
-                    db.delete_thread_turns_by_ids(thread_id, &r_turns_vec).map_err(db_error)?;
-                    db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec).map_err(db_error)?;
-                    db.clear_provider_session_runtime(thread_id).map_err(db_error)?;
-                    (r_msgs, r_turns_vec)
+                    keep_message_context(&mut payload, &msgs[target_idx], target_msg_id);
+                    let message = &payload["message"];
+                    // A file that is gone fails here, while the original message is still there.
+                    let attachments = message["attachments"].as_array().map_or(&[][..], Vec::as_slice);
+                    AttachmentInputs::read(&state.config.attachments_dir, attachments)?;
+                    let list = |field: &str| {
+                        let items = message[field].as_array().filter(|items| !items.is_empty());
+                        items.map(|items| json!(items).to_string())
+                    };
+                    let (files, skills, mentions) = (list("attachments"), list("skills"), list("mentions"));
+                    // The new message takes the place of the old one at once: its attachments stay
+                    // in use throughout, and a crash before the turn starts loses nothing.
+                    db.roll_back_messages(thread_id, &msgs[target_idx..], |db| {
+                        db.upsert_thread_message_full(
+                            thread_id,
+                            target_msg_id,
+                            None,
+                            "user",
+                            message["text"].as_str().unwrap_or_default(),
+                            false,
+                            files.as_deref(),
+                            skills.as_deref(),
+                            mentions.as_deref(),
+                            "native",
+                            Some("queue"),
+                            Some("user"),
+                            &now,
+                            &now,
+                        )
+                    })
+                    .map_err(db_error)?
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -1702,60 +1800,7 @@ pub(crate) async fn dispatch_command_scoped(
             } = AttachmentInputs::read(&state.config.attachments_dir, &attachments)?;
             append_attached_files(&mut base_prompt, &file_lines);
 
-            // If this is the first turn on a forked/handed-off thread (no provider session cursor yet),
-            // prepend prior transcript bootstrap context so the new provider knows the conversation so far.
-            let full_prompt = {
-                let needs_bootstrap =
-                    load_persisted_resume_id(&state, thread_id, &provider).is_none();
-                if needs_bootstrap {
-                    let bootstrap = state.db.as_ref().and_then(|db_mutex| {
-                        let db = db_mutex.lock().ok()?;
-                        let thread = db.get_thread_json(thread_id).ok().flatten()?;
-                        let msgs = thread.get("messages").and_then(Value::as_array)?;
-                        let has_imported = msgs.iter().any(|m| {
-                            matches!(
-                                m.get("source").and_then(Value::as_str),
-                                Some("fork-import" | "handoff-import")
-                            )
-                        });
-                        let handoff_ctx = thread
-                            .get("activities")
-                            .and_then(Value::as_array)
-                            .and_then(|acts| {
-                                acts.iter()
-                                    .rev()
-                                    .find(|a| {
-                                        a.get("kind").and_then(Value::as_str)
-                                            == Some("provider.handoff")
-                                    })
-                                    .and_then(|a| {
-                                        a.pointer("/payload/contextText").and_then(Value::as_str)
-                                    })
-                                    .map(ToString::to_string)
-                            });
-                        if let Some(ctx) = handoff_ctx {
-                            return Some(ctx);
-                        }
-                        // After an edit/resend or checkpoint revert the provider session is
-                        // cleared, so the next turn starts with no cursor. Rebuild the prior
-                        // transcript as bootstrap context from whatever messages remain — not only
-                        // for fork/handoff imports — otherwise the agent forgets the whole
-                        // conversation the user can still see on screen. Empty history yields None.
-                        let t_title = thread["title"].as_str().unwrap_or("Thread");
-                        let reason = if has_imported { "fork/handoff" } else { "edit/revert" };
-                        crate::provider_runtime::build_handoff_bootstrap_context(
-                            t_title, reason, msgs,
-                        )
-                    });
-                    if let Some(ctx) = bootstrap {
-                        format!("{ctx}\n\n{base_prompt}")
-                    } else {
-                        base_prompt
-                    }
-                } else {
-                    base_prompt
-                }
-            };
+            let full_prompt = base_prompt;
 
             if let Some(answer) = &answer {
                 answer
@@ -1787,21 +1832,27 @@ pub(crate) async fn dispatch_command_scoped(
             let waits_for_tasks = payload["waitsForTasks"] == true
                 || dispatch_origin.is_some_and(|origin| origin != "user");
 
+            // The message waits in the chat and the running turn reads it at its next pause. One
+            // that asks for something only the start of a turn can give waits for a turn of its own.
+            let into_live_turn = payload["intoLiveTurn"] == true
+                && dispatch_mode == "queue"
+                && dispatch_origin == Some("user");
+            let joins_live_turn = into_live_turn
+                && source_proposed_plan.is_none()
+                && !crate::harness_policy::is_native_slash_command(message_text);
+
             // Live steer fast path: Codex app-server (`turn/steer`) and Claude stream-json stdin
             // take the message without tearing down the active turn.
             let steer_attempt = if active_turn_running
-                && (dispatch_mode == "steer" || seemed_idle)
-                && image_attachments.is_empty()
+                && (dispatch_mode == "steer" || (seemed_idle && !into_live_turn))
             {
-                Some(
-                    state
-                        .turn_runtime
-                        .try_steer_active_turn(
-                            thread_id,
-                            &goals::with_goal(&state, thread_id, full_prompt.clone()),
-                        )
-                        .await,
-                )
+                let message = crate::provider_runtime::LiveMessage {
+                    waiting_id: None,
+                    text: goals::with_goal(&state, thread_id, full_prompt.clone()),
+                    images: image_attachments.clone(),
+                };
+                let runtime = &state.turn_runtime;
+                Some(runtime.try_steer_active_turn(thread_id, message).await)
             } else {
                 None
             };
@@ -1815,9 +1866,9 @@ pub(crate) async fn dispatch_command_scoped(
                         "user",
                         message_text,
                         false,
-                        None,
-                        None,
-                        None,
+                        saved_list(&attachments).as_deref(),
+                        saved_list(&skills).as_deref(),
+                        saved_list(&mentions).as_deref(),
                         message_source,
                         Some("steer"),
                         dispatch_origin,
@@ -1841,7 +1892,7 @@ pub(crate) async fn dispatch_command_scoped(
                         "turnId": Value::Null,
                         "streaming": false,
                         "source": message_source,
-                        "attachments": [],
+                        "attachments": attachments,
                         "dispatchMode": "steer",
                         "dispatchOrigin": dispatch_origin,
                         "startsNewTurn": false,
@@ -1857,19 +1908,18 @@ pub(crate) async fn dispatch_command_scoped(
             state.computer.remember(&turn_id, computer);
 
             // Queue path:
-            // - `dispatchMode == "queue"`: enqueue behind the active turn without interrupting.
+            // - `dispatchMode == "queue"`: enqueue behind the active turn without interrupting. With
+            //   `intoLiveTurn` the active turn is offered the message as well and takes it out of
+            //   the queue once the agent has read it.
             // - `dispatchMode == "steer"` when live native steer was not possible (e.g. Antigravity/ACP
             //   where `supportsNativeTurnSteering == false`): enqueue the steer turn AND request interrupt
             //   of the active turn so the queued steer immediately takes over as soon as it stops.
             if active_turn_running {
                 if let Some(db_mutex) = &state.db {
                     let db = db_mutex.lock().unwrap();
-                    let att_json = (!attachments.is_empty())
-                        .then(|| Value::Array(attachments.clone()).to_string());
-                    let sk_json =
-                        (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
-                    let mn_json =
-                        (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
+                    let att_json = saved_list(&attachments);
+                    let sk_json = saved_list(&skills);
+                    let mn_json = saved_list(&mentions);
                     db.upsert_thread_message_full(
                         thread_id,
                         &message_id,
@@ -1900,6 +1950,7 @@ pub(crate) async fn dispatch_command_scoped(
                     "dispatchMode": dispatch_mode,
                     "dispatchOrigin": dispatch_origin,
                     "startsNewTurn": true,
+                    "waiting": true,
                     "createdAt": now,
                     "updatedAt": now,
                 });
@@ -1934,6 +1985,7 @@ pub(crate) async fn dispatch_command_scoped(
                         "messageId": message_id,
                         "turnId": turn_id,
                         "position": state.turn_runtime.queued_turn_count(thread_id).await + 1,
+                        "intoLiveTurn": into_live_turn,
                         "modelSelection": effective_model_selection,
                         "runtimeMode": effective_runtime_mode,
                         "interactionMode": effective_interaction_mode,
@@ -1968,9 +2020,11 @@ pub(crate) async fn dispatch_command_scoped(
                             dispatch_origin: dispatch_origin.map(ToString::to_string),
                             source_proposed_plan,
                             waits_for_tasks,
+                            joins_live_turn,
                         },
                     )
                     .await;
+                state.turn_runtime.offer_waiting(&state, thread_id).await;
                 // A turn that is already closing finishes on its own; interrupting it would
                 // discard a complete answer, so the steer simply runs next.
                 let turn_closing =
@@ -2014,12 +2068,9 @@ pub(crate) async fn dispatch_command_scoped(
                 turn_start_session(None, thread_id, &provider, &provider_instance_id, &turn_id);
             if let Some(db_mutex) = &state.db {
                 let db = db_mutex.lock().unwrap();
-                let att_json = (!attachments.is_empty())
-                    .then(|| Value::Array(attachments.clone()).to_string());
-                let sk_json =
-                    (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
-                let mn_json =
-                    (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
+                let att_json = saved_list(&attachments);
+                    let sk_json = saved_list(&skills);
+                    let mn_json = saved_list(&mentions);
                 if let Err(error) = db.upsert_thread_message_full(
                     thread_id,
                     &message_id,
@@ -2220,6 +2271,7 @@ pub(crate) async fn dispatch_command_scoped(
                     dispatch_origin: dispatch_origin.map(ToString::to_string),
                     source_proposed_plan: held_plan,
                     waits_for_tasks,
+                    joins_live_turn: false,
                 };
                 let held = cache_review::hold(&state, thread_id, turn, requested_seq, &assessment)?;
                 emit_shell_thread_upserted(&state, thread_id, held);
@@ -2281,12 +2333,8 @@ pub(crate) async fn dispatch_command_scoped(
                 if let Some(target_idx) = msgs.iter().position(|m| {
                     m["id"].as_str() == Some(message_id) && m["role"].as_str() == Some("user")
                 }) {
-                    let (r_msgs, r_turns_vec) = db.messages_and_turns(thread_id, &msgs[target_idx..]);
-                    db.delete_thread_messages_by_ids(thread_id, &r_msgs).map_err(db_error)?;
-                    db.delete_thread_turns_by_ids(thread_id, &r_turns_vec).map_err(db_error)?;
-                    db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec).map_err(db_error)?;
-                    db.clear_provider_session_runtime(thread_id).map_err(db_error)?;
-                    (r_msgs, r_turns_vec)
+                    db.roll_back_messages(thread_id, &msgs[target_idx..], |_| Ok(()))
+                        .map_err(db_error)?
                 } else {
                     (Vec::new(), Vec::new())
                 }
@@ -3150,15 +3198,13 @@ fn resolve_thread_execution_context(
                 if interaction_mode.is_none() {
                     interaction_mode = thread["interactionMode"].as_str().map(ToString::to_string);
                 }
-                cwd = thread["worktreePath"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                                cwd = crate::agent_gateway::thread_write_tools::thread_worktree_cwd(&thread)
                     .or_else(|| {
                         thread["workingDirectory"]
                             .as_str()
                             .filter(|s| !s.trim().is_empty())
-                    })
-                    .map(ToString::to_string);
+                            .map(ToString::to_string)
+                    });
                 if cwd.is_none() {
                     if let Some(pid) = thread["projectId"].as_str() {
                         if let Ok(Some(proj)) = db.get_project_json(pid) {
@@ -3254,6 +3300,7 @@ fn start_woken_turn(turn_id: String, process: claude_live::ClaudeProcess) {
         dispatch_origin: None,
         source_proposed_plan: None,
         waits_for_tasks: false,
+        joins_live_turn: false,
     };
     start_turn_execution(state, &thread_id, turn, Some(Box::new(process)));
 }
@@ -3263,6 +3310,17 @@ fn announce_message_turn(
     state: &AppState,
     thread_id: &str,
     queued: &crate::provider_runtime::QueuedTurnItem,
+) {
+    let started = json!({ "turnId": queued.turn_id, "startsNewTurn": true });
+    announce_message(state, thread_id, queued, started);
+}
+
+/// Sends the stored message of a queued turn again, with `changes`.
+fn announce_message(
+    state: &AppState,
+    thread_id: &str,
+    queued: &crate::provider_runtime::QueuedTurnItem,
+    changes: Value,
 ) {
     let message = state.db.as_ref().and_then(|db| {
         let db = db.lock().ok()?;
@@ -3275,8 +3333,7 @@ fn announce_message_turn(
     fields.remove("id");
     fields.insert("threadId".into(), json!(thread_id));
     fields.insert("messageId".into(), json!(queued.message_id));
-    fields.insert("turnId".into(), json!(queued.turn_id));
-    fields.insert("startsNewTurn".into(), json!(true));
+    fields.extend(changes.as_object().cloned().unwrap_or_default());
     emit_domain_event(
         state,
         "thread",
@@ -3285,6 +3342,26 @@ fn announce_message_turn(
         queued.command_id.as_deref(),
         message,
     );
+}
+
+/// The agent read a waiting message in the middle of its turn: the message leaves the queue and
+/// the chat shows it where it was read.
+pub(crate) async fn waiting_message_read(state: &AppState, thread_id: &str, message_id: &str) {
+    let Some(queued) = state.turn_runtime.take_waiting(thread_id, message_id).await else {
+        return;
+    };
+    if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+        warn_unsaved("queue state", db.waiting_message_read(thread_id, message_id));
+    }
+    announce_message(state, thread_id, &queued, json!({ "startsNewTurn": false }));
+}
+
+/// Empties the queue because the user stops the thread. The messages stay in the chat, and the
+/// next turn hands them over.
+async fn drop_waiting_messages(state: &AppState, thread_id: &str) {
+    for queued in state.turn_runtime.clear_queued_turns(state, thread_id).await {
+        announce_message(state, thread_id, &queued, json!({}));
+    }
 }
 
 fn start_turn_execution(
@@ -4403,6 +4480,43 @@ pub async fn handle_with_scope(
 // Real Streaming Provider Execution (Claude, Antigravity `agy`, Codex, CLIs)
 // ---------------------------------------------------------------------------
 
+/// How a message's attachments, skills or mentions are stored; none is no value.
+fn saved_list(items: &[Value]) -> Option<String> {
+    (!items.is_empty()).then(|| json!(items).to_string())
+}
+
+/// An edit sends only the new text. The message keeps its attachments, and the skills and mentions
+/// the new text still names.
+fn keep_message_context(payload: &mut Value, original: &Value, message_id: &str) {
+    let text = ["/message/text", "/text", "/prompt"]
+        .iter()
+        .find_map(|path| payload.pointer(path).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    let named = |item: &&Value| {
+        let names: Vec<&str> = ["name", "label", "path", "id"]
+            .iter()
+            .filter_map(|field| item[*field].as_str())
+            .collect();
+        names.is_empty() || names.iter().any(|name| text.contains(name))
+    };
+    let kept = |field: &str| -> Vec<Value> {
+        let items = original[field].as_array().into_iter().flatten();
+        items.filter(named).cloned().collect()
+    };
+    let mut message = json!({
+        "messageId": message_id,
+        "attachments": original["attachments"].as_array().cloned().unwrap_or_default(),
+        "skills": kept("skills"),
+        "mentions": kept("mentions"),
+    });
+    for (field, value) in payload["message"].as_object().into_iter().flatten() {
+        message[field] = value.clone();
+    }
+    message["text"] = json!(text);
+    payload["message"] = message;
+}
+
 /// What a turn gives its provider of a message's attachments.
 #[derive(Default)]
 struct AttachmentInputs {
@@ -5233,23 +5347,34 @@ async fn send_task_request(
 /// Writes a steer message to Claude's stream-json stdin; its answer is awaited from then on.
 async fn write_claude_steer(
     pipe: &mut tokio::process::ChildStdin,
-    text: &str,
+    steer: LiveMessage,
     unanswered: &mut claude_live::Unanswered,
 ) {
-    let line = build_claude_stream_json_user_line(text, &[]);
+    let line = build_claude_stream_json_user_line(&steer.text, &steer.images);
     if write_claude_line(pipe, &line).await.is_ok() {
-        unanswered.sent(&line);
+        unanswered.sent(&line, steer.waiting_id);
+    }
+}
+
+/// Shows the waiting messages Claude has read, as `line` tells.
+async fn note_claude_reads(
+    req: &LiveTurnRequest,
+    unanswered: &mut claude_live::Unanswered,
+    line: &Value,
+) {
+    for id in unanswered.read_by(line) {
+        waiting_message_read(&req.state, &req.thread_id, &id).await;
     }
 }
 
 /// Hands Claude the steers that wait.
 async fn deliver_claude_steers(
-    steers: &mut mpsc::UnboundedReceiver<String>,
+    steers: &mut mpsc::UnboundedReceiver<LiveMessage>,
     pipe: &mut tokio::process::ChildStdin,
     unanswered: &mut claude_live::Unanswered,
 ) {
-    while let Ok(text) = steers.try_recv() {
-        write_claude_steer(pipe, &text, unanswered).await;
+    while let Ok(steer) = steers.try_recv() {
+        write_claude_steer(pipe, steer, unanswered).await;
     }
 }
 
@@ -5257,7 +5382,7 @@ async fn deliver_claude_steers(
 /// was accepted before is still answered first.
 async fn close_claude_input(
     pipe: &mut Option<tokio::process::ChildStdin>,
-    steers: &mut mpsc::UnboundedReceiver<String>,
+    steers: &mut mpsc::UnboundedReceiver<LiveMessage>,
     tasks: &mut mpsc::UnboundedReceiver<turn_tasks::TaskRequest>,
     unanswered: &mut claude_live::Unanswered,
 ) {
@@ -5387,6 +5512,45 @@ fn claude_context_usage_snapshot(usage: &Value) -> Option<Value> {
     Some(out)
 }
 
+/// Writes a finished assistant answer. The caller still publishes it when this fails, so the
+/// text is readable now; the turn then ends as failed, because a restart would lose it.
+fn save_answer(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    msg_id: &str,
+    created_at: &str,
+    updated_at: &str,
+    text: &str,
+) {
+    let Some(db) = &state.db else { return };
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let saved = db.upsert_thread_message_full(
+        thread_id,
+        msg_id,
+        Some(turn_id),
+        "assistant",
+        text,
+        false,
+        None,
+        None,
+        None,
+        "native",
+        None,
+        None,
+        created_at,
+        updated_at,
+    );
+    if let Err(error) = saved {
+        tracing::error!(%error, thread_id, turn_id, "Could not save an answer");
+        state.turn_runtime.note_unsaved_answer(turn_id, error.to_string());
+        return;
+    }
+    if !text.is_empty() {
+        crate::runtime_journal::record_message(&db, thread_id, turn_id, updated_at, msg_id, text);
+    }
+}
+
 /// Persists a finished assistant answer mid-turn (before a steered follow-up starts).
 fn seal_assistant_message(
     state: &AppState,
@@ -5397,29 +5561,7 @@ fn seal_assistant_message(
     text: &str,
 ) {
     let updated = now_iso();
-    if let Some(db) = &state.db {
-        if let Ok(guard) = db.lock() {
-            let _ = guard.upsert_thread_message_full(
-                thread_id,
-                msg_id,
-                Some(turn_id),
-                "assistant",
-                text,
-                false,
-                None,
-                None,
-                None,
-                "native",
-                None,
-                None,
-                created_at,
-                &updated,
-            );
-            crate::runtime_journal::record_message(
-                &guard, thread_id, turn_id, &updated, msg_id, text,
-            );
-        }
-    }
+    save_answer(state, thread_id, turn_id, msg_id, created_at, &updated, text);
     emit_domain_event(
         state,
         "thread",
@@ -6121,7 +6263,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     };
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<LiveMessage>();
     req.state
         .turn_runtime
         .register_active_turn(
@@ -6136,6 +6278,17 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             },
         )
         .await;
+    // These end or replace the conversation a message would join.
+    let command = req.prompt.split_whitespace().next();
+    if !matches!(command, Some("/compact" | "/clear")) {
+        let settings = (
+            req.model_selection.clone(),
+            req.runtime_mode.clone(),
+            req.interaction_mode.clone(),
+        );
+        let runtime = &req.state.turn_runtime;
+        runtime.let_waiting_join(&req.state, &req.thread_id, &req.turn_id, settings).await;
+    }
     let mut tasks_rx = tokio::sync::mpsc::unbounded_channel().1;
     if matches!(provider.as_str(), "codex" | "claudeAgent" | "opencode") {
         let runtime = &req.state.turn_runtime;
@@ -6156,7 +6309,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
 
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
-    unanswered::carry_over(&mut req, &provider, current_resume_id.as_deref());
+    let carried = unanswered::carry_over(&mut req, &provider, current_resume_id.as_deref());
+    if current_resume_id.is_none() {
+        history::bring_along(&mut req, &carried);
+    }
     let (mut claude_tasks, mut claude_cache) = if provider == "claudeAgent" {
         load_claude_state(&req.state, &req.thread_id)
     } else {
@@ -6797,7 +6953,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     let mcp = claude_session.as_ref().and_then(|session| session.mcp.as_ref());
                     first = claude_hooks::register_line(mcp.is_some());
                 }
-                claude_unanswered.sent(&payload_str);
+                claude_unanswered.sent(&payload_str, None);
                 if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
                     let _ = stdin_pipe.write_all((first + &payload_str).as_bytes()).await;
                     let _ = stdin_pipe.flush().await;
@@ -6907,7 +7063,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                             }
                             if claude_reusable {
                                 for line in &skipped_lines {
-                                    session.hear_tasks(&serde_json::from_str(line).unwrap_or_default());
+                                    let line = serde_json::from_str(line).unwrap_or_default();
+                                    session.hear_tasks(&line);
+                                    // Read just before the interrupt, so it must not run again.
+                                    note_claude_reads(&req, &mut claude_unanswered, &line).await;
                                 }
                                 if session.background_tasks.is_empty() {
                                     skipped_lines.clear();
@@ -6966,9 +7125,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     () = tokio::time::sleep_until(background_deadline), if claude_waited_for_tasks && claude_unanswered.is_empty() && claude_live_stdin.is_some() => {
                         close_claude_input(&mut claude_live_stdin, &mut steer_rx, &mut tasks_rx, &mut claude_unanswered).await;
                     }
-                    Some(steer_text) = steer_rx.recv(), if claude_live_stdin.is_some() => {
+                    Some(steer) = steer_rx.recv(), if claude_live_stdin.is_some() => {
                         if let Some(ref mut pipe) = claude_live_stdin {
-                            write_claude_steer(pipe, &steer_text, &mut claude_unanswered).await;
+                            write_claude_steer(pipe, steer, &mut claude_unanswered).await;
                         }
                     }
                     next_line = async {
@@ -7027,6 +7186,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                             let waited = claude_task_requests.on_line(&val);
                                             send_task_request(&mut claude_live_stdin, &mut claude_task_requests, waited).await;
                                             match ev_type {
+                                                "command_lifecycle" => {
+                                                    note_claude_reads(&req, &mut claude_unanswered, &val).await;
+                                                }
                                                 "control_request" | "control_cancel_request" => {
                                                     let allow_all = claude_session.as_ref().is_some_and(|s| s.allow_all);
                                                     let answer = claude_requests.on_line(asker, allow_all, &val).await;
@@ -7329,6 +7491,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                     // starts, even before it reads the prompt; those answer nobody.
                                                     let answers = claude_unanswered.on_result(&val);
                                                     claude_answered |= answers;
+                                                    note_claude_reads(&req, &mut claude_unanswered, &val).await;
                                                     claude_own_answer = false;
                                                     let stray = !answers && !claude_unanswered.is_empty();
                                                     if stray {
@@ -7751,6 +7914,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 }
             }
             current_resume_id = None;
+            history::bring_along(&mut req, &carried);
             // The tasks and the cache belonged to the conversation that is gone.
             claude_cache = None;
             if claude_tasks != Default::default() {
@@ -7863,7 +8027,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         String::new()
     };
 
-    let (session_status, turn_state, last_error) = if interrupted {
+    let (mut session_status, mut turn_state, last_error) = if interrupted {
         ("interrupted", "interrupted", None)
     } else if let Some(err_msg) = stream_error {
         ("error", "error", Some(err_msg))
@@ -7893,7 +8057,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     };
 
     let login_expired = login_expired && turn_state == "error";
-    let last_error = if login_expired {
+    let mut last_error = if login_expired {
         turn_accounting = Some(claude_login::with_error_code(turn_accounting));
         Some(claude_login::MESSAGE.to_string())
     } else {
@@ -7931,36 +8095,15 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let completed_at = now_iso();
     let has_assistant_msg = !final_text.is_empty() || emitted_streaming_delta;
     if has_assistant_msg {
-        if let Some(db) = &req.state.db {
-            if let Ok(guard) = db.lock() {
-                let _ = guard.upsert_thread_message_full(
-                    &req.thread_id,
-                    &assistant_msg_id,
-                    Some(&req.turn_id),
-                    "assistant",
-                    &final_text,
-                    false,
-                    None,
-                    None,
-                    None,
-                    "native",
-                    None,
-                    None,
-                    &assistant_created_at,
-                    &completed_at,
-                );
-                if !final_text.is_empty() {
-                    crate::runtime_journal::record_message(
-                        &guard,
-                        &req.thread_id,
-                        &req.turn_id,
-                        &completed_at,
-                        &assistant_msg_id,
-                        &final_text,
-                    );
-                }
-            }
-        }
+        save_answer(
+            &req.state,
+            &req.thread_id,
+            &req.turn_id,
+            &assistant_msg_id,
+            &assistant_created_at,
+            &completed_at,
+            &final_text,
+        );
         emit_domain_event(
             &req.state,
             "thread",
@@ -7979,6 +8122,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 "updatedAt": completed_at,
             }),
         );
+    }
+    if let Some(error) = req.state.turn_runtime.take_unsaved_answer(&req.turn_id) {
+        (session_status, turn_state) = ("error", "error");
+        last_error.get_or_insert_with(|| {
+            format!("Saint could not save this answer, so it is gone after a restart: {error}")
+        });
     }
 
     if let Some(ref err_msg) = last_error {
@@ -8674,6 +8823,7 @@ mod ts_parity_tests {
             dispatch_origin: None,
             source_proposed_plan: None,
             waits_for_tasks: false,
+            joins_live_turn: false,
         };
         let sent_at = "2026-01-01T00:00:00.000Z";
         {
@@ -8741,7 +8891,7 @@ mod ts_parity_tests {
             })
         };
         dispatch_command(state.clone(), send("m-1", "are you there")).await.unwrap();
-        assert!(steered.try_recv().unwrap().contains("are you there"));
+        assert!(steered.try_recv().unwrap().text.contains("are you there"));
         let row = shell();
         assert_eq!(row["session"]["status"], "running");
         assert_eq!(row["session"]["activeTurnId"], "turn-1");
@@ -9166,6 +9316,32 @@ mod ts_parity_tests {
             .filter_map(|a| a["kind"].as_str())
             .collect();
         assert_eq!(kinds, vec!["turn.started", "turn.completed"]);
+    }
+
+    /// The app, tools and checkpoints use the folder inside the worktree; so must the agent.
+    #[test]
+    fn a_thread_of_a_subfolder_runs_there_in_its_worktree() {
+        let state = AppState::with_db(None, None);
+        let cwd = |working: Option<&str>| {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let now = now_iso();
+            db.upsert_thread(
+                "t-sub", "p-sub", "t", r#"{"provider":"codex","model":"m"}"#, "full-access",
+                "default", None, Some("/wt/repo"), "worktree", &now, &now,
+            )
+            .unwrap();
+            db.update_thread_meta_patch(
+                "t-sub", None, None, None, None, Some(working), None, None, None, None, None, &now,
+            )
+            .unwrap();
+            drop(db);
+            resolve_thread_execution_context(&state, "t-sub", &Value::Null).3.unwrap()
+        };
+        assert_eq!(cwd(None), "/wt/repo");
+        assert_eq!(cwd(Some("/wt/repo/packages/app")), "/wt/repo/packages/app");
+        for elsewhere in ["/repo/packages/app", "/wt/repo-2", "/wt/repo/../x"] {
+            assert_eq!(cwd(Some(elsewhere)), "/wt/repo");
+        }
     }
 
     #[tokio::test]

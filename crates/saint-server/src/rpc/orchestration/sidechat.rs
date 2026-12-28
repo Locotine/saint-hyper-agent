@@ -97,7 +97,8 @@ fn last_activity_at(thread: &Value) -> Option<&str> {
         .or_else(|| thread["createdAt"].as_str())
 }
 
-fn thread_has_running_turn(thread: &Value) -> bool {
+
+pub(super) fn thread_has_running_turn(thread: &Value) -> bool {
     thread.pointer("/latestTurn/state").and_then(Value::as_str) == Some("running")
         || matches!(
             thread.pointer("/session/status").and_then(Value::as_str),

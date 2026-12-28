@@ -8,13 +8,14 @@ import type { NativeApi, ServerSettingsView } from "@saint/contracts";
 
 export type HostBehaviorSettings = Pick<
   ServerSettingsView,
-  "backgroundCompactionEnabled" | "idleCompactionEnabled"
+  "backgroundCompactionEnabled" | "idleCompactionEnabled" | "claudeUsageChecksEnabled"
 >;
 
 export function hostBehaviorSettings(settings: ServerSettingsView): HostBehaviorSettings {
   return {
     backgroundCompactionEnabled: settings.backgroundCompactionEnabled,
     idleCompactionEnabled: settings.idleCompactionEnabled,
+    claudeUsageChecksEnabled: settings.claudeUsageChecksEnabled,
   };
 }
 
@@ -26,6 +27,7 @@ export async function pushHostBehaviorSettings(
   const current = hostBehaviorSettings(await api.server.getSettings());
   const same =
     current.backgroundCompactionEnabled === wanted.backgroundCompactionEnabled &&
-    current.idleCompactionEnabled === wanted.idleCompactionEnabled;
+    current.idleCompactionEnabled === wanted.idleCompactionEnabled &&
+    current.claudeUsageChecksEnabled === wanted.claudeUsageChecksEnabled;
   if (!same) await api.server.updateSettings(wanted);
 }

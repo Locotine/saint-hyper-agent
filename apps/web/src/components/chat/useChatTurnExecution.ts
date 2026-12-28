@@ -39,10 +39,7 @@ import {
   type QueuedComposerChatTurn,
   type RestoredComposerSourceProposedPlan,
 } from "../../composerDraftStore";
-import {
-  cloneComposerImageAttachment,
-  stageUploadComposerAttachments,
-} from "../../lib/composerSend";
+import { stageUploadComposerAttachments } from "../../lib/composerSend";
 import { armQueuedComposerSteerGate } from "../../lib/queuedComposerDrain";
 import { clearPendingTurnDispatch } from "../../pendingTurnDispatch";
 import { getThreadFromState } from "../../threadDerivation";
@@ -96,6 +93,8 @@ interface PreparedChatTurn {
   mentionedSkillsForSend: ProviderSkillReference[];
   mentionedPluginMentionsForSend: ProviderMentionReference[];
   dispatchMode: "queue" | "steer";
+  /** The running turn reads the message at its next pause. */
+  intoLiveTurn: boolean;
   sourceProposedPlanForSend: QueuedComposerChatTurn["sourceProposedPlan"];
   shouldResumeSettledLocalThread: boolean;
   currentActiveGitBranchForSend: string | null;
@@ -103,16 +102,6 @@ interface PreparedChatTurn {
   turnDispatchSettings: TurnDispatchSettings;
   computerControlSequenceForSend: number;
   promptForSend: string;
-  composerImagesSnapshot: ChatTurnSubmissionInput["composerImages"];
-  composerFilesSnapshot: ChatTurnSubmissionInput["composerFiles"];
-  composerAssistantSelectionsSnapshot: ChatTurnSubmissionInput["composerAssistantSelections"];
-  composerBrowserAnnotationsSnapshot: ChatTurnSubmissionInput["composerBrowserAnnotations"];
-  composerFileCommentsSnapshot: ChatTurnSubmissionInput["composerFileComments"];
-  composerTerminalContextsSnapshot: ChatTurnSubmissionInput["composerTerminalContexts"];
-  composerPastedTextsSnapshot: ChatTurnSubmissionInput["composerPastedTexts"];
-  composerPullRequestContextsSnapshot: ChatTurnSubmissionInput["composerPullRequestContexts"];
-  composerSkillsSnapshot: ProviderSkillReference[];
-  composerMentionsSnapshot: ProviderMentionReference[];
 }
 type ChatTurnExecutionInput = Pick<
   ChatTurnSubmissionInput,
@@ -141,16 +130,7 @@ type ChatTurnExecutionInput = Pick<
   | "setOptimisticUserMessages"
   | "activeThreadIdRef"
   | "promptRef"
-  | "setPrompt"
   | "setComposerCursor"
-  | "addComposerImagesToDraft"
-  | "addComposerFilesToDraft"
-  | "addComposerAssistantSelectionToDraft"
-  | "addComposerDraftBrowserAnnotations"
-  | "addComposerFileCommentToDraft"
-  | "addComposerTerminalContextsToDraft"
-  | "addComposerPastedTextsToDraft"
-  | "addComposerPullRequestContextsToDraft"
   | "updateSelectedComposerSkills"
   | "updateSelectedComposerMentions"
   | "setComposerTrigger"
@@ -198,16 +178,7 @@ export function useChatTurnExecution({
   setOptimisticUserMessages,
   activeThreadIdRef,
   promptRef,
-  setPrompt,
   setComposerCursor,
-  addComposerImagesToDraft,
-  addComposerFilesToDraft,
-  addComposerAssistantSelectionToDraft,
-  addComposerDraftBrowserAnnotations,
-  addComposerFileCommentToDraft,
-  addComposerTerminalContextsToDraft,
-  addComposerPastedTextsToDraft,
-  addComposerPullRequestContextsToDraft,
   updateSelectedComposerSkills,
   updateSelectedComposerMentions,
   setComposerTrigger,
@@ -253,6 +224,7 @@ export function useChatTurnExecution({
         mentionedSkillsForSend,
         mentionedPluginMentionsForSend,
         dispatchMode,
+        intoLiveTurn,
         sourceProposedPlanForSend,
         shouldResumeSettledLocalThread,
         currentActiveGitBranchForSend,
@@ -260,16 +232,6 @@ export function useChatTurnExecution({
         turnDispatchSettings: preparedTurnDispatchSettings,
         computerControlSequenceForSend,
         promptForSend,
-        composerImagesSnapshot,
-        composerFilesSnapshot,
-        composerAssistantSelectionsSnapshot,
-        composerBrowserAnnotationsSnapshot,
-        composerFileCommentsSnapshot,
-        composerTerminalContextsSnapshot,
-        composerPastedTextsSnapshot,
-        composerPullRequestContextsSnapshot,
-        composerSkillsSnapshot,
-        composerMentionsSnapshot,
       } = preparedTurn;
 
       const dispatchSettings = resolveQueuedTurnDispatchSettings(
@@ -296,6 +258,13 @@ export function useChatTurnExecution({
           setOptimisticUserMessages((messages) =>
             messages.filter((message) => message.id !== messageIdForSend),
           );
+        }
+        // Sent by that dispatch, the kept copy is done with. When its outcome is unknown the
+        // copy stays, and the conversation decides (see lib/unsentMessageRecovery.ts).
+        if (!queuedChatTurn && settledDraftDispatch.kind === "dispatched") {
+          useComposerDraftStore
+            .getState()
+            .forgetUnsentMessage(scopeThread(chatHost.hostId, threadIdForSend), messageIdForSend);
         }
         return false;
       }
@@ -701,7 +670,7 @@ export function useChatTurnExecution({
                   ? { mentions: mentionedPluginMentionsForSend }
                   : {}),
               },
-              ...turnStartDispatchFields(dispatchSettings, dispatchMode),
+              ...turnStartDispatchFields(dispatchSettings, dispatchMode, intoLiveTurn),
               ...(sourceProposedPlanForSend
                 ? { sourceProposedPlan: sourceProposedPlanForSend }
                 : {}),
@@ -879,25 +848,9 @@ export function useChatTurnExecution({
               return next.length === existing.length ? existing : next;
             });
         }
-        const retryDraft =
-          useComposerDraftStore.getState().draftsByThreadId[
-            scopeThread(chatHost.hostId, threadIdForSend)
-          ];
-        if (
-          queuedChatTurn === null &&
-          !turnStartSucceeded &&
-          (!retryDraft ||
-            (retryDraft.prompt.length === 0 &&
-              retryDraft.images.length === 0 &&
-              retryDraft.files.length === 0 &&
-              retryDraft.assistantSelections.length === 0 &&
-              retryDraft.browserAnnotations.length === 0 &&
-              retryDraft.fileComments.length === 0 &&
-              retryDraft.terminalContexts.length === 0 &&
-              retryDraft.pastedTexts.length === 0 &&
-              retryDraft.pullRequestContexts.length === 0))
-        ) {
-          if (isFocusedSend)
+        const draftKey = scopeThread(chatHost.hostId, threadIdForSend);
+        if (queuedChatTurn === null && !turnStartSucceeded) {
+          if (isFocusedSend) {
             setOptimisticUserMessages((existing) => {
               const removed = existing.filter((message) => message.id === messageIdForSend);
               for (const message of removed) {
@@ -906,9 +859,11 @@ export function useChatTurnExecution({
               const next = existing.filter((message) => message.id !== messageIdForSend);
               return next.length === existing.length ? existing : next;
             });
-          if (isFocusedSend) promptRef.current = promptForSend;
-          setPrompt(promptForSend);
-          if (sourceProposedPlanForSend) {
+          }
+          // The message goes back in front of anything typed while it was on its way.
+          useComposerDraftStore.getState().restoreUnsentMessage(draftKey, messageIdForSend);
+          const restored = useComposerDraftStore.getState().draftsByThreadId[draftKey];
+          if (sourceProposedPlanForSend && restored?.prompt === promptForSend) {
             (isFocusedSend
               ? setRestoredQueuedSourceProposedPlan
               : (threadId: ThreadId, plan: RestoredComposerSourceProposedPlan | null) =>
@@ -921,80 +876,16 @@ export function useChatTurnExecution({
               },
             );
           }
-          if (isFocusedSend)
-            setComposerCursor(collapseExpandedComposerCursor(promptForSend, promptForSend.length));
-          (isFocusedSend
-            ? addComposerImagesToDraft
-            : (value: Parameters<typeof addComposerImagesToDraft>[0]) =>
-                useComposerDraftStore
-                  .getState()
-                  .addImages(scopeThread(chatHost.hostId, threadIdForSend), value))(
-            composerImagesSnapshot.map(cloneComposerImageAttachment),
-          );
-          (isFocusedSend
-            ? addComposerFilesToDraft
-            : (value: Parameters<typeof addComposerFilesToDraft>[0]) =>
-                useComposerDraftStore
-                  .getState()
-                  .addFiles(scopeThread(chatHost.hostId, threadIdForSend), value))(
-            composerFilesSnapshot,
-          );
-          for (const selection of composerAssistantSelectionsSnapshot) {
-            (isFocusedSend
-              ? addComposerAssistantSelectionToDraft
-              : (value: Parameters<typeof addComposerAssistantSelectionToDraft>[0]) =>
-                  useComposerDraftStore
-                    .getState()
-                    .addAssistantSelection(scopeThread(chatHost.hostId, threadIdForSend), value))(
-              selection,
+          // While prompt history is open the message waits in the draft behind it.
+          if (isFocusedSend && restored && restored.promptHistorySavedDraft === null) {
+            promptRef.current = restored.prompt;
+            setComposerCursor(
+              collapseExpandedComposerCursor(restored.prompt, restored.prompt.length),
             );
+            updateSelectedComposerSkills(restored.skills);
+            updateSelectedComposerMentions(restored.mentions);
+            setComposerTrigger(detectComposerTrigger(restored.prompt, restored.prompt.length));
           }
-          addComposerDraftBrowserAnnotations(threadIdForSend, composerBrowserAnnotationsSnapshot);
-          for (const comment of composerFileCommentsSnapshot) {
-            (isFocusedSend
-              ? addComposerFileCommentToDraft
-              : (value: Parameters<typeof addComposerFileCommentToDraft>[0]) =>
-                  useComposerDraftStore
-                    .getState()
-                    .addFileComment(scopeThread(chatHost.hostId, threadIdForSend), value))(comment);
-          }
-          (isFocusedSend
-            ? addComposerTerminalContextsToDraft
-            : (value: Parameters<typeof addComposerTerminalContextsToDraft>[0]) =>
-                useComposerDraftStore
-                  .getState()
-                  .addTerminalContexts(scopeThread(chatHost.hostId, threadIdForSend), value))(
-            composerTerminalContextsSnapshot,
-          );
-          (isFocusedSend
-            ? addComposerPastedTextsToDraft
-            : (value: Parameters<typeof addComposerPastedTextsToDraft>[0]) =>
-                useComposerDraftStore
-                  .getState()
-                  .addPastedTexts(scopeThread(chatHost.hostId, threadIdForSend), value))(
-            composerPastedTextsSnapshot,
-          );
-          (isFocusedSend
-            ? addComposerPullRequestContextsToDraft
-            : (value: Parameters<typeof addComposerPullRequestContextsToDraft>[0]) =>
-                value.forEach((context) =>
-                  useComposerDraftStore
-                    .getState()
-                    .addPullRequestContext(scopeThread(chatHost.hostId, threadIdForSend), context),
-                ))(composerPullRequestContextsSnapshot);
-          if (isFocusedSend) {
-            updateSelectedComposerSkills(composerSkillsSnapshot);
-            updateSelectedComposerMentions(composerMentionsSnapshot);
-          } else {
-            useComposerDraftStore
-              .getState()
-              .setSkills(scopeThread(chatHost.hostId, threadIdForSend), composerSkillsSnapshot);
-            useComposerDraftStore
-              .getState()
-              .setMentions(scopeThread(chatHost.hostId, threadIdForSend), composerMentionsSnapshot);
-          }
-          if (isFocusedSend)
-            setComposerTrigger(detectComposerTrigger(promptForSend, promptForSend.length));
         }
         // A handoff refused by the source's background tasks is explained by
         // the composer notice, which also offers to stop them.
@@ -1007,6 +898,11 @@ export function useChatTurnExecution({
       });
       sendInFlightRef.current = false;
       worktreeSetupResolutionRef.current = null;
+      if (turnStartSucceeded && queuedChatTurn === null) {
+        useComposerDraftStore
+          .getState()
+          .forgetUnsentMessage(scopeThread(chatHost.hostId, threadIdForSend), messageIdForSend);
+      }
       if (!turnStartSucceeded) {
         if (baseBranchForWorktree && (worktreeSetupResolution?.action ?? null) === null) {
           scheduleFailedWorktreeSetupDispatchReset();
@@ -1042,16 +938,7 @@ export function useChatTurnExecution({
       setOptimisticUserMessages,
       activeThreadIdRef,
       promptRef,
-      setPrompt,
       setComposerCursor,
-      addComposerImagesToDraft,
-      addComposerFilesToDraft,
-      addComposerAssistantSelectionToDraft,
-      addComposerDraftBrowserAnnotations,
-      addComposerFileCommentToDraft,
-      addComposerTerminalContextsToDraft,
-      addComposerPastedTextsToDraft,
-      addComposerPullRequestContextsToDraft,
       updateSelectedComposerSkills,
       updateSelectedComposerMentions,
       setComposerTrigger,

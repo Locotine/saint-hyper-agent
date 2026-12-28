@@ -4001,6 +4001,11 @@ function startsNewUserTurn(message: ChatMessage): boolean {
   );
 }
 
+/** A message the agent read during a turn stands where it was read, not where it was sent. */
+function timelinePosition(message: ChatMessage): string {
+  return message.readAt ?? message.createdAt;
+}
+
 function isSequenced(row: TimelineEntry): boolean {
   return row.kind === "work" && row.sequence !== undefined;
 }
@@ -4104,7 +4109,7 @@ export function deriveTimelineEntries(
       {
         id: displayMessage.id,
         kind: "message",
-        createdAt: displayMessage.createdAt,
+        createdAt: timelinePosition(displayMessage),
         message: displayMessage,
       },
     ];
@@ -4128,25 +4133,32 @@ export function deriveTimelineEntries(
   const userStarts: string[] = [];
   const messageOrder = new Map<string, number>();
   const turnOrder = new Map<string, number>();
+  const compareMessages = (a: ChatMessage, b: ChatMessage): number =>
+    Number(a.waiting ?? false) - Number(b.waiting ?? false) ||
+    timelinePosition(a).localeCompare(timelinePosition(b));
   const messagesOrdered = visibleMessages.every(
-    (message, index) =>
-      index === 0 || visibleMessages[index - 1]!.createdAt.localeCompare(message.createdAt) <= 0,
+    (message, index) => index === 0 || compareMessages(visibleMessages[index - 1]!, message) <= 0,
   );
   const orderedMessages = messagesOrdered
     ? visibleMessages
-    : visibleMessages.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+    : visibleMessages.toSorted(compareMessages);
   // A user message bound to its turn owns that turn's block even when it was
   // sent (and queued) while an earlier turn was still running: the earlier
   // turn's answer stays under its own request instead of moving below it.
   let userTurnCount = 0;
   for (const message of orderedMessages) {
-    if (!startsNewUserTurn(message)) continue;
+    if (message.waiting || !startsNewUserTurn(message)) continue;
     userTurnCount += 1;
     if (message.turnId && !turnOrder.has(message.turnId)) {
       turnOrder.set(message.turnId, userTurnCount);
     }
   }
   for (const message of orderedMessages) {
+    // What the agent has not read stays below everything it does meanwhile.
+    if (message.waiting) {
+      messageOrder.set(message.id, userStarts.length + 1);
+      continue;
+    }
     if (startsNewUserTurn(message)) {
       userStarts.push(message.createdAt);
     }

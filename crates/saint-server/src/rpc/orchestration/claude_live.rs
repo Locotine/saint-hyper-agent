@@ -260,37 +260,61 @@ pub(super) fn launch_fingerprint(
 
 /// The messages of a turn that Claude has not answered yet, by uuid.
 #[derive(Debug, Default)]
-pub(super) struct Unanswered(Vec<String>);
+pub(super) struct Unanswered {
+    uuids: Vec<String>,
+    /// The ones that wait in Saint's queue until Claude has read them: uuid and message id.
+    waiting: Vec<(String, String)>,
+}
 
 impl Unanswered {
     /// Takes in a stream-json `user` line that was written to Claude.
-    pub fn sent(&mut self, line: &str) {
+    /// `waiting_id` names a message that waits in the queue.
+    pub fn sent(&mut self, line: &str, waiting_id: Option<String>) {
         #[derive(serde::Deserialize)]
         struct Sent {
             uuid: String,
         }
         if let Ok(sent) = serde_json::from_str::<Sent>(line.trim()) {
-            self.0.push(sent.uuid);
+            self.waiting.extend(waiting_id.map(|id| (sent.uuid.clone(), id)));
+            self.uuids.push(sent.uuid);
         }
+    }
+
+    /// The waiting messages Claude has read, as `line` tells: it announces each one it takes up.
+    /// Older CLIs do not, and there an answered message counts as read.
+    pub fn read_by(&mut self, line: &Value) -> Vec<String> {
+        let named = line["command_uuid"].as_str();
+        let taken_up = line["type"] == "command_lifecycle"
+            && matches!(line["state"].as_str(), Some("started" | "completed"));
+        let answered = line["type"] == "result";
+        let uuids = &self.uuids;
+        let is_read = |uuid: &String| {
+            (taken_up && named == Some(uuid)) || (answered && !uuids.contains(uuid))
+        };
+        let (read, waiting) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(uuid, _)| is_read(uuid));
+        self.waiting = waiting;
+        read.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Whether a `result` answers any of the messages. One result can answer several: Claude
     /// reads a steer between two tool calls and answers it together with the prompt.
     pub fn on_result(&mut self, result: &Value) -> bool {
-        let before = self.0.len();
+        let before = self.uuids.len();
         if let Some(named) = result["user_message_uuids"].as_array() {
-            self.0.retain(|id| !named.iter().any(|named| named == id));
+            self.uuids.retain(|id| !named.iter().any(|named| named == id));
         } else if let Some(named) = result["user_message_uuid"].as_str() {
-            self.0.retain(|id| id != named);
+            self.uuids.retain(|id| id != named);
         } else if matches!(result["origin"]["kind"].as_str(), None | Some("human")) {
             // Failures and older CLIs name no message.
-            self.0.drain(..before.min(1));
+            self.uuids.drain(..before.min(1));
         }
-        self.0.len() < before
+        self.uuids.len() < before
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.uuids.is_empty()
     }
 }
 
@@ -699,7 +723,8 @@ where
                         "system"
                         | "control_request"
                         | "control_cancel_request"
-                        | "control_response",
+                        | "control_response"
+                        | "command_lifecycle",
                     ) => skipped.push_back(line),
                     _ => {}
                 }

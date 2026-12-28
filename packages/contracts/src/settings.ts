@@ -110,6 +110,8 @@ export const ServerSettings = Schema.Struct({
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   backgroundCompactionEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
   idleCompactionEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // Off: the server never starts Claude Code to ask how much of the plan limits is left.
+  claudeUsageChecksEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   keepAwakeMode: KeepAwakeMode.pipe(Schema.withDecodingDefault(() => DEFAULT_KEEP_AWAKE_MODE)),
   lowerProviderProcessPriority: Schema.Boolean.pipe(Schema.withDecodingDefault(() => true)),
   defaultThreadEnvMode: ThreadEnvironmentMode.pipe(Schema.withDecodingDefault(() => "local")),
@@ -171,6 +173,7 @@ const ProviderSettingsBasePatch = {
 export const ServerSettingsPatch = Schema.Struct({
   backgroundCompactionEnabled: Schema.optionalKey(Schema.Boolean),
   idleCompactionEnabled: Schema.optionalKey(Schema.Boolean),
+  claudeUsageChecksEnabled: Schema.optionalKey(Schema.Boolean),
   enableAssistantStreaming: Schema.optionalKey(Schema.Boolean),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   keepAwakeMode: Schema.optionalKey(KeepAwakeMode),

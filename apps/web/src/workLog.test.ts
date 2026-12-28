@@ -5448,6 +5448,60 @@ describe("deriveTimelineEntries", () => {
     },
   );
 
+  it("keeps an unread message below the work and shows a read one where it was read", () => {
+    const turnId = TurnId.makeUnsafe("turn-midway");
+    const at = (second: number) => `2026-09-11T00:00:0${second}Z`;
+    const answer = (id: string, second: number) => ({
+      id: MessageId.makeUnsafe(id),
+      role: "assistant" as const,
+      turnId,
+      text: id,
+      createdAt: at(second),
+      streaming: false,
+    });
+    const order = (midway: { waiting?: boolean; readAt?: string; startsNewTurn: boolean }) =>
+      deriveTimelineEntries(
+        [
+          {
+            id: MessageId.makeUnsafe("request"),
+            role: "user" as const,
+            turnId,
+            text: "request",
+            createdAt: at(0),
+            streaming: false,
+          },
+          answer("before", 1),
+          {
+            id: MessageId.makeUnsafe("midway"),
+            role: "user" as const,
+            text: "midway",
+            createdAt: at(2),
+            streaming: false,
+            ...midway,
+          },
+          answer("meanwhile", 3),
+          answer("after", 5),
+        ],
+        [],
+        [],
+      ).map((entry) => entry.id);
+
+    expect(order({ waiting: true, startsNewTurn: true })).toEqual([
+      "request",
+      "before",
+      "meanwhile",
+      "after",
+      "midway",
+    ]);
+    expect(order({ readAt: at(4), startsNewTurn: false })).toEqual([
+      "request",
+      "before",
+      "meanwhile",
+      "midway",
+      "after",
+    ]);
+  });
+
   it.each([false, true])(
     "keeps tools and plans after repeated steering messages (later narration: %s)",
     (hasLaterNarration) => {

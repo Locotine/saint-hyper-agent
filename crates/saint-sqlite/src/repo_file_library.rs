@@ -34,7 +34,13 @@ impl SqliteStore {
                     CASE WHEN m.role = 'user' THEN ''
                       ELSE COALESCE(json_extract(m.text_json, '$'), m.text) END,
                     m.attachments_json, m.created_at, t.thread_id, t.title, t.project_id,
-                    COALESCE(t.worktree_path, t.working_directory, p.workspace_root)
+                                        -- The folder the thread works in, which may be one inside its worktree.
+                    CASE WHEN t.working_directory NOT LIKE '%..%'
+                        AND substr(replace(t.working_directory, '\', '/'), 1, length(t.worktree_path) + 1)
+                          = replace(t.worktree_path, '\', '/') || '/'
+                      THEN t.working_directory
+                      ELSE COALESCE(t.worktree_path, t.working_directory, p.workspace_root) END
+
              FROM projection_thread_messages m
              JOIN projection_threads t ON t.thread_id = m.thread_id AND t.deleted_at IS NULL
              LEFT JOIN projection_projects p ON p.project_id = t.project_id

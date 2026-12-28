@@ -4021,6 +4021,45 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn approving_a_held_hand_off_releases_the_step_that_waits_for_it() {
+        let (state, folder) = test_state();
+        let hold = |from: &str| json!({ "from": from, "to": "b", "policy": "hold" });
+        let run = json!({
+            "id": "f", "projectId": "p", "status": "running", "consecutiveFailures": 0,
+            "spec": {
+                "nodes": [{ "id": "a" }, { "id": "c" }, { "id": "b" }],
+                "edges": [hold("a"), hold("c")],
+            },
+        });
+        save_flow_run(&state, &run, json!({})).unwrap();
+        for (id, status) in [("a", "settled"), ("c", "settled"), ("b", "pending")] {
+            let node = json!({ "flowId": "f", "nodeId": id, "status": status });
+            save_flow_node(&state, &node, json!({})).unwrap();
+        }
+        let waiting = || {
+            let node = load_flow(&state, "f").unwrap().node("b").unwrap().clone();
+            (node["status"].clone(), node["statusReason"].clone())
+        };
+        tick_flow(&state, "f").await.unwrap();
+        assert_eq!(waiting().0, "blocked");
+
+        let approve = |from: &str| {
+            json!({ "flowId": "f", "action": "approveEdge", "from": from, "to": "b" })
+        };
+        apply_flow_action(&state, &approve("a")).await.unwrap();
+        // The other hand-off still holds the step.
+        assert_eq!(waiting(), (json!("blocked"), json!("Waiting for approval of c->b.")));
+        let unknown = apply_flow_action(&state, &approve("x")).await;
+        assert_eq!(unknown.unwrap_err().message, "No hold edge x->b.");
+
+        // Paused, so that the released step does not start an agent here.
+        apply_flow_action(&state, &json!({ "flowId": "f", "action": "pause" })).await.unwrap();
+        apply_flow_action(&state, &approve("c")).await.unwrap();
+        assert_eq!(waiting(), (json!("pending"), Value::Null));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     #[test]
     fn flow_decisions_and_thread_ids_match_typescript() {
         assert_eq!(

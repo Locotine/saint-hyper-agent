@@ -12,6 +12,8 @@ use crate::computer::{host::Endpoint, Intent};
 
 const FULL: &str = "t-1";
 const ASKING: &str = "t-ro";
+const SERVED: usize = 29;
+
 const TURNS: [&str; 2] = [FULL, ASKING];
 
 struct Host {
@@ -154,9 +156,13 @@ fn done(structured: Value) -> Value {
 }
 
 fn picture() -> Value {
+    picture_of(400, 300)
+}
+
+fn picture_of(width: u32, height: u32) -> Value {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-    png.extend_from_slice(&400u32.to_be_bytes());
-    png.extend_from_slice(&300u32.to_be_bytes());
+    png.extend_from_slice(&width.to_be_bytes());
+    png.extend_from_slice(&height.to_be_bytes());
     let data = base64::engine::general_purpose::STANDARD.encode(png);
     json!({ "type": "image", "data": data, "mimeType": "image/png" })
 }
@@ -189,7 +195,7 @@ async fn only_the_turn_that_asked_has_the_tools_and_its_end_reaches_the_app() {
     })
     .await;
     let state = &host.state;
-    assert_eq!(listed(state, FULL), 22);
+    assert_eq!(listed(state, FULL), SERVED);
     let size = body(&host.call(FULL, "computer_get_screen_size", json!({})).await);
     assert_eq!(size["screenSize"]["width"], 1920.0);
     let sent = &host.sent("get_screen_size")[0];
@@ -197,7 +203,7 @@ async fn only_the_turn_that_asked_has_the_tools_and_its_end_reaches_the_app() {
     assert_eq!(sent["capability"], "c".repeat(32));
 
     state.computer.end_turn(FULL, "another turn");
-    assert_eq!(listed(state, FULL), 22);
+    assert_eq!(listed(state, FULL), SERVED);
     state.computer.end_turn(FULL, &turn(FULL));
     // This turn never called the app, so there is nothing to end there.
     state.computer.end_turn(ASKING, &turn(ASKING));
@@ -315,6 +321,177 @@ async fn windows_are_read_by_their_exact_identity() {
         .is_empty());
 }
 
+/// Full access does not cover the person's own pointer and keyboard.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_real_pointer_is_asked_for_once_a_turn_even_with_full_access() {
+    let host = host(|request| match request["name"].as_str() {
+        Some("list_windows") => done(one_window()),
+        _ => done(json!({ "effect": "dispatched-unknown", "stop_key": "Ctrl+Alt+Esc" })),
+    })
+    .await;
+    let click = json!({ "x": 5, "y": 6 });
+    let first = {
+        let (state, args) = (host.state.clone(), click.clone());
+        tokio::spawn(async move { run(state, FULL, "computer_click", args).await })
+    };
+    let card = host.answer(FULL, "accept").await;
+    assert_eq!(card["approvalScope"], "computer-foreground");
+    assert_eq!(body(&first.await.unwrap())["stop_key"], "Ctrl+Alt+Esc");
+    let sent = &host.sent("click")[0];
+    assert_eq!(sent["deliveryMode"], "foreground");
+    assert_eq!(sent["args"], json!({ "x": 5, "y": 6, "scope": "desktop" }));
+    let words = json!({ "window_id": "cua:9:3", "text": "my words" });
+    host.call(FULL, "computer_type_text", words).await;
+    let typed = &host.sent("type_text")[0]["args"];
+    assert_eq!((&typed["pid"], &typed["window_id"]), (&json!(9), &json!(3)));
+    assert_eq!(host.activities(FULL, "approval.requested").len(), 1);
+    assert!(!json!(host.audit()).to_string().contains("my words"));
+
+    // A yes to routine actions is no yes to the pointer, and a no holds for the turn.
+    let routine = {
+        let state = host.state.clone();
+        let args = json!({ "text": "x" });
+        tokio::spawn(async move { run(state, ASKING, "computer_write_clipboard", args).await })
+    };
+    host.answer(ASKING, "accept").await;
+    assert!(routine.await.unwrap()["isError"].is_null());
+    let refused = {
+        let (state, args) = (host.state.clone(), click.clone());
+        tokio::spawn(async move { run(state, ASKING, "computer_click", args).await })
+    };
+    host.answer(ASKING, "decline").await;
+    assert_eq!(refused.await.unwrap()["isError"], true);
+    let again = host.call(ASKING, "computer_click", click).await;
+    assert_eq!(again["isError"], true);
+    assert_eq!(host.sent("click").len(), 1);
+    assert_eq!(host.activities(ASKING, "approval.requested").len(), 2);
+}
+
+/// The preview and a zoom take pictures of other sizes than the one the agent saw.
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn a_place_follows_the_picture_the_agent_saw() {
+    let host = host(|request| match request["name"].as_str() {
+        Some("list_windows") => done(one_window()),
+        Some("get_window_state") => {
+            let mut reply = done(json!({ "pid": 9, "window_id": 3 }));
+            let small = request["args"]["max_dimension"] == 200;
+            let (width, height) = if small { (200, 150) } else { (400, 300) };
+            reply["result"]["content"] = json!([picture_of(width, height)]);
+            reply
+        }
+        _ => done(json!({ "effect": "confirmed" })),
+    })
+    .await;
+    let click = json!({ "window_id": "cua:9:3", "x": 100, "y": 30 });
+    let unseen = body(&host.call(FULL, "computer_click", click.clone()).await);
+    assert_eq!(unseen["error"], "window_not_seen");
+    let look = json!({ "window_id": "cua:9:3", "max_dimension": 200 });
+    host.call(FULL, "computer_screenshot", look).await;
+    let clicked = body(&host.call(FULL, "computer_click", click).await);
+    assert_eq!(clicked["effect"], "verified");
+    let sent = &host.sent("click")[0];
+    assert_eq!(
+        (&sent["args"]["x"], &sent["args"]["y"]),
+        (&json!(200.0), &json!(60.0))
+    );
+    assert_eq!(sent["deliveryMode"], "background");
+}
+
+#[tokio::test]
+async fn an_app_is_opened_and_its_new_window_returned() {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let host = host(move |request| match request["name"].as_str() {
+        Some("launch_app") => {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            done(json!({ "effect": "dispatched-unknown", "app": "Editor" }))
+        }
+        _ => {
+            let mut windows = one_window();
+            if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                windows["windows"].as_array_mut().unwrap().pop();
+            }
+            done(windows)
+        }
+    })
+    .await;
+    let opened = json!({ "app": "editor" });
+    let opened = body(&host.call(FULL, "computer_launch_app", opened).await);
+    assert_eq!(opened["app"], "Editor");
+    let windows = opened["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["id"], "cua:9:3");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_control_is_pressed_and_filled_by_its_ref() {
+    let host = host(|request| {
+        let args = &request["args"];
+        match request["name"].as_str().unwrap_or_default() {
+            "list_windows" => done(one_window()),
+            "get_window_state" => done(json!({
+                "pid": 9, "window_id": 3, "elements_complete": true,
+                "elements": [
+                    { "role": "push button", "label": "Send", "enabled": true, "ref": "a1" },
+                    { "role": "text", "label": "", "enabled": true, "editable": true, "ref": "b2" },
+                    { "role": "panel", "label": "" },
+                ],
+            })),
+            "click" if args["ref"] == "a1" => {
+                done(json!({ "effect": "dispatched-unknown", "message": "Accepted." }))
+            }
+            "click" => json!({ "ok": true, "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": "Read again." }],
+                "structuredContent": { "effect": "refused", "code": "stale_ref", "message": "Read again." },
+            } }),
+            _ => done(json!({ "effect": "verified" })),
+        }
+    })
+    .await;
+    let window = "cua:9:3";
+    let state = body(
+        &host
+            .call(FULL, "computer_get_state", json!({ "window_id": window }))
+            .await,
+    );
+    let elements = state["elements"].as_array().unwrap();
+    assert_eq!(elements.len(), 2, "a field without a name stays usable");
+    assert_eq!(elements[0]["ref"], "a1");
+    assert_eq!(elements[1]["editable"], true);
+
+    let args = json!({ "window_id": window, "ref": "a1" });
+    let pressed = body(&host.call(FULL, "computer_click", args.clone()).await);
+    assert_eq!(pressed["effect"], "dispatched-unknown");
+    assert_eq!(
+        host.sent("click")[0]["args"],
+        json!({ "pid": 9, "window_id": 3, "ref": "a1" })
+    );
+    let old = json!({ "window_id": window, "ref": "z9" });
+    let refused = body(&host.call(FULL, "computer_click", old).await);
+    assert_eq!(refused["error"], "stale_ref");
+    assert_eq!(refused["effect"], "not-dispatched");
+    let text_args = json!({ "window_id": window, "ref": "b2", "value": "my words" });
+    let filled = body(&host.call(FULL, "computer_set_value", text_args).await);
+    assert_eq!(filled["effect"], "verified");
+    // The log says that something was typed, never what.
+    let audit = host.audit();
+    assert_eq!(audit.len(), 3);
+    assert!(!json!(audit).to_string().contains("my words"));
+
+    // Without full access the user is asked first, and a no sends nothing.
+    let sent = host.sent("click").len();
+    let running = {
+        let state = host.state.clone();
+        tokio::spawn(async move { run(state, ASKING, "computer_click", args).await })
+    };
+    host.answer(ASKING, "decline").await;
+    assert_eq!(running.await.unwrap()["isError"], true);
+    assert_eq!(host.sent("click").len(), sent);
+}
+
 #[tokio::test]
 async fn one_answer_covers_the_turn_but_never_the_clipboard() {
     let host = host(
@@ -417,7 +594,7 @@ async fn an_action_that_may_have_happened_says_so() {
         .unwrap();
     assert_eq!(off, json!({ "enabled": false, "generation": 1 }));
     assert_eq!(listed(&host.state, FULL), 0);
-    assert_eq!(listed(&host.state, ASKING), 22);
+    assert_eq!(listed(&host.state, ASKING), SERVED);
 }
 
 #[tokio::test]
@@ -536,7 +713,7 @@ fn help_names_only_tools_that_are_served() {
     let mut chapters: Vec<&str> = CHAPTERS.iter().map(|(name, ..)| *name).collect();
     chapters.push("all");
     assert_eq!(topics, chapters);
-    assert!(help(&json!({ "tool": "computer_click" })).is_err());
+    assert!(help(&json!({ "tool": "computer_move_window" })).is_err());
 }
 
 #[tokio::test]

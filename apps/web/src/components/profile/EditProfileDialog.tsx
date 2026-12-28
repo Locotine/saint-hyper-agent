@@ -136,7 +136,7 @@ function EditProfileDialogContent({
               aria-label="Edit avatar"
               className={cn(
                 "absolute bottom-0 end-0 flex size-7 items-center justify-center rounded-full",
-                "bg-black/45 text-white backdrop-blur-sm transition-colors hover:bg-black/60",
+                "bg-black/45 text-white backdrop-blur-sm transition-colors hover:bg-black/60 no-blur:bg-black/70 no-blur:hover:bg-black/80",
               )}
             >
               <CentralIcon name="pencil" className="size-3 opacity-100" />

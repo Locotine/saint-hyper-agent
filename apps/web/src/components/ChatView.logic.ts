@@ -1899,10 +1899,12 @@ function turnDispatchModeFields(settings: TurnDispatchSettings) {
 export function turnStartDispatchFields(
   settings: TurnDispatchSettings,
   dispatchMode: "queue" | "steer",
+  intoLiveTurn = false,
 ) {
   return {
     ...turnDispatchIdentityFields(settings),
     dispatchMode,
+    ...(intoLiveTurn ? { intoLiveTurn } : {}),
     ...turnDispatchModeFields(settings),
   };
 }

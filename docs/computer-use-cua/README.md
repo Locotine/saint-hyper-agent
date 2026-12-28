@@ -27,6 +27,78 @@ Saint 0.9.0 introduces Computer Use in beta on macOS only. Linux is coming soon.
 The Linux implementation and qualification material below describe development
 work, not released Linux Computer support.
 
+## Linux desktop apps
+
+On Linux an agent acts on desktop apps through their accessibility service
+(AT-SPI), under Wayland and X11 alike. `computer_get_state` gives every usable
+control a `ref`; `computer_click` presses it and `computer_set_value` fills it.
+The app carries the action out itself, so the pointer and the keyboard focus stay
+with the user, and no key can stay held down. The code is
+[linux_access.rs](../../apps/desktop-rust/src/cua_host/linux_access.rs); the
+driver still takes pictures and runs the headless browser. The idea of opaque
+references that are checked again right before the press comes from
+[Opensky](https://github.com/saadkamal/opensky); none of its code is included.
+
+| Case                                                        | Answer                                      |
+| ----------------------------------------------------------- | ------------------------------------------- |
+| A switch, field or slider shows the new state               | `verified`                                  |
+| A button took the press                                     | `dispatched-unknown`: read the window again |
+| The control is gone or has another label                    | `stale_ref`, nothing sent                   |
+| Password field, Saint itself, password or permission prompt | `protected_field` or `protected_window`     |
+| A dialog of the app is open                                 | `blocked_by_dialog`                         |
+| The app waits inside its own dialog and answers nobody      | `app_not_answering`                         |
+
+`computer_launch_app` opens an app of the menu by its name. It switches
+accessibility on for it, which Chromium and Electron apps offer only when they
+are started that way. Apps that run in a terminal and Saint itself are refused.
+
+### The user's own pointer and keyboard
+
+Clicks at a place, dragging, scrolling, typing and keys use the real pointer and
+keyboard ([linux_input.rs](../../apps/desktop-rust/src/cua_host/linux_input.rs)).
+The user is asked once in every turn, even with full access.
+
+| Session | Route                                          | Stop key                                    |
+| ------- | ---------------------------------------------- | ------------------------------------------- |
+| X11     | XTEST                                          | Escape                                      |
+| Wayland | RemoteDesktop portal; the desktop asks as well | GlobalShortcuts portal, Ctrl+Alt+Esc on KDE |
+
+- No stop key, no input: `input_monitor_unavailable`.
+- Places are pixels of the last picture of the whole screen. With several screens
+  of another shape than the picture the answer is `screen_mismatch`.
+- Saint minimizes its windows before each click, so that no click lands on its
+  own questions. Nothing is clicked while a password or permission prompt is open.
+- Typing reaches only the window that has the focus, never a password field, and
+  only with characters that every keyboard has.
+- Whatever is held down is let go when the action ends, fails or is stopped.
+
+Other limits: apps without accessibility offer no controls. Pressing an entry of a
+Qt drop-down list by its ref only highlights it; ArrowDown and Enter choose it.
+Under Wayland actions by ref and the separate browser are stopped with the Stop
+button of the chat, not with a key.
+
+`apps/desktop-rust/scripts/test-linux-access.sh` checks this with real GTK 3, Qt 6
+and Chrome windows in KDE Wayland and X11 sessions of its own. GNOME, wlroots
+compositors, several screens and GTK 4 have not been checked.
+
+## macOS and Windows desktop apps
+
+The driver sends clicks, typing, keys, scrolling and drags to one window in the
+background, by a control's `ref` or by a place in the last picture of the window.
+Nothing is sent while Saint cannot hear Escape.
+
+|                   | macOS                                                         | Windows                                               |
+| ----------------- | ------------------------------------------------------------- | ----------------------------------------------------- |
+| Driver            | built with Saint's patch                                      | as published by its makers                            |
+| Escape            | `saint-appsnap-helper`; needs the Input Monitoring permission | a low-level keyboard hook                             |
+| Stop in an action | the driver lets go and confirms it                            | the driver is ended and the host lets go of held keys |
+| Shortcuts         | in the background                                             | the user's own keyboard, asked for in every turn      |
+| Password fields   | the driver refuses them                                       | typing into a window that shows one is refused        |
+
+Terminals and system prompts are refused. `cua-native-check.yml` tests both hosts,
+and Notepad with the published driver on Windows. The macOS permissions need a
+person and a real Mac; that path has not been run.
+
 ## Isolated packaged build
 
 Build the test application with an explicit flavor, rather than modifying a

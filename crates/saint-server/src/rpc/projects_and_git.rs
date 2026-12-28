@@ -872,10 +872,11 @@ pub async fn handle_with_scope(
         "projects.writeFile" => {
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
+            // Without them this would empty the file.
             let contents = payload
                 .get("contents")
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .ok_or_else(|| RpcError::new("contents is required"))?;
             let expected_version = payload
                 .get("expectedVersion")
                 .and_then(Value::as_str)
@@ -883,6 +884,7 @@ pub async fn handle_with_scope(
             let encoding = payload.get("encoding").and_then(Value::as_str);
             let line_ending = payload.get("lineEnding").and_then(Value::as_str);
             let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            let _writing = saint_fast_tools::paths::lock_workspace_writes();
             if let Some(expected) = expected_version {
                 match std::fs::read(&target) {
                     Ok(existing) => {
@@ -921,10 +923,19 @@ pub async fn handle_with_scope(
             }
             bytes.extend_from_slice(normalized.as_bytes());
             if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| RpcError::new(format!("Failed to write {rel}: {e}")))?;
             }
-            std::fs::write(&target, &bytes)
-                .map_err(|e| RpcError::new(format!("Failed to write {rel}: {e}")))?;
+            #[cfg(unix)]
+            let mode = std::fs::metadata(&target).ok().map(|meta| {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode()
+            });
+            #[cfg(not(unix))]
+            let mode = None;
+            // Whole or not at all: a preview may read the file at any moment.
+            saint_fast_tools::paths::write_workspace_file_atomic(&target, &bytes, mode)
+                .map_err(|e| RpcError::new(format!("Failed to write {rel}: {}", e.message)))?;
             let version = file_version_sha256(&bytes);
             Ok(json!({ "relativePath": rel, "version": version }))
         }
@@ -1365,7 +1376,7 @@ pub async fn handle_with_scope(
             let cwd = req_str(&payload, "cwd")?.to_string();
             let result = tokio::task::spawn_blocking(move || {
                 let cwd_path = Path::new(&cwd);
-                let Ok(st) = saint_git::git_status(cwd_path) else {
+                let Ok(st) = saint_git::git_workspace_status(cwd_path) else {
                     return json!({
                         "isRepo": false,
                         "hasOriginRemote": false,
@@ -1913,42 +1924,47 @@ pub async fn handle_with_scope(
                 let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 db.get_git_handoff_operation(&command_id).ok().flatten()
             });
-            if let Some((phase, _, Some(result))) = known {
-                if phase == "completed" {
-                    if let Ok(result) = serde_json::from_str::<Value>(&result) {
-                        return Ok(result);
+            let known = known.and_then(|(phase, _, result)| {
+                Some((phase, serde_json::from_str::<Value>(&result?).ok()?))
+            });
+            let result = match known {
+                Some((phase, result)) if phase == "completed" => return Ok(result),
+                // Git is done already, so only the thread still has to follow.
+                Some((phase, result)) if phase == "git_applied" => result,
+                _ => {
+                    save("pending", None)?;
+                    // An idle Claude process in the worktree would keep its folder in use on Windows.
+                    if let Some(path) = request.worktree_path.as_ref().filter(|_| request.to_local) {
+                        state.claude_processes.release_dir(Path::new(path)).await;
                     }
+                    let worktrees_dir = state.config.worktrees_dir.clone();
+                    let moved = tokio::task::spawn_blocking(move || {
+                        super::git_actions::handoff_thread(&request, &worktrees_dir)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|moved| moved);
+                    let result = match moved {
+                        Ok(result) => result,
+                        Err(message) => {
+                            if let Err(error) = save("failed", None) {
+                                tracing::warn!(error = %error.message, "Could not record a failed handoff");
+                            }
+                            return Err(RpcError::exception("Error", message));
+                        }
+                    };
+                    // The files have moved. Without this row a restart could not finish the move,
+                    // but the thread can still follow them now.
+                    if let Err(error) = save("git_applied", Some(&result.to_string())) {
+                        tracing::warn!(error = %error.message, "Could not record a handoff");
+                    }
+                    result
                 }
+            };
+            follow_handoff(&state, &thread_id, &result).await?;
+            if let Err(error) = save("completed", Some(&result.to_string())) {
+                tracing::warn!(error = %error.message, "Could not record a finished handoff");
             }
-            save("pending", None)?;
-            // An idle Claude process in the worktree would keep its folder in use on Windows.
-            if let Some(path) = request.worktree_path.as_ref().filter(|_| request.to_local) {
-                state.claude_processes.release_dir(Path::new(path)).await;
-            }
-            let worktrees_dir = state.config.worktrees_dir.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                super::git_actions::handoff_thread(&request, &worktrees_dir)
-            })
-            .await
-            .map_err(|e| RpcError::new(e.to_string()))?
-            .map_err(|message| RpcError::exception("Error", message))?;
-            save("git_applied", None)?;
-            // The thread has to follow its files, or its next turn runs in the wrong folder.
-            crate::rpc::orchestration::dispatch_command(
-                state.clone(),
-                json!({
-                    "type": "thread.meta.update",
-                    "threadId": thread_id,
-                    "branch": result["branch"],
-                    "worktreePath": result["worktreePath"],
-                    "envMode": target_mode,
-                    "associatedWorktreePath": result["associatedWorktreePath"],
-                    "associatedWorktreeBranch": result["associatedWorktreeBranch"],
-                    "associatedWorktreeRef": result["associatedWorktreeRef"],
-                }),
-            )
-            .await?;
-            save("completed", Some(&result.to_string()))?;
             Ok(result)
         }
         "git.preparePullRequestThread" => {
@@ -2948,6 +2964,174 @@ pub(crate) fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label
         format!("{repo_name}-{slug}-{short}")
     };
     worktrees_dir.join(dir_name).to_string_lossy().to_string()
+}
+
+/// Points a thread at the folder its files were moved to, or its next turn runs in the wrong one.
+async fn follow_handoff(
+    state: &std::sync::Arc<AppState>,
+    thread_id: &str,
+    result: &Value,
+) -> Result<(), RpcError> {
+    crate::rpc::orchestration::dispatch_command(
+        state.clone(),
+        json!({
+            "type": "thread.meta.update",
+            "threadId": thread_id,
+            "branch": result["branch"],
+            "worktreePath": result["worktreePath"],
+            "envMode": result["targetMode"],
+            "associatedWorktreePath": result["associatedWorktreePath"],
+            "associatedWorktreeBranch": result["associatedWorktreeBranch"],
+            "associatedWorktreeRef": result["associatedWorktreeRef"],
+        }),
+    )
+    .await
+    .map(drop)
+}
+
+/// Finishes the handoffs whose files moved before the previous server ended. Runs before any turn
+/// starts.
+pub async fn finish_handoffs(state: &std::sync::Arc<AppState>) {
+    let Some(db) = &state.db else { return };
+    let lock = || db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let unfinished = lock().unfinished_git_handoffs();
+    let unfinished = match unfinished {
+        Ok(unfinished) => unfinished,
+        Err(error) => {
+            tracing::warn!(%error, "Could not look for unfinished handoffs");
+            return;
+        }
+    };
+    for (command_id, thread_id, input, result) in unfinished {
+        let Ok(moved) = serde_json::from_str::<Value>(&result) else {
+            continue;
+        };
+        if let Err(error) = follow_handoff(state, &thread_id, &moved).await {
+            tracing::warn!(thread_id, error = %error.message, "Could not finish a handoff");
+            continue;
+        }
+        let saved = lock().upsert_git_handoff_operation(
+            &command_id,
+            &thread_id,
+            &input,
+            "completed",
+            Some(&result),
+        );
+        if let Err(error) = saved {
+            tracing::warn!(%error, thread_id, "Could not record a finished handoff");
+        }
+    }
+}
+
+#[cfg(test)]
+mod handoff_recovery_tests {
+    use super::*;
+
+    /// The server ended between moving the files and pointing the thread at them.
+    #[tokio::test]
+    async fn a_thread_follows_its_files_after_a_restart_or_a_retry() {
+        let (state, _root) = crate::rpc::features::tests::test_state();
+        let now = "2026-01-01T00:00:00.000Z";
+        let db = || state.db.as_ref().unwrap().lock().unwrap();
+        let moved = |branch: &str| {
+            json!({ "targetMode": "local", "branch": branch, "worktreePath": null,
+                "associatedWorktreePath": "/wt/a", "associatedWorktreeBranch": branch,
+                "associatedWorktreeRef": null })
+            .to_string()
+        };
+        for id in ["restarted", "retried", "moved-on"] {
+            db().upsert_thread(
+                id, "p-1", id, r#"{"provider":"codex","model":"m"}"#, "full-access", "default",
+                Some("old"), Some("/wt/a"), "worktree", now, now,
+            )
+            .unwrap();
+            let result = moved("feature");
+            db().upsert_git_handoff_operation(id, id, "{}", "git_applied", Some(&result)).unwrap();
+        }
+        db().upsert_git_handoff_operation("later", "moved-on", "{}", "completed", Some(&moved("x")))
+            .unwrap();
+        let place = |id: &str| {
+            let thread = db().get_thread_json(id).unwrap().unwrap();
+            (thread["branch"].clone(), thread["worktreePath"].clone(), thread["envMode"].clone())
+        };
+        let there = (json!("feature"), Value::Null, json!("local"));
+
+        // The same command again does not touch Git: its folder does not even exist.
+        let retry = json!({ "commandId": "retried", "threadId": "retried", "targetMode": "local",
+            "cwd": "/no/such/folder", "worktreePath": "/wt/a" });
+        handle_with_scope(state.clone(), "git.handoffThread", retry, None).await.unwrap();
+        assert_eq!(place("retried"), there);
+
+        finish_handoffs(&state).await;
+        assert_eq!(place("restarted"), there);
+        assert_eq!(place("moved-on").0, "old");
+        assert!(db().unfinished_git_handoffs().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod write_file_tests {
+    use super::*;
+
+        async fn save(
+        state: &Arc<AppState>,
+        cwd: &Path,
+        contents: &str,
+        version: &str,
+    ) -> Result<Value, RpcError> {
+        let payload = json!({ "cwd": cwd, "relativePath": "a.txt", "contents": contents,
+            "expectedVersion": version });
+        handle_with_scope(state.clone(), "projects.writeFile", payload, None).await
+    }
+
+    /// Everyone read the same version; only the first to save may win, and nobody sees half a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn only_one_of_several_saves_of_the_same_version_wins() {
+        let (state, root) = crate::rpc::features::tests::test_state();
+        let root: &Path = root.as_ref();
+        let file = root.join("a.txt");
+        let body = |letter: char| letter.to_string().repeat(2_000_000);
+        for round in 0..15 {
+            std::fs::write(&file, body('o')).unwrap();
+            let version = file_version_sha256(&std::fs::read(&file).unwrap());
+            let mut saves = tokio::task::JoinSet::new();
+            for letter in ['a', 'b', 'c', 'd'] {
+                let (state, root, version) = (state.clone(), root.to_path_buf(), version.clone());
+                let contents = body(letter);
+                saves.spawn(async move { save(&state, &root, &contents, &version).await });
+            }
+            // An agent's edit of the same version goes through the fast tools instead.
+            let agent = {
+                let (cwd, contents) = (root.to_string_lossy().into_owned(), body('e'));
+                let etag = saint_fast_tools::hashline::compute_file_etag(body('o').as_bytes());
+                tokio::task::spawn_blocking(move || {
+                    use saint_fast_tools::write::*;
+                    let request = FastToolsWriteFileRequest {
+                        cwd,
+                        path: "a.txt".to_string(),
+                        content: contents,
+                        overwrite: None,
+                        create_dirs: None,
+                        etag: Some(etag),
+                    };
+                    matches!(execute_write_file(&request), Ok(FastToolsWriteFileResponse::Applied { .. }))
+                })
+            };
+            let mut won = 0;
+            while !saves.is_empty() {
+                let seen = std::fs::read(&file).unwrap();
+                assert_eq!(seen.len(), 2_000_000, "round {round}: half a file was visible");
+                match saves.join_next().await.unwrap().unwrap() {
+                    Ok(_) => won += 1,
+                    Err(error) => assert_eq!(error.code.as_deref(), Some("WORKSPACE_FILE_CONFLICT")),
+                }
+            }
+            won += usize::from(agent.await.unwrap());
+            assert_eq!(won, 1, "round {round}: a save was lost");
+        }
+        assert_eq!(std::fs::read_dir(root).unwrap().flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
+    }
 }
 
 #[cfg(test)]

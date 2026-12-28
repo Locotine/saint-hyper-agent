@@ -46,9 +46,11 @@ import {
   assistantSelectionDedupKey,
   buildDraftThreadState,
   buildTransferredComposerDraft,
+  captureComposerContent,
   createEmptyThreadDraft,
   draftThreadStatesEqual,
   fileCommentDedupKey,
+  mergeComposerContent,
   normalizeAssistantSelection,
   normalizeAssistantSelections,
   normalizeDraftThreadEntryPoint,
@@ -2243,6 +2245,14 @@ export const createComposerDraftStoreState =
           skills: [],
           mentions: [],
           restoredSourceProposedPlan: null,
+          ...(options?.keepUnsent
+            ? {
+                unsentMessage: {
+                  messageId: options.keepUnsent.messageId,
+                  content: captureComposerContent(current, options.keepUnsent.prompt),
+                },
+              }
+            : {}),
         };
         const nextDraftsByThreadId = { ...state.draftsByThreadId };
         if (shouldRemoveDraft(nextDraft)) {
@@ -2252,5 +2262,48 @@ export const createComposerDraftStoreState =
         }
         return { draftsByThreadId: nextDraftsByThreadId };
       });
+      // The copy is what survives a reload or a crash, so it cannot wait for the debounce.
+      if (options?.keepUnsent) flushPersistStorage();
+    },
+    forgetUnsentMessage: (threadId, messageId) => {
+      const unsent = get().draftsByThreadId[threadId]?.unsentMessage;
+      if (unsent?.messageId !== messageId) return;
+      set((state) => {
+        const current = state.draftsByThreadId[threadId];
+        if (!current) return state;
+        const nextDraft: ComposerThreadDraftState = { ...current, unsentMessage: null };
+        const nextDraftsByThreadId = { ...state.draftsByThreadId };
+        if (shouldRemoveDraft(nextDraft)) {
+          delete nextDraftsByThreadId[threadId];
+        } else {
+          nextDraftsByThreadId[threadId] = nextDraft;
+        }
+        return { draftsByThreadId: nextDraftsByThreadId };
+      });
+      deletePersistedComposerImageBlobs(
+        unsent.content.persistedAttachments,
+        () => get().draftsByThreadId,
+      );
+      flushPersistStorage();
+    },
+    restoreUnsentMessage: (threadId, messageId) => {
+      const current = get().draftsByThreadId[threadId];
+      const unsent = current?.unsentMessage;
+      if (!current || unsent?.messageId !== messageId) return false;
+      // While prompt history is open the user's own text is the saved draft, not `prompt`.
+      const browsing = current.promptHistorySavedDraft;
+      const merged = mergeComposerContent(threadId, unsent.content, browsing ?? current);
+      set((state) => ({
+        draftsByThreadId: {
+          ...state.draftsByThreadId,
+          [threadId]: {
+            ...current,
+            ...(browsing ? { promptHistorySavedDraft: merged } : merged),
+            unsentMessage: null,
+          },
+        },
+      }));
+      flushPersistStorage();
+      return true;
     },
   });

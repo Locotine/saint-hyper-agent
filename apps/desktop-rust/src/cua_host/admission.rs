@@ -4,6 +4,8 @@
 
 use serde_json::{json, Map, Value};
 
+use super::escape_monitor::{MonitorState, WAYLAND_SESSION};
+
 const OBSERVE_AGAIN_HINT: &str = "After physical input stops, observe a usable window of the affected app with computer_get_state and its exact window_id. Do not replay an uncertain action.";
 
 const READ_TOOLS: &[&str] = &[
@@ -64,6 +66,14 @@ pub(super) fn is_action_tool(name: &str) -> bool {
     ACTION_TOOLS.contains(&name)
 }
 
+/// Tools that press, type or move something in an app.
+pub(super) fn is_input_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "click" | "drag" | "scroll" | "type_text" | "press_key" | "hotkey" | "set_value"
+    )
+}
+
 pub(super) fn is_browser_tool(name: &str) -> bool {
     BROWSER_TOOLS.contains(&name)
 }
@@ -117,7 +127,7 @@ pub(super) struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: &'static str, message: &str) -> Self {
+    pub fn new(code: &'static str, message: &str) -> Self {
         Self {
             code,
             message: message.to_string(),
@@ -139,7 +149,13 @@ impl Refusal {
     }
 }
 
-pub(super) fn self_target_refusal() -> Refusal {
+pub(super) fn self_target_refusal(browser: bool) -> Refusal {
+    if !browser {
+        return Refusal::new(
+            "protected_window",
+            "Saint's own windows are the user's to answer. Hand this step back to the user. Nothing was sent.",
+        );
+    }
     Refusal::new(
         "browser_self_target",
         "Computer browser calls may never target this application's own processes; the integrated browser is a separate surface.",
@@ -189,6 +205,42 @@ pub(super) fn input_monitor_refusal(monitor_error: &str) -> Refusal {
     refusal
 }
 
+/// Why nothing may be typed or clicked now: Escape would not stop it.
+pub(super) fn stop_key_refusal(problem: &str) -> Refusal {
+    let message = if problem == "input_monitoring_required" {
+        "The user could not stop you with Escape: macOS has not given Saint the Input Monitoring permission. Ask the user to allow Saint in System Settings, Privacy & Security, Input Monitoring. Nothing was sent; reading the desktop still works."
+    } else {
+        "The user could not stop you with Escape in this session, so nothing may be clicked or typed. Nothing was sent; reading the desktop still works."
+    };
+    let mut refusal = Refusal::new("input_monitor_unavailable", message);
+    let problem = json!(problem);
+    refusal.extra.insert("input_monitor_error".into(), problem);
+    refusal
+}
+
+/// An action on a control that a window read named. The app carries it out itself, without the
+/// pointer or the keyboard. Only the Linux host can do this, and it never reaches the driver.
+pub(super) fn is_control_action(name: &str, args: &Map<String, Value>) -> bool {
+    matches!(name, "click" | "set_value") && args.contains_key("ref")
+}
+
+pub(super) fn control_action_refusal() -> Refusal {
+    Refusal::new(
+        "unsupported_platform",
+        "Pressing and filling controls by ref is available only on Linux in this version. Nothing was sent.",
+    )
+}
+
+/// Whether the user can stop an agent that works in a browser: with Escape, or under Wayland,
+/// where no app can listen for a key of the whole desktop, with the Stop button of the chat. The
+/// browser is the driver's own and has no window, so nothing of the user is in its way.
+pub(super) fn browser_stop_problem(state: MonitorState) -> Option<&'static str> {
+    match state {
+        MonitorState::Ready | MonitorState::Unavailable(WAYLAND_SESSION) => None,
+        MonitorState::Unavailable(problem) => Some(problem),
+    }
+}
+
 /// What the Linux driver must not be asked to do.
 ///
 /// Its background keyboard paths can take the focus, its menu calls activate a
@@ -206,7 +258,12 @@ pub(super) fn linux_refusal(
     if is_browser_tool(name) {
         return linux_browser_refusal(name, args, foreground, browser_input_control);
     }
-    if !is_action_tool(name) {
+    // The host opens apps itself; the driver is not asked.
+    if !is_action_tool(name)
+        || is_control_action(name, args)
+        || name == "launch_app"
+        || is_real_input(name, args, foreground)
+    {
         return None;
     }
     if matches!(
@@ -236,13 +293,10 @@ pub(super) fn linux_refusal(
     if matches!(name, "clipboard_read" | "clipboard_write" | "kill_app") || overlay_cursor {
         return None;
     }
-    if matches!(
-        name,
-        "launch_app" | "bring_to_front" | "set_window_frame" | "invoke_menu"
-    ) {
+    if matches!(name, "bring_to_front" | "set_window_frame" | "invoke_menu") {
         return Some(Refusal::new(
             "linux_input_cleanup_unavailable",
-            "This Linux driver cannot stop an in-flight native app or window operation reliably. Launching apps, invoking menus, activating windows, and changing window frames are unavailable until native cancellation checkpoints are supported, even with foreground consent. No action was dispatched.",
+            "This Linux driver cannot stop an in-flight native window operation reliably. Invoking menus, activating windows, and changing window frames are unavailable until native cancellation checkpoints are supported, even with foreground consent. No action was dispatched.",
         ));
     }
     Some(if foreground {
@@ -256,6 +310,16 @@ pub(super) fn linux_refusal(
             "This Linux native route cannot guarantee background input without moving desktop focus or the human pointer. Foreground input is also unavailable until cancellation cleanup is supported. No input was sent; use observation or an existing debuggable browser when appropriate.",
         )
     })
+}
+
+/// Input through the person's own pointer or keyboard, which the caller asked them about.
+pub(super) fn is_real_input(name: &str, args: &Map<String, Value>, foreground: bool) -> bool {
+    foreground
+        && args.get("scope").and_then(Value::as_str) == Some("desktop")
+        && matches!(
+            name,
+            "click" | "drag" | "scroll" | "type_text" | "press_key"
+        )
 }
 
 fn linux_browser_refusal(
@@ -366,6 +430,35 @@ mod tests {
     }
 
     #[test]
+    fn linux_uses_the_real_pointer_only_when_it_is_asked_for_by_name() {
+        let desktop = json!({ "scope": "desktop", "x": 1, "y": 1 });
+        assert_eq!(code("click", desktop.clone(), true, true), None);
+        assert_eq!(
+            code("click", desktop, false, true),
+            Some("linux_background_unavailable")
+        );
+        assert_eq!(
+            code("hotkey", json!({ "scope": "desktop" }), true, true),
+            Some("linux_input_cleanup_unavailable")
+        );
+    }
+
+    #[test]
+    fn under_wayland_the_stop_button_is_enough_for_a_browser_without_a_window() {
+        assert_eq!(browser_stop_problem(MonitorState::Ready), None);
+        assert_eq!(
+            browser_stop_problem(MonitorState::Unavailable(WAYLAND_SESSION)),
+            None
+        );
+        for problem in ["linux_escape_shortcut_conflict", "input_monitor_idle"] {
+            assert_eq!(
+                browser_stop_problem(MonitorState::Unavailable(problem)),
+                Some(problem)
+            );
+        }
+    }
+
+    #[test]
     fn linux_refuses_native_input_even_in_the_foreground() {
         for name in [
             "click",
@@ -384,12 +477,7 @@ mod tests {
                 Some("linux_background_unavailable")
             );
         }
-        for name in [
-            "launch_app",
-            "bring_to_front",
-            "invoke_menu",
-            "set_window_frame",
-        ] {
+        for name in ["bring_to_front", "invoke_menu", "set_window_frame"] {
             assert_eq!(
                 code(name, json!({}), true, true),
                 Some("linux_input_cleanup_unavailable")
@@ -407,6 +495,17 @@ mod tests {
             code("move_cursor", json!({ "scope": "desktop" }), true, true),
             Some("linux_input_cleanup_unavailable")
         );
+    }
+
+    #[test]
+    fn linux_lets_an_app_act_on_its_own_control() {
+        assert_eq!(code("click", json!({ "ref": "a1" }), false, false), None);
+        assert_eq!(
+            code("set_value", json!({ "ref": "a1" }), false, false),
+            None
+        );
+        assert!(code("type_text", json!({ "ref": "a1" }), true, true).is_some());
+        assert!(code("click", json!({ "x": 1, "y": 1 }), true, true).is_some());
     }
 
     #[test]

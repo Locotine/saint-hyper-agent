@@ -101,13 +101,14 @@ const COMPUTER_SCOPES: Record<
     ),
   },
   "computer-foreground": {
-    prompt: "Show this on your screen?",
+    prompt: "Let Saint use your mouse and keyboard?",
     actions: WITHOUT_SESSION_APPROVAL.map((action) =>
       action.decision === "accept"
         ? {
             ...action,
-            label: "Show on screen for this task",
-            description: "Computer may bring windows to the front until this response ends.",
+            label: "Allow mouse and keyboard for this task",
+            description:
+              "Computer may click, type and bring windows to the front until this response ends.",
           }
         : action.decision === "decline"
           ? {

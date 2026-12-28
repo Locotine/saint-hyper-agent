@@ -771,6 +771,49 @@ async fn version_2_reports_failures_and_can_be_stopped() {
 }
 
 #[tokio::test]
+async fn version_2_reads_messages_midway_and_gives_back_the_rest() {
+    let (f, fake) = opencode_v2("full-access").await;
+    let message = |text: &str| {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let messages = db.list_thread_messages_json(THREAD).unwrap();
+        messages.into_iter().find(|m| m["text"] == text).unwrap()
+    };
+    f.send("go", json!({})).await;
+    prompted_v2(&f, &fake, 1).await;
+    fake.v2("session.execution.started", "ses_1", json!({}));
+    let named = |id: &str| json!({ "data": { "id": id } });
+    fake.answer(PROMPT_V2, 200, named("msg_a"));
+    f.send("midway", json!({ "intoLiveTurn": true })).await;
+    prompted_v2(&f, &fake, 2).await;
+    assert_eq!(fake.got(PROMPT_V2)[1]["delivery"], "steer");
+    assert_eq!(message("midway")["waiting"], true);
+    // The step before it ends, but the session still has something to read.
+    fake.v2("session.execution.succeeded", "ses_1", json!({}));
+    fake.v2("session.execution.started", "ses_1", json!({}));
+    fake.v2("session.inbox.delivered", "ses_1", json!({ "inboxID": "msg_a" }));
+    f.wait("the read", |_| message("midway")["readAt"].is_string()).await;
+    assert_eq!(f.turns_completed(), 0);
+
+    // What it did not read is taken back, so only Saint's queue still has it.
+    fake.answer(PROMPT_V2, 200, named("msg_b"));
+    f.send("later", json!({ "intoLiveTurn": true })).await;
+    prompted_v2(&f, &fake, 3).await;
+    let unread = json!([{ "id": "msg_b", "type": "user", "payload": { "text": "later" } }]);
+    fake.answer("GET /api/session/ses_1/inbox", 200, json!({ "data": unread }));
+    fake.answer("GET /api/session/ses_1", 200, json!({ "data": { "id": "ses_1" } }));
+    let id = message("later")["id"].clone();
+    respond(&f, json!({ "type": "thread.message.send-now", "messageId": id })).await;
+    assert_eq!(ended(&f, 1).await["state"], "interrupted");
+    assert_eq!(fake.got("DELETE /api/session/ses_1/inbox/msg_b").len(), 1);
+    prompted_v2(&f, &fake, 4).await;
+    fake.v2("session.execution.started", "ses_1", json!({}));
+    fake.step("msg_v", "done");
+    fake.v2("session.execution.succeeded", "ses_1", json!({}));
+    assert_eq!(ended(&f, 2).await["state"], "completed");
+    assert!(message("later")["waiting"].is_null() && message("later")["turnId"].is_string());
+}
+
+#[tokio::test]
 async fn version_2_runs_its_commands() {
     let (f, fake) = opencode_v2("full-access").await;
     fake.answer(

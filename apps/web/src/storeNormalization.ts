@@ -611,6 +611,8 @@ export function normalizeChatMessage(
     previous.dispatchMode === incoming.dispatchMode &&
     previous.dispatchOrigin === incoming.dispatchOrigin &&
     previous.startsNewTurn === incoming.startsNewTurn &&
+    (previous.waiting ?? false) === (incoming.waiting ?? false) &&
+    previous.readAt === incoming.readAt &&
     previous.turnId === incoming.turnId &&
     previous.createdAt === incoming.createdAt &&
     previous.updatedAt === incoming.updatedAt &&
@@ -636,6 +638,8 @@ export function normalizeChatMessage(
     ...(incoming.dispatchMode ? { dispatchMode: incoming.dispatchMode } : {}),
     ...(incoming.dispatchOrigin ? { dispatchOrigin: incoming.dispatchOrigin } : {}),
     ...(incoming.startsNewTurn !== undefined ? { startsNewTurn: incoming.startsNewTurn } : {}),
+    ...(incoming.waiting ? { waiting: true } : {}),
+    ...(incoming.readAt !== undefined ? { readAt: incoming.readAt } : {}),
     turnId: incoming.turnId,
     createdAt: incoming.createdAt,
     updatedAt: incoming.updatedAt,
@@ -700,6 +704,8 @@ function readModelMessageFromChatMessage(
     ...(message.dispatchMode ? { dispatchMode: message.dispatchMode } : {}),
     ...(message.dispatchOrigin ? { dispatchOrigin: message.dispatchOrigin } : {}),
     ...(message.startsNewTurn !== undefined ? { startsNewTurn: message.startsNewTurn } : {}),
+    ...(message.waiting ? { waiting: true } : {}),
+    ...(message.readAt !== undefined ? { readAt: message.readAt } : {}),
     turnId: message.turnId ?? null,
     streaming: message.streaming,
     source: message.source ?? "native",

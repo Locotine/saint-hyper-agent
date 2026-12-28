@@ -18,7 +18,7 @@ pub struct GitCwdQuery {
 
 pub async fn git_status_handler(Query(query): Query<GitCwdQuery>) -> Response {
     let cwd = PathBuf::from(query.cwd);
-    match tokio::task::spawn_blocking(move || saint_git::git_status(&cwd)).await {
+    match tokio::task::spawn_blocking(move || saint_git::git_workspace_status(&cwd)).await {
         Ok(Ok(summary)) => Json(summary).into_response(),
         Ok(Err(err)) => (
             StatusCode::BAD_REQUEST,

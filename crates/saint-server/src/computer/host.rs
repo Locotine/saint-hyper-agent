@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+/// The person's own pointer or keyboard, which the desktop may ask them about first.
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(330);
 const MAX_REPLY_BYTES: u64 = 96 * 1024 * 1024;
 
 /// Where the desktop app listens, and the secret that proves this server is its own.
@@ -40,6 +42,12 @@ impl Endpoint {
     /// Sends `request` and returns the host's reply. Dropping the future hangs up.
     pub async fn exchange(&self, mut request: Value) -> Result<Value, Unanswered> {
         request["capability"] = json!(self.capability);
+        let limit = if request["deliveryMode"] == "foreground" {
+            CONSENT_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+
         let lost = |sent| Unanswered {
             sent,
             message: "The Saint desktop app did not answer.",
@@ -71,7 +79,7 @@ impl Endpoint {
             }
             serde_json::from_slice(&line).map_err(|_| lost(true))
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, answer)
+        tokio::time::timeout(limit, answer)
             .await
             .unwrap_or_else(|_| Err(lost(true)))
     }

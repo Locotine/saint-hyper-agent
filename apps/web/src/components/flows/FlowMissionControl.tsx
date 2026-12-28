@@ -12,13 +12,11 @@ import { useEffect, useMemo } from "react";
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { Badge } from "~/components/ui/badge";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "~/components/ui/empty";
-import { StatusChip } from "~/components/ui/status-chip";
 import { sapListQueryOptions } from "~/lib/flowQueryOptions";
-import { cn } from "~/lib/utils";
 import { useStore } from "~/store";
 import { createThreadSelector } from "~/storeSelectors";
 import { retainThreadDetailSubscription } from "~/threadDetailSubscriptionRetention";
-import { FLOW_NODE_STATUS_LABEL, flowNodeStatusClassName } from "./FlowCanvas";
+import { FlowNodeStatusChip } from "./FlowCanvas";
 import { flowEdgeState } from "./flowCanvas.logic";
 
 const TRANSCRIPT_TAIL = 6;
@@ -99,14 +97,7 @@ function TranscriptPane({ node, label }: { node: FlowNodeRun | undefined; label:
       <header className="flex items-center gap-2 border-b border-border px-3 py-2">
         <span className="text-ui-sm text-muted-foreground">{label}</span>
         <span className="min-w-0 flex-1 truncate text-ui font-medium">{node?.nodeId ?? "—"}</span>
-        {node ? (
-          <StatusChip
-            pulse={node.status === "running" || node.status === "gating"}
-            className={cn("text-ui-xs", flowNodeStatusClassName(node.status))}
-          >
-            {FLOW_NODE_STATUS_LABEL[node.status]}
-          </StatusChip>
-        ) : null}
+        {node ? <FlowNodeStatusChip run={node} className="text-ui-xs" /> : null}
       </header>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2">
         {tail.length === 0 ? (

@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(windows)]
 #[cfg(windows)]
 use std::time::Duration;
@@ -149,6 +150,13 @@ pub fn read_workspace_text_file(cwd: &str, raw_path: &str) -> Result<WorkspaceTe
     Ok(WorkspaceTextFile { file, bytes, text })
 }
 
+/// Held from checking a file's version until its new contents are written, by everything in this
+/// process that saves workspace files. Otherwise two saves of the same version both pass the check
+/// and the first one is lost.
+pub fn lock_workspace_writes() -> MutexGuard<'static, ()> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
 pub fn write_workspace_file_atomic(
     target: &Path,
     bytes: &[u8],

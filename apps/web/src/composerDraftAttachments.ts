@@ -165,6 +165,9 @@ export function isComposerImageBlobReferenced(
     if (
       draft.promptHistorySavedDraft?.persistedAttachments.some(
         (attachment) => attachment.blobKey === blobKey,
+      ) ||
+      draft.unsentMessage?.content.persistedAttachments.some(
+        (attachment) => attachment.blobKey === blobKey,
       )
     ) {
       return true;
@@ -218,6 +221,12 @@ export function deleteDraftComposerImageBlobs(
   if (draft.promptHistorySavedDraft) {
     deletePersistedComposerImageBlobs(
       draft.promptHistorySavedDraft.persistedAttachments,
+      getDraftsByThreadId,
+    );
+  }
+  if (draft.unsentMessage) {
+    deletePersistedComposerImageBlobs(
+      draft.unsentMessage.content.persistedAttachments,
       getDraftsByThreadId,
     );
   }

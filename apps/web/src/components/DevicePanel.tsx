@@ -772,7 +772,7 @@ export default function DevicePanel(props: {
         {availabilityView.kind === "degraded" ? (
           <p
             role="status"
-            className="absolute inset-x-[6%] top-[4%] rounded-full bg-black/70 px-2.5 py-1 text-center text-ui-2xs text-white/75 backdrop-blur-sm"
+            className="absolute inset-x-[6%] top-[4%] rounded-full bg-black/70 px-2.5 py-1 text-center text-ui-2xs text-white/75 backdrop-blur-sm no-blur:bg-black/80"
           >
             {availabilityView.notice}
           </p>

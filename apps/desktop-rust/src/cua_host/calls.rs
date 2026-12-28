@@ -6,12 +6,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+use super::admission::is_real_input;
 use super::admission::{
-    browser_call_is_read_only, input_monitor_refusal, interrupted_refusal, is_action_tool,
-    is_browser_mutation, is_browser_tool, is_isolated_browser_setup, is_known_tool, is_read_tool,
-    is_session_death, linux_refusal, paused_refusal, self_target_refusal, Refusal,
+    browser_call_is_read_only, browser_stop_problem, control_action_refusal, input_monitor_refusal,
+    interrupted_refusal, is_action_tool, is_browser_mutation, is_browser_tool, is_control_action,
+    is_input_tool, is_isolated_browser_setup, is_known_tool, is_read_tool, is_session_death,
+    linux_refusal, paused_refusal, self_target_refusal, stop_key_refusal, Refusal,
 };
 use super::escape_monitor::MonitorState;
+#[cfg(target_os = "linux")]
+use super::linux_access::Problem;
 use super::*;
 
 /// How long mutating calls are refused after the person pressed Escape.
@@ -281,14 +286,20 @@ enum CallFailure {
         dispatched: bool,
     },
     Failed(DriverRpcError),
+    /// The host sent the action itself and cannot tell what became of it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Unanswered(String),
 }
 
+#[derive(Clone, Copy)]
 struct Call<'a> {
     name: &'a str,
     args: &'a serde_json::Map<String, Value>,
     task: Option<&'a Task>,
     model_observation: bool,
     mutation: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    foreground: bool,
     epoch: u64,
 }
 
@@ -348,19 +359,22 @@ impl CuaDriverHost {
     }
 
     /// The person pressed Escape while an agent was using the computer.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn emergency_stop(self: &Arc<Self>) {
-        if !self.is_driver_alive() {
-            return;
-        }
+        let driver = self.is_driver_alive();
         {
             let mut ctrl = self.control_state();
+            // The host sends some input itself, which no driver has to be alive for.
+            if !driver && ctrl.input_task.is_none() {
+                return;
+            }
             ctrl.desktop_observation_required = true;
             ctrl.browser_observation_required = true;
             ctrl.input_blocked_until = Some(Instant::now() + ESCAPE_INPUT_COOLDOWN);
             self.advance_epoch(&mut ctrl);
         }
-        self.interrupt_in_background();
+        if driver {
+            self.interrupt_in_background();
+        }
     }
 
     pub(super) async fn handle_stop(self: &Arc<Self>, task: Option<&Task>) -> String {
@@ -431,12 +445,12 @@ impl CuaDriverHost {
         })
     }
 
-    pub(super) async fn end_task(&self, task: &Task) {
+    pub(super) async fn end_task(self: &Arc<Self>, task: &Task) {
         self.release_task(task);
         self.hide_cursors(task).await;
     }
 
-    fn release_task(&self, task: &Task) {
+    fn release_task(self: &Arc<Self>, task: &Task) {
         let idle = {
             let mut ctrl = self.control_state();
             ctrl.active_tasks.retain(|_, active| !task.covers(active));
@@ -456,8 +470,12 @@ impl CuaDriverHost {
             ctrl.active_tasks.is_empty()
         };
         if idle {
-            #[cfg(target_os = "linux")]
             self.escape.disarm();
+            #[cfg(target_os = "linux")]
+            {
+                let host = Arc::clone(self);
+                tauri::async_runtime::spawn(async move { host.real_input.close().await });
+            }
         }
     }
 
@@ -480,7 +498,7 @@ impl CuaDriverHost {
     }
 
     /// Closes the browsers the driver opened for a thread.
-    pub(super) async fn end_browser_thread(&self, task: &Task) -> String {
+    pub(super) async fn end_browser_thread(self: &Arc<Self>, task: &Task) -> String {
         self.end_task(&Task {
             turn_id: None,
             ..task.clone()
@@ -743,15 +761,12 @@ impl CuaDriverHost {
 
     /// The stop key must work before an agent changes anything in a browser.
     fn arm_stop_key(self: &Arc<Self>) {
-        #[cfg(target_os = "linux")]
-        {
-            let host = Arc::downgrade(self);
-            self.escape.arm(Arc::new(move || {
-                if let Some(host) = host.upgrade() {
-                    host.emergency_stop();
-                }
-            }));
-        }
+        let host = Arc::downgrade(self);
+        self.escape.arm(Arc::new(move || {
+            if let Some(host) = host.upgrade() {
+                host.emergency_stop();
+            }
+        }));
     }
 
     fn stop_key_state(&self) -> MonitorState {
@@ -759,14 +774,7 @@ impl CuaDriverHost {
         if self.test_stop_key.load(Ordering::SeqCst) {
             return MonitorState::Ready;
         }
-        #[cfg(target_os = "linux")]
-        {
-            self.escape.state()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            MonitorState::Ready
-        }
+        self.escape.state()
     }
 
     pub(super) async fn handle_call(
@@ -798,6 +806,9 @@ impl CuaDriverHost {
             return self.not_dispatched(STOPPED_BY_USER);
         }
         let browser = is_browser_tool(name);
+        if !linux && is_control_action(name, args) {
+            return self.refuse(control_action_refusal());
+        }
         if browser && task.is_none() {
             return self.not_dispatched("Computer browser calls require task attribution.");
         }
@@ -806,14 +817,14 @@ impl CuaDriverHost {
                 return self.refuse(refusal);
             }
         }
-        if browser || name == "kill_app" {
+        if browser || name == "kill_app" || is_input_tool(name) {
             let own = args
                 .get("pid")
                 .and_then(Value::as_u64)
                 .and_then(|pid| u32::try_from(pid).ok())
                 .is_some_and(|pid| is_own_process(pid, self.current_driver_pid()));
             if own {
-                return self.refuse(self_target_refusal());
+                return self.refuse(self_target_refusal(browser));
             }
         }
         let mutation = is_action_tool(name) || is_browser_mutation(name);
@@ -841,12 +852,12 @@ impl CuaDriverHost {
                 model_observation: request.get("modelObservation").and_then(Value::as_bool)
                     == Some(true),
                 mutation,
+                foreground,
                 epoch: ctrl.desktop_epoch,
             }
         };
         let changes_browser = browser && !browser_call_is_read_only(name, args);
-        if linux
-            && task.is_some()
+        if task.is_some()
             && (is_action_tool(name) || changes_browser || call.model_observation)
             && name != "check_permissions"
         {
@@ -876,9 +887,26 @@ impl CuaDriverHost {
                 return self.refuse(refusal);
             }
             if changes_browser {
-                if let MonitorState::Unavailable(problem) = self.stop_key_state() {
+                if let Some(problem) = browser_stop_problem(self.stop_key_state()) {
                     return self.refuse(input_monitor_refusal(problem));
                 }
+            }
+        }
+        // Typing and clicking wait for a stop key everywhere. A browser of the driver's own does
+        // not outside Linux, as before.
+        if !linux && is_input_tool(name) {
+            if let MonitorState::Unavailable(problem) = self.stop_key_state() {
+                return self.refuse(stop_key_refusal(problem));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(name, "set_value" | "type_text" | "press_key" | "hotkey") {
+            let window = args.get("window_id").and_then(Value::as_u64);
+            if windows_input::asks_for_a_password(window.unwrap_or(0)).await {
+                return self.refuse(Refusal::new(
+                    "protected_field",
+                    "This window has a password field, or did not say whether it has one, so typing into it is the user's. Hand this step back to the user. Nothing was sent.",
+                ));
             }
         }
         if mutation && cleanup_pending {
@@ -890,7 +918,33 @@ impl CuaDriverHost {
             return self.refuse(refusal);
         }
 
-        let reply = self.dispatch(&mut sessions, &call).await;
+        #[cfg(target_os = "linux")]
+        let own = self.through_accessibility(&call).await;
+        #[cfg(not(target_os = "linux"))]
+        let own = None;
+        let reply = match own {
+            Some(reply) => reply,
+            None => match self.as_the_driver_counts(&call).await {
+                Ok(None) => self.dispatch(&mut sessions, &call).await,
+                Ok(Some(args)) => {
+                    let renamed = Call {
+                        args: &args,
+                        ..call
+                    };
+                    let mut reply = self.dispatch(&mut sessions, &renamed).await;
+                    if let Ok(reply) = &mut reply {
+                        if structured(reply, "window_id").is_some() {
+                            reply["result"]["structuredContent"]["window_id"] =
+                                call.args["window_id"].clone();
+                        }
+                    }
+                    reply
+                }
+                Err(refusal) => return self.refuse(refusal),
+            },
+        };
+        #[cfg(target_os = "linux")]
+        let reply = self.corrected(&call, reply).await;
         drop(sessions);
         match reply {
             Ok(reply) => {
@@ -916,6 +970,9 @@ impl CuaDriverHost {
                     "not-dispatched"
                 }),
             ),
+            Err(CallFailure::Unanswered(message)) => {
+                self.build_reply(false, None, Some(message), Some("dispatched-unknown"))
+            }
             Err(CallFailure::Failed(error)) => {
                 // A driver that failed to answer may still hold keys or buttons
                 // down, so it is replaced only after it confirmed the release.
@@ -961,6 +1018,277 @@ impl CuaDriverHost {
                 .and_then(|task| browser_page_key(task, call.args))
                 .is_some_and(|key| ctrl.seen_pages.get(&key) == Some(&ctrl.desktop_epoch));
         (desktop_blocked || browser_blocked).then(|| paused_refusal(false))
+    }
+
+    /// Runs what this host does better than the driver: reading the controls of a window, acting
+    /// on one of them, and opening an app. `None` leaves the call to the driver.
+    #[cfg(target_os = "linux")]
+    async fn through_accessibility(
+        self: &Arc<Self>,
+        call: &Call<'_>,
+    ) -> Option<Result<Value, CallFailure>> {
+        let number = |key: &str| call.args.get(key).and_then(Value::as_u64);
+        let answer = |structured: Value| json!({ "ok": true, "result": { "content": [], "structuredContent": structured } });
+        let refused = |refusal: Refusal| json!({ "ok": true, "result": refusal.tool_result() });
+        let mut epoch = self.epoch.subscribe();
+        if call.name == "get_window_state" {
+            let flag = |key: &str| call.args.get(key).and_then(Value::as_bool);
+            if flag("include_accessibility_tree") == Some(false)
+                || flag("include_screenshot") != Some(false)
+            {
+                return None;
+            }
+            let pid = u32::try_from(number("pid")?).ok()?;
+            let limit = usize::try_from(number("max_elements").unwrap_or(1_024)).ok()?;
+            let read = self.access.read_window(pid, number("window_id")?, limit);
+            return tokio::select! {
+                // The driver may still know a window that this route cannot name.
+                state = read => match state {
+                    Ok(state) => Some(Ok(answer(state))),
+                    Err(refusal) if refusal.code == "app_not_answering" => {
+                        Some(Ok(refused(refusal)))
+                    }
+                    Err(_) => None,
+                },
+                _ = epoch.wait_for(|now| *now != call.epoch) => {
+                    Some(Err(CallFailure::Interrupted { dispatched: false }))
+                }
+            };
+        }
+        if call.name == "launch_app" {
+            if !self.begin_input(call) {
+                return Some(Err(CallFailure::Interrupted { dispatched: false }));
+            }
+            self.control_state().input_task = None;
+
+            let app = call
+                .args
+                .get("app")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Some(Ok(match linux_apps::launch(app.to_string()).await {
+                Ok(opened) => answer(opened),
+                Err(refusal) => refused(refusal),
+            }));
+        }
+        if is_real_input(call.name, call.args, call.foreground) {
+            if !self.begin_input(call) {
+                return Some(Err(CallFailure::Interrupted { dispatched: false }));
+            }
+            let used = self.use_real_input(call).await;
+            self.control_state().input_task = None;
+            return Some(match used {
+                Ok(Err(refusal)) => Ok(refused(refusal)),
+                Ok(Ok(sent)) => Ok(answer(sent)),
+                Err(failure) => Err(failure),
+            });
+        }
+        if !is_control_action(call.name, call.args) {
+            return None;
+        }
+        let value = call.args.get("value").and_then(Value::as_str);
+        if value.is_some() != (call.name == "set_value") {
+            let refusal = Refusal::new("invalid_arguments", "Only set_value takes a value.");
+            return Some(Ok(refused(refusal)));
+        }
+        let driver = self.current_driver_pid();
+        let prepare = self
+            .access
+            .prepare(call.args, value, |pid| is_own_process(pid, driver));
+        let prepared = tokio::select! {
+            prepared = prepare => match prepared {
+                Ok(prepared) => prepared,
+                Err(refusal) => return Some(Ok(refused(refusal))),
+            },
+            _ = epoch.wait_for(|now| *now != call.epoch) => {
+                return Some(Err(CallFailure::Interrupted { dispatched: false }));
+            }
+        };
+        if !self.begin_input(call) {
+            return Some(Err(CallFailure::Interrupted { dispatched: false }));
+        }
+
+        let outcome = tokio::select! {
+            outcome = self.access.perform(prepared) => Some(outcome),
+            _ = epoch.wait_for(|now| *now != call.epoch) => None,
+        };
+        self.control_state().input_task = None;
+        Some(match outcome {
+            None => Err(CallFailure::Interrupted { dispatched: true }),
+            Some(Ok(effect)) => Ok(answer(effect)),
+            Some(Err(Problem::Refused(refusal))) => Ok(refused(refusal)),
+            Some(Err(Problem::Unknown(message))) => {
+                Ok(json!({ "ok": false, "error": message, "effect": "dispatched-unknown" }))
+            }
+        })
+    }
+
+    /// Notes whose input is sent now, so that a stop reaches it. A stop that came before wins.
+    #[cfg(target_os = "linux")]
+    fn begin_input(&self, call: &Call<'_>) -> bool {
+        let mut ctrl = self.control_state();
+        let stopped = call.task.is_some_and(|task| {
+            let mut stopped = ctrl.stopped_tasks.iter();
+            stopped.any(|stopped| stopped.key() == task.key())
+        });
+        if stopped || ctrl.desktop_epoch != call.epoch {
+            return false;
+        }
+        ctrl.input_task = call.task.cloned();
+        true
+    }
+
+    /// Uses the person's own pointer or keyboard.
+    #[cfg(target_os = "linux")]
+    async fn use_real_input(
+        self: &Arc<Self>,
+        call: &Call<'_>,
+    ) -> Result<Result<Value, Refusal>, CallFailure> {
+        macro_rules! or_refuse {
+            ($checked:expr) => {
+                match $checked {
+                    Ok(value) => value,
+                    Err(refusal) => return Ok(Err(refusal)),
+                }
+            };
+        }
+        let wayland = linux_input::is_wayland();
+        if !wayland {
+            if let MonitorState::Unavailable(problem) = self.stop_key_state() {
+                return Ok(Err(stop_key_refusal(problem)));
+            }
+            if call.name == "press_key" && linux_input::is_escape(call.args) {
+                return Ok(Err(Refusal::new(
+                    "key_reserved",
+                    "Escape is the key that stops you, so it cannot be sent here. Use a Cancel or Close control instead. Nothing was sent.",
+                )));
+            }
+        }
+        let picture = {
+            let ctrl = self.control_state();
+            ctrl.screen_picture
+                .filter(|(_, epoch)| *epoch == ctrl.desktop_epoch)
+        };
+        let picture = picture.map(|(size, _)| size);
+        let plan = or_refuse!(linux_input::Plan::new(call.name, call.args, picture));
+        let mut epoch = self.epoch.subscribe();
+        let on_stop = {
+            let host = Arc::downgrade(self);
+            Arc::new(move || {
+                if let Some(host) = host.upgrade() {
+                    host.emergency_stop();
+                }
+            })
+        };
+        let ready = async {
+            let stop_key = self.real_input.open(on_stop).await?;
+            if matches!(call.name, "type_text" | "press_key") {
+                self.access.keyboard_is_at(call.args).await?;
+            } else {
+                self.step_aside().await;
+            }
+            self.access.no_prompt_is_open().await?;
+            Ok(stop_key)
+        };
+        // The desktop's own question can stay open for long, and a stop must not wait for it.
+        let ready = tokio::select! {
+            ready = ready => ready,
+            _ = epoch.wait_for(|now| *now != call.epoch) => {
+                return Err(CallFailure::Interrupted { dispatched: false });
+            }
+        };
+        let stop_key = or_refuse!(ready);
+        let end = self.real_input.run(plan, picture, epoch, call.epoch).await;
+
+        match or_refuse!(end) {
+            linux_input::End::Done => Ok(Ok(linux_input::sent(stop_key))),
+            linux_input::End::Stopped(dispatched) => Err(CallFailure::Interrupted { dispatched }),
+            linux_input::End::Failed(error) => {
+                Err(CallFailure::Unanswered(format!(
+                    "The desktop did not take all of the input: {error}. Look at it before deciding what to do next, and do not repeat the action."
+                )))
+            }
+        }
+    }
+
+    /// Takes Saint's windows out of the way, so that no click of an agent can land on them, least
+    /// of all on the answer to its own question.
+    #[cfg(target_os = "linux")]
+    async fn step_aside(&self) {
+        let app = self.app_handle.lock().ok().and_then(|app| app.clone());
+        let Some(app) = app else { return };
+        use tauri::Manager as _;
+        for window in app.windows().values() {
+            let _ = window.minimize();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// The arguments with the number the driver has for the window now, when it differs from the
+    /// one the agent was given.
+    async fn as_the_driver_counts(
+        &self,
+        call: &Call<'_>,
+    ) -> Result<Option<serde_json::Map<String, Value>>, Refusal> {
+        #[cfg(target_os = "linux")]
+        {
+            let number = |key: &str| call.args.get(key).and_then(Value::as_u64);
+            let pid = number("pid").and_then(|pid| u32::try_from(pid).ok());
+            let (Some(pid), Some(id)) = (pid, number("window_id")) else {
+                return Ok(None);
+            };
+            let Some(now) = self.access.driver_id(pid, id).await.transpose()? else {
+                return Ok(None);
+            };
+            let mut args = call.args.clone();
+            args.insert("window_id".into(), json!(now));
+            Ok(Some(args))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = call;
+            Ok(None)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn corrected(
+        self: &Arc<Self>,
+        call: &Call<'_>,
+        reply: Result<Value, CallFailure>,
+    ) -> Result<Value, CallFailure> {
+        let mut reply = reply?;
+        if !succeeded(&reply) {
+            return Ok(reply);
+        }
+        let elements = structured(&reply, "elements").and_then(Value::as_array);
+        let unnamed = elements.is_some_and(|all| all.iter().all(|one| one.get("ref").is_none()));
+        if call.name == "get_window_state" && unnamed {
+            // The driver took the picture; the controls come from here, with their refs.
+            let mut args = call.args.clone();
+            args.insert("include_screenshot".into(), json!(false));
+            let read = Call {
+                args: &args,
+                ..*call
+            };
+            if let Some(Ok(own)) = self.through_accessibility(&read).await {
+                for key in ["elements", "elements_complete"] {
+                    if let Some(value) = structured(&own, key) {
+                        reply["result"]["structuredContent"][key] = value.clone();
+                    }
+                }
+            }
+            return Ok(reply);
+        }
+        if call.name != "list_windows" {
+            return Ok(reply);
+        }
+        let rows = structured(&reply, "windows").and_then(Value::as_array);
+        let rows = rows.cloned().unwrap_or_default();
+        if let Some(shown) = self.access.correct_list(&rows).await {
+            reply["result"]["structuredContent"] = shown;
+        }
+        Ok(reply)
     }
 
     async fn dispatch(
@@ -1020,6 +1348,7 @@ impl CuaDriverHost {
                         );
                     }
                     ctrl.input_task = call.task.cloned();
+                    ctrl.unanswered_input = true;
                 }
             }
             let request = Value::Object(request);
@@ -1037,6 +1366,9 @@ impl CuaDriverHost {
                 Some(Err(error)) => return Err(CallFailure::Failed(error)),
                 Some(Ok(reply)) => reply,
             };
+            if call.mutation {
+                self.control_state().unanswered_input = false;
+            }
             if structured(&reply, "input_cleanup_unconfirmed").and_then(Value::as_bool)
                 == Some(true)
             {
@@ -1090,6 +1422,12 @@ impl CuaDriverHost {
         if call.model_observation && !blocked && succeeded(reply) {
             if is_desktop_observation(call.name, reply) {
                 ctrl.desktop_observation_required = false;
+            }
+            if call.name == "get_desktop_state" && call.model_observation {
+                let side = |key: &str| structured(reply, key).and_then(Value::as_f64);
+                let size = side("screenshot_width").zip(side("screenshot_height"));
+                let epoch = ctrl.desktop_epoch;
+                ctrl.screen_picture = size.map(|size| (size, epoch));
             }
             if call.name == "get_browser_state" && is_browser_snapshot(call.args, reply) {
                 if let Some(key) = call.task.and_then(|task| browser_page_key(task, call.args)) {

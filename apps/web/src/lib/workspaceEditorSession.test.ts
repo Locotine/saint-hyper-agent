@@ -1,5 +1,5 @@
 import { sshHostId } from "@saint/shared/hostId";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectReadFileResult, ProjectWriteFileResult } from "@saint/contracts";
 
@@ -15,7 +15,7 @@ import {
   getWorkspaceEditorSession,
   hasUnsavedWorkspaceEditors,
 } from "./workspaceEditorSession";
-import { projectQueryKeys, withHostKey } from "./projectReactQuery";
+import { projectQueryKeys, projectReadFileQueryOptions, withHostKey } from "./projectReactQuery";
 
 const source = (contents = "original", version = "sha256:initial"): ProjectReadFileResult => ({
   relativePath: "src/file.ts",
@@ -159,6 +159,29 @@ describe("workspace editor autosave", () => {
     pending.resolve(source("disk", "sha256:disk"));
     await reload;
     expect(session.getSnapshot().value).toBe("typed meanwhile");
+  });
+
+  it("reads the file again when a save interrupted a read of a newer change", async () => {
+    const { client, session } = setup();
+    const options = projectReadFileQueryOptions({ cwd: "/repo", relativePath: "src/file.ts" });
+    const observer = new QueryObserver(client, { ...options, staleTime: Infinity });
+    const unsubscribe = observer.subscribe(({ data }) => data && session.load(data));
+    const saving = deferred<ProjectWriteFileResult>();
+    api.projects.writeFile.mockReturnValueOnce(saving.promise);
+    session.change("mine");
+    const flushed = session.flush();
+    await vi.advanceTimersByTimeAsync(0);
+    // Our file is on disk and an agent changed it again before the answer came back.
+    api.projects.readFile.mockReturnValueOnce(deferred<ProjectReadFileResult>().promise);
+    void client.invalidateQueries({ queryKey: options.queryKey });
+    await vi.advanceTimersByTimeAsync(0);
+    api.projects.readFile.mockResolvedValue(source("mine, then the agent", "sha256:agent"));
+    saving.resolve({ relativePath: "src/file.ts", version: "sha256:saved" });
+    expect(await flushed).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getQueryData(options.queryKey)?.version).toBe("sha256:agent");
+    expect(session.getSnapshot().value).toBe("mine, then the agent");
+    unsubscribe();
   });
 
   it("releases clean sessions but preserves dirty buffers when their panel unmounts", async () => {

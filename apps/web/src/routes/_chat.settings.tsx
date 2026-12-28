@@ -25,7 +25,7 @@ import {
 
 import {
   type AppSettings,
-  type FollowUpBehavior,
+  type FollowUpMode,
   type GitHubLinkOpenTarget,
   type MessageTrailAudioSource,
   type VoiceEnterBehavior,
@@ -206,9 +206,9 @@ const SIDEBAR_THREAD_SORT_ORDER_LABELS = {
 } as const;
 
 const FOLLOW_UP_BEHAVIOR_OPTIONS = [
+  { value: "send", label: "Send" },
   { value: "queue", label: "Queue" },
-  { value: "steer", label: "Steer" },
-] as const satisfies ReadonlyArray<{ value: FollowUpBehavior; label: string }>;
+] as const satisfies ReadonlyArray<{ value: FollowUpMode; label: string }>;
 
 const SIDECHAT_EXPIRY_OPTIONS = [
   { value: "1h", label: "1 hour" },
@@ -601,13 +601,16 @@ function SettingsRouteView() {
     ...(settings.messageTrailMicrophoneId !== defaults.messageTrailMicrophoneId
       ? ["Message trail microphone"]
       : []),
-    ...(settings.followUpBehavior !== defaults.followUpBehavior ? ["Follow-up behavior"] : []),
+    ...(settings.followUpMode !== defaults.followUpMode ? ["Follow-up behavior"] : []),
     ...(settings.sidechatExpiry !== defaults.sidechatExpiry ? ["Side chat expiry"] : []),
     ...(settings.backgroundCompactionEnabled !== defaults.backgroundCompactionEnabled
       ? ["Background compaction"]
       : []),
     ...(settings.idleCompactionEnabled !== defaults.idleCompactionEnabled
       ? ["Compact when idle"]
+      : []),
+    ...(settings.claudeUsageChecksEnabled !== defaults.claudeUsageChecksEnabled
+      ? ["Check Claude usage"]
       : []),
     ...(settings.enablePromptSuggestions !== defaults.enablePromptSuggestions
       ? ["Prompt suggestions"]
@@ -1493,14 +1496,14 @@ function SettingsRouteView() {
       <SettingsSection title="Conversation">
         <SettingsRow
           title="Follow-up behavior"
-          description="Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message."
+          description="Send puts a message into the chat while the agent works, and the agent reads it at its next pause. Queue holds it until the turn has ended. Ctrl/Cmd+Enter uses the opposite behavior for one message."
           resetAction={
-            settings.followUpBehavior !== defaults.followUpBehavior ? (
+            settings.followUpMode !== defaults.followUpMode ? (
               <SettingResetButton
                 label="follow-up behavior"
                 onClick={() =>
                   updateSettings({
-                    followUpBehavior: defaults.followUpBehavior,
+                    followUpMode: defaults.followUpMode,
                   })
                 }
               />
@@ -1508,8 +1511,8 @@ function SettingsRouteView() {
           }
           control={
             <SettingsSegmentedControl
-              value={settings.followUpBehavior}
-              onValueChange={(value) => updateSettings({ followUpBehavior: value })}
+              value={settings.followUpMode}
+              onValueChange={(value) => updateSettings({ followUpMode: value })}
               ariaLabel="Follow-up behavior"
               options={FOLLOW_UP_BEHAVIOR_OPTIONS}
             />

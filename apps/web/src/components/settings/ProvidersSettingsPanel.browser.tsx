@@ -377,7 +377,7 @@ it("shows a Claude usage authentication failure beside a locally signed-in accou
       provider: "claudeAgent",
       instanceId: "claudeAgent",
       status: "needs-auth",
-      source: "claude-oauth-usage",
+      source: "claude-code-cli",
       updatedAt: new Date().toISOString(),
       limits: [],
       usageLines: [],

@@ -778,6 +778,7 @@ fn apply_workspace_file_edits(
     file_edits: &[FileEdit],
 ) -> Result<Vec<(String, usize)>, String> {
     let canonical_root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let _writing = saint_fast_tools::paths::lock_workspace_writes();
     let mut prepared = Vec::new();
     for file_edit in file_edits {
         let absolute_path = std::fs::canonicalize(canonical_root.join(&file_edit.relative_path))

@@ -297,6 +297,12 @@ impl Work {
         self.running.is_empty() && self.awaited.is_empty() && self.inbox.is_empty()
     }
 
+    /// A session was given something to read. The event that says so can come after the end of
+    /// the step before.
+    pub fn expects(&mut self, item: &str) {
+        self.inbox.insert(item.to_string());
+    }
+
     pub fn running(&self) -> impl Iterator<Item = &String> {
         self.running.iter()
     }

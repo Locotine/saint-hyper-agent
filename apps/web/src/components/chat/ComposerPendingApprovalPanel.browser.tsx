@@ -102,7 +102,7 @@ describe("ComposerPendingApprovalPanel", () => {
       await mounted.cleanup();
     }
   });
-  it("asks to show the screen as its own decision, without session approval", async () => {
+  it("asks for the mouse and keyboard as its own decision, without session approval", async () => {
     const mounted = await mountApprovalPanel({
       approval: makeApproval({
         requestKind: "tool",
@@ -111,7 +111,12 @@ describe("ComposerPendingApprovalPanel", () => {
       }),
     });
     try {
-      await expect.element(page.getByText(/^Show this on your screen\?/)).toBeInTheDocument();
+      await expect
+        .element(page.getByText(/^Let Saint use your mouse and keyboard\?/))
+        .toBeInTheDocument();
+      await expect
+        .element(page.getByRole("button", { name: /Allow mouse and keyboard for this task/ }))
+        .toBeInTheDocument();
       await expect
         .element(page.getByRole("button", { name: /Always allow this session/ }))
         .not.toBeInTheDocument();

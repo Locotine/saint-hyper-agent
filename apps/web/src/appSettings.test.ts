@@ -19,7 +19,7 @@ import {
   appSettingsPatchToServerSettingsPatch,
   buildInitialServerSettingsMigrationPatch,
   DEFAULT_CHAT_FONT_SIZE_PX,
-  DEFAULT_FOLLOW_UP_BEHAVIOR,
+  DEFAULT_FOLLOW_UP_MODE,
   DEFAULT_TERMINAL_FONT_SIZE_PX,
   didProviderCommandDiscoverySettingsChange,
   didProviderEnablementChange,
@@ -68,6 +68,19 @@ describe.each(["backgroundCompactionEnabled", "idleCompactionEnabled"] as const)
     expect(
       serverSettingsToAppSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, ...patch }),
     ).toMatchObject(patch);
+  });
+});
+
+describe("Claude usage checks", () => {
+  it("are on by default and the choice reaches the server", () => {
+    expect(Schema.decodeSync(AppSettingsSchema)({}).claudeUsageChecksEnabled).toBe(true);
+    for (const claudeUsageChecksEnabled of [false, true]) {
+      const patch = { claudeUsageChecksEnabled };
+      expect(appSettingsPatchToServerSettingsPatch(patch)).toEqual(patch);
+      expect(
+        serverSettingsToAppSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, ...patch }),
+      ).toMatchObject(patch);
+    }
   });
 });
 
@@ -251,19 +264,13 @@ describe("server-backed provider enablement", () => {
 });
 
 describe("resolveFollowUpDispatchMode", () => {
-  it("uses the selected behavior only while a turn is live", () => {
-    expect(
-      resolveFollowUpDispatchMode({
-        behavior: "steer",
-        hasLiveTurn: false,
-      }),
-    ).toBe("queue");
-    expect(
-      resolveFollowUpDispatchMode({
-        behavior: "steer",
-        hasLiveTurn: true,
-      }),
-    ).toBe("steer");
+  it("sends into the chat by default, whether or not the app sees a live turn", () => {
+    for (const hasLiveTurn of [true, false]) {
+      expect(resolveFollowUpDispatchMode({ behavior: DEFAULT_FOLLOW_UP_MODE, hasLiveTurn })).toBe(
+        "send",
+      );
+      expect(resolveFollowUpDispatchMode({ behavior: "queue", hasLiveTurn })).toBe("queue");
+    }
   });
 
   it("uses Ctrl/Cmd+Enter as a one-message inversion", () => {
@@ -273,10 +280,10 @@ describe("resolveFollowUpDispatchMode", () => {
         hasLiveTurn: true,
         useOppositeBehavior: true,
       }),
-    ).toBe("steer");
+    ).toBe("send");
     expect(
       resolveFollowUpDispatchMode({
-        behavior: "steer",
+        behavior: "send",
         hasLiveTurn: true,
         useOppositeBehavior: true,
       }),
@@ -2063,7 +2070,7 @@ describe("AppSettingsSchema", () => {
       appSnapShortcut: { kind: "both-option-keys" },
       appSnapPlaySound: true,
       enableAssistantStreaming: true,
-      followUpBehavior: DEFAULT_FOLLOW_UP_BEHAVIOR,
+      followUpMode: DEFAULT_FOLLOW_UP_MODE,
       sidebarProjectSortOrder: "manual",
       sidebarThreadSortOrder: "created_at",
       sidebarThreadAttentionFirst: false,

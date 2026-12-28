@@ -306,12 +306,12 @@ impl AppSnapHost {
     pub fn resolve_helper_binary_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let candidate = dir
-                    .join("resources")
-                    .join("appsnap")
-                    .join("saint-appsnap-helper");
-                if candidate.is_file() {
-                    return candidate;
+                // A bundle keeps its resources beside the folder of the program.
+                for base in [dir.to_path_buf(), dir.join("../Resources")] {
+                    let candidate = base.join("resources/appsnap/saint-appsnap-helper");
+                    if candidate.is_file() {
+                        return candidate;
+                    }
                 }
             }
         }

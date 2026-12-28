@@ -132,11 +132,11 @@ pub fn git_per_file_numstat(cwd: &Path) -> HashMap<String, (u32, u32)> {
         }
     };
     if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        let out = run_git(cwd, &["diff", "HEAD", "--numstat", "-z"]).unwrap_or_default();
+        let out = run_git(cwd, &["diff", "HEAD", "--numstat", "--relative", "-z"]).unwrap_or_default();
         parse_z_numstat(&out, &mut map);
     } else {
-        let staged = run_git(cwd, &["diff", "--cached", "--numstat", "-z"]).unwrap_or_default();
-        let unstaged = run_git(cwd, &["diff", "--numstat", "-z"]).unwrap_or_default();
+        let staged = run_git(cwd, &["diff", "--cached", "--numstat", "--relative", "-z"]).unwrap_or_default();
+        let unstaged = run_git(cwd, &["diff", "--numstat", "--relative", "-z"]).unwrap_or_default();
         parse_z_numstat(&staged, &mut map);
         parse_z_numstat(&unstaged, &mut map);
     }
@@ -484,8 +484,34 @@ pub fn git_current_branch(cwd: &Path) -> Result<Option<String>, GitError> {
     }
 }
 
+/// The state of the whole checkout, with paths from its top folder.
 pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
-    let stdout = run_git(cwd, STATUS_ARGS)?;
+    Ok(parse_status(&run_git(cwd, STATUS_ARGS)?))
+}
+
+/// The state of `cwd` alone, which may be a folder inside the checkout. Like every path that goes
+/// to or comes from a workspace, the ones here start at `cwd`, not at the top of the checkout.
+pub fn git_workspace_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
+    let prefix = run_git(cwd, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
+    if prefix.is_empty() {
+        return git_status(cwd);
+    }
+    let mut args = STATUS_ARGS.to_vec();
+    args.extend(["--", "."]);
+    let mut status = parse_status(&run_git(cwd, &args)?);
+    for entry in &mut status.entries {
+        // Git shows a folder without tracked files as itself.
+        entry.path = match entry.path.strip_prefix(prefix) {
+            Some("") => "./".to_string(),
+            Some(path) => path.to_string(),
+            None => continue,
+        };
+    }
+    Ok(status)
+}
+
+fn parse_status(stdout: &str) -> GitStatusSummary {
     let mut branch = None;
     let mut upstream = None;
     let mut ahead = 0u32;
@@ -573,7 +599,7 @@ pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
         }
     }
 
-    Ok(GitStatusSummary {
+        GitStatusSummary {
         branch,
         upstream,
         ahead,
@@ -582,7 +608,7 @@ pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
         unstaged,
         untracked,
         entries,
-    })
+    }
 }
 
 pub fn git_list_branches(cwd: &Path) -> Result<Vec<GitBranchInfo>, GitError> {
@@ -647,10 +673,10 @@ pub fn git_pull(cwd: &Path) -> Result<String, GitError> {
 
 pub fn git_stage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
     if paths.is_empty() {
-        run_git(cwd, &["add", "-A"])?;
+        run_git(cwd, &["add", "-A", "--", "."])?;
         return Ok(());
     }
-    let mut args = vec!["add", "--"];
+    let mut args = vec!["--literal-pathspecs", "add", "--"];
     for p in paths {
         args.push(p.as_str());
     }
@@ -660,10 +686,10 @@ pub fn git_stage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
 
 pub fn git_unstage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
     if paths.is_empty() {
-        run_git(cwd, &["reset", "HEAD"])?;
+        run_git(cwd, &["reset", "HEAD", "--", "."])?;
         return Ok(());
     }
-    let mut args = vec!["reset", "HEAD", "--"];
+    let mut args = vec!["--literal-pathspecs", "reset", "HEAD", "--"];
     for p in paths {
         args.push(p.as_str());
     }
@@ -672,7 +698,7 @@ pub fn git_unstage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
 }
 
 pub fn git_read_file_at_rev(cwd: &Path, rev: &str, relative_path: &str) -> Result<String, GitError> {
-    let spec = format!("{rev}:{relative_path}");
+    let spec = format!("{rev}:./{relative_path}");
     run_git(cwd, &["show", &spec])
 }
 
@@ -760,7 +786,7 @@ pub fn git_read_file_at_rev_detailed(
         ));
     }
     let (resolved_rev, blob_ref) = if base == Some("index") {
-        ("index".to_string(), format!(":0:{normalized}"))
+        ("index".to_string(), format!(":0:./{normalized}"))
     } else {
         let base_rev = if base == Some("branch") {
             git_branch_merge_base(cwd).ok_or_else(|| {
@@ -773,7 +799,7 @@ pub fn git_read_file_at_rev_detailed(
                 .to_string()
         };
         let sha = git_resolve_commit(cwd, &base_rev)?;
-        let blob_ref = format!("{sha}:{normalized}");
+        let blob_ref = format!("{sha}:./{normalized}");
         (sha, blob_ref)
     };
     let Ok(contents) = run_git(cwd, &["cat-file", "blob", &blob_ref]) else {
@@ -948,5 +974,67 @@ mod tests {
         assert!(branches[0].current);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project may be a folder inside a repository. What git reports there must work as input.
+    #[test]
+    fn paths_in_a_folder_of_a_repository_start_at_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("packages/app");
+        std::fs::create_dir_all(&app).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@saint.local"],
+            &["config", "user.name", "Saint Test"],
+        ] {
+            run_git(root, args).unwrap();
+        }
+        for file in ["outside.txt", "packages/app/old.txt", "packages/app/[a].txt"] {
+            std::fs::write(root.join(file), "one\n").unwrap();
+        }
+        run_git(root, &["add", "-A"]).unwrap();
+        run_git(root, &["commit", "-q", "-m", "c"]).unwrap();
+        for file in ["outside.txt", "packages/app/old.txt", "packages/app/[a].txt"] {
+            std::fs::write(root.join(file), "one\ntwo\n").unwrap();
+        }
+        for file in ["outside new.txt", "packages/app/new.txt", "packages/app/a.txt"] {
+            std::fs::write(root.join(file), "new\n").unwrap();
+        }
+        let files = |status: GitStatusSummary| -> Vec<String> {
+            status.entries.into_iter().map(|entry| entry.path).collect()
+        };
+        let changed = files(git_workspace_status(&app).unwrap());
+        assert_eq!(changed, ["[a].txt", "old.txt", "a.txt", "new.txt"]);
+        assert_eq!(files(git_status(&app).unwrap()).len(), 6);
+
+        let lines = git_per_file_numstat(&app);
+        assert_eq!(lines.len(), 4);
+        let patch = git_read_working_tree_diff(&app, "workingTree", None, None, 10_000).unwrap();
+        assert!(!patch.patch.contains("outside"), "{}", patch.patch);
+        let stats = git_working_tree_diff_stats(&app, "workingTree", None).unwrap();
+        assert_eq!((stats.files_changed, stats.insertions), (4, 4));
+        for file in &changed {
+            assert_eq!(lines[file], (1, 0));
+            assert!(patch.patch.contains(&format!(" b/{file}\n")), "{}", patch.patch);
+            let one = git_read_working_tree_diff(&app, "workingTree", None, Some(file), 10_000);
+            assert!(one.unwrap().patch.contains(&format!(" b/{file}\n")));
+        }
+        for base in [None, Some("index")] {
+            let old = git_read_file_at_rev_detailed(&app, None, base, "old.txt").unwrap();
+            assert_eq!((old.contents.as_str(), old.missing), ("one\n", false));
+        }
+
+        let staged = || run_git(root, &["diff", "--cached", "--name-only"]).unwrap();
+        // A name that is also a pattern stages itself, not what it matches.
+        git_stage_files(&app, &changed[..1]).unwrap();
+        assert_eq!(staged(), "packages/app/[a].txt\n");
+        git_unstage_files(&app, &changed[..1]).unwrap();
+        assert_eq!(staged(), "");
+        git_stage_files(&app, &[]).unwrap();
+        assert_eq!(staged().lines().count(), 4);
+        run_git(root, &["add", "outside.txt"]).unwrap();
+        git_unstage_files(&app, &[]).unwrap();
+        assert_eq!(staged(), "outside.txt\n");
     }
 }

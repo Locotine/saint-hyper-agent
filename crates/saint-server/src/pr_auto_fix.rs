@@ -421,12 +421,8 @@ pub(crate) fn resolve_thread_cwd(state: &AppState, thread_id: &str) -> Result<(V
             "INVALID_INPUT",
         ));
     }
-    if let Some(wt) = thread["worktreePath"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok((thread.clone(), wt.to_string()));
+        if let Some(cwd) = crate::agent_gateway::thread_write_tools::thread_worktree_cwd(&thread) {
+        return Ok((thread, cwd));
     }
     let project_id = thread["projectId"].as_str().unwrap_or("");
     let project = guard

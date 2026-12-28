@@ -72,7 +72,7 @@ fn escape_xml(text: &str) -> String {
 }
 
 /// Puts the active goal before `text`. A native slash command must stay first.
-pub(super) fn with_goal(state: &AppState, thread_id: &str, text: String) -> String {
+pub(crate) fn with_goal(state: &AppState, thread_id: &str, text: String) -> String {
     if crate::harness_policy::is_native_slash_command(&text) {
         return text;
     }
@@ -238,6 +238,7 @@ fn begin(state: &Arc<AppState>, thread_id: &str) {
         dispatch_origin: None,
         source_proposed_plan: None,
         waits_for_tasks: true,
+        joins_live_turn: false,
     };
     start_queued_turn_execution(state.clone(), thread_id, turn);
 }

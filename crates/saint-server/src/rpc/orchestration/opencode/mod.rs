@@ -39,7 +39,9 @@ use super::{
     turn_tasks::{TaskCommand, TaskRequest},
     user_requests::{Answered, Asker, UserRequests},
 };
-use crate::{codex_notices, provider_requests::SaintTools, AppState};
+use crate::{
+    codex_notices, provider_requests::SaintTools, provider_runtime::LiveMessage, AppState,
+};
 use server::{error_message, Events, NoServer, Refused, Server};
 
 const NAME: &str = "OpenCode";
@@ -259,6 +261,26 @@ struct Session<'a> {
     refused_tool: bool,
     working: bool,
     plan_text: String,
+    /// The waiting messages OpenCode was given and has not read.
+    unread: Vec<Unread>,
+}
+
+/// A message that waits in Saint's queue until OpenCode has read it.
+struct Unread {
+    message_id: String,
+    /// Empty until OpenCode has named it.
+    inbox_id: String,
+    text: String,
+}
+
+/// An image as OpenCode takes it.
+fn image_part(path: &Path, mime: &str) -> Result<Value, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("Failed to read the attached image {name}: {error}"))?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let url = format!("data:{mime};base64,{data}");
+    Ok(json!({ "type": "file", "mime": mime, "filename": name, "url": url }))
 }
 
 /// Ids become part of a path.
@@ -403,13 +425,7 @@ impl<'a> Session<'a> {
             parts.push(json!({ "type": "text", "text": said }));
         }
         for (path, mime) in turn.images {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let bytes = std::fs::read(path).map_err(|error| {
-                Stop::Broken(format!("Failed to read the attached image {name}: {error}"))
-            })?;
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let url = format!("data:{mime};base64,{data}");
-            parts.push(json!({ "type": "file", "mime": mime, "filename": name, "url": url }));
+            parts.push(image_part(path, mime).map_err(Stop::Broken)?);
         }
         if parts.is_empty() {
             return Err(Stop::Broken(format!(
@@ -692,6 +708,9 @@ impl<'a> Session<'a> {
         }
         if !own {
             self.subagent_ended(event);
+        }
+        if own && event["type"] == "session.inbox.delivered" {
+            self.was_read(event["data"]["inboxID"].as_str().unwrap_or_default()).await;
         }
         let had_work = !self.work.is_done();
         self.work.on_event(event);
@@ -1005,10 +1024,90 @@ impl<'a> Session<'a> {
         let _ = request.reply.send(answer);
     }
 
+    /// Gives the session a message while it works.
+    async fn steer(&mut self, steer: LiveMessage) {
+        let images = steer.images.iter().map(|(path, mime)| image_part(path, mime));
+        let sent = match images.collect::<Result<Vec<_>, _>>() {
+            Ok(files) => {
+                // Known before the answer: the turn may be stopped while it is on its way.
+                if let Some(message_id) = &steer.waiting_id {
+                    self.unread.push(Unread {
+                        message_id: message_id.clone(),
+                        inbox_id: String::new(),
+                        text: steer.text.clone(),
+                    });
+                }
+                let sent = self.server.steer(&self.id, &steer.text, &files).await;
+                sent.map_err(|refused| refused.message)
+            }
+            Err(problem) => Err(problem),
+        };
+        match (sent, steer.waiting_id) {
+            (Ok(inbox_id), waiting) => {
+                self.work.expects(&inbox_id);
+                if let Some(last) = self.unread.last_mut().filter(|_| waiting.is_some()) {
+                    last.inbox_id = inbox_id;
+                }
+            }
+            // It is still in the queue and gets a turn of its own.
+            (Err(problem), Some(message_id)) => {
+                self.unread.retain(|unread| unread.message_id != message_id);
+                tracing::warn!(%problem, "OpenCode did not take a message during its turn");
+            }
+            (Err(problem), None) => {
+                let notice =
+                    codex_notices::warning(&problem, "Runtime warning", &json!({}), json!({}));
+                self.note(notice);
+            }
+        }
+    }
+
+    async fn was_read(&mut self, inbox_id: &str) {
+        let at = self.unread.iter().position(|unread| unread.inbox_id == inbox_id);
+        if let Some(at) = at.filter(|_| !inbox_id.is_empty()) {
+            let read = self.unread.remove(at);
+            let turn = self.turn;
+            super::waiting_message_read(turn.state, turn.thread_id, &read.message_id).await;
+        }
+    }
+
+    /// Takes back what the session has not read: OpenCode keeps it for the next turn, which gets
+    /// it from Saint's queue as well.
+    async fn take_back_unread(&mut self) {
+        if self.unread.is_empty() {
+            return;
+        }
+        let waiting = match self.server.inbox(&self.id).await {
+            Ok(waiting) => waiting,
+            Err(refused) => {
+                tracing::warn!(problem = %refused.message, "Could not read the OpenCode inbox");
+                return;
+            }
+        };
+        for unread in std::mem::take(&mut self.unread) {
+            let named = |(id, said): &&(String, String)| {
+                *id == unread.inbox_id || (unread.inbox_id.is_empty() && *said == unread.text)
+            };
+            let Some((id, _)) = waiting.iter().find(named) else {
+                // Read, but the news of it did not arrive any more.
+                if !unread.inbox_id.is_empty() {
+                    let turn = self.turn;
+                    let id = &unread.message_id;
+                    super::waiting_message_read(turn.state, turn.thread_id, id).await;
+                }
+                continue;
+            };
+            if let Err(refused) = self.server.take_back(&self.id, id).await {
+                tracing::warn!(problem = %refused.message, "OpenCode kept an unread message");
+            }
+        }
+    }
+
     /// Follows the session until it is done.
     async fn follow(
         &mut self,
         mut events: Events,
+        steers: &mut mpsc::UnboundedReceiver<LiveMessage>,
         tasks: &mut mpsc::UnboundedReceiver<TaskRequest>,
     ) -> Result<(), Stop> {
         let mut look_at = Instant::now() + CHECK_AFTER;
@@ -1023,6 +1122,10 @@ impl<'a> Session<'a> {
                 }
                 refused = refusal(&mut self.command) => return Err(refused.into()),
                 Some(request) = tasks.recv() => self.control(request).await,
+                Some(steer) = steers.recv() => {
+                    self.steer(steer).await;
+                    look_at = look_at.max(Instant::now() + CHECK_AFTER);
+                }
                 event = events.next() => match event {
                     Some(event) => {
                         if event["type"] == "server.heartbeat" {
@@ -1036,7 +1139,18 @@ impl<'a> Session<'a> {
                                 look_at = Instant::now() + IDLE_GRACE;
                                 self.working = false;
                             }
-                            Turn::Idle | Turn::Done => return Ok(()),
+                            Turn::Idle | Turn::Done => {
+                                // One that raced in is still answered in this turn.
+                                steers.close();
+                                let mut more = false;
+                                while let Ok(steer) = steers.try_recv() {
+                                    self.steer(steer).await;
+                                    more = true;
+                                }
+                                if !more || self.work.is_done() {
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                     None => {
@@ -1092,6 +1206,8 @@ impl<'a> Session<'a> {
             command.abort();
         }
         self.open.drain();
+        // Before it stops, or the session would go on with them.
+        let _ = tokio::time::timeout(LEAVE_LIMIT, self.take_back_unread()).await;
         // Saint's own server only. What a command leaves behind can no longer be found later.
         let members = self.server.pid().map(Members::of).unwrap_or_default();
         let children = self.work.running().filter(|id| **id != self.id);
@@ -1164,10 +1280,21 @@ pub(crate) async fn run_turn(
         refused_tool: false,
         working: false,
         plan_text: String::new(),
+        unread: Vec::new(),
     };
+    let (steer, mut steers) = mpsc::unbounded_channel();
     let worked = async {
         let events = session.start().await?;
-        session.follow(events, tasks).await
+        // Version 1 does not tell when it has read a message, so there they wait for the end.
+        if session.server.is_v2() {
+            let runtime = &turn.state.turn_runtime;
+            runtime.set_steer_sender(turn.state, turn.thread_id, turn.turn_id, steer).await;
+        }
+        let ended = session.follow(events, &mut steers, tasks).await;
+        if ended.is_ok() {
+            session.take_back_unread().await;
+        }
+        ended
     };
     let ended = tokio::select! {
         biased;

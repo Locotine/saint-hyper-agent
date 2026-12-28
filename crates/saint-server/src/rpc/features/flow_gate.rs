@@ -280,7 +280,7 @@ async fn changed_since_baseline(cwd: &Path, baseline: Option<&str>) -> Vec<Strin
     let Some(baseline) = baseline else {
         return Vec::new();
     };
-    let diff_args = ["diff", "--name-only", baseline];
+    let diff_args = ["diff", "--relative", "--name-only", baseline];
     let (tracked, untracked) = tokio::join!(
         git(cwd, &diff_args),
         git(cwd, &["ls-files", "--others", "--exclude-standard"]),
@@ -911,10 +911,7 @@ pub(super) async fn snapshot_thread(
             .map_err(|e| RpcError::new(e.to_string()))?;
         (thread, messages)
     };
-    let cwd = thread["worktreePath"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        let cwd = crate::agent_gateway::thread_write_tools::thread_worktree_cwd(&thread)
         .map(PathBuf::from)
         .or_else(|| flow_cwd(state, run));
     let changed = match cwd {

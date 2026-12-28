@@ -326,7 +326,7 @@ struct Status {
 
 async fn status(git: &Git<'_>) -> Result<Status, Failure> {
     let cwd = PathBuf::from(git.cwd);
-    let read = tokio::task::spawn_blocking(move || saint_git::git_status(&cwd)).await;
+    let read = tokio::task::spawn_blocking(move || saint_git::git_workspace_status(&cwd)).await;
     let detail = match read {
         Ok(Ok(status)) => {
             let upstream = match status.upstream {
@@ -537,7 +537,16 @@ impl Run<'_> {
             .as_array()
             .map(|paths| paths.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        if paths.is_empty() {
+                // A project inside a larger repository commits its own folder, which is all it shows.
+        let folder = self
+            .git
+            .run("prepareCommitContext.folder", &["rev-parse", "--show-prefix"])
+            .await?;
+        let inside = !folder.trim().is_empty();
+        if paths.is_empty() && inside {
+            let _ = self.git.run("prepareCommitContext.reset", &["reset"]).await;
+            self.git.run(operation, &["add", "-A", "--", "."]).await?;
+        } else if paths.is_empty() {
             self.git.run(operation, &["add", "-A"]).await?;
         } else {
             let failed = |detail: &str| self.git.failure(operation, &["add", "-A"], detail);
@@ -553,7 +562,13 @@ impl Run<'_> {
             std::fs::write(&list, paths.join("\0")).map_err(|error| failed(&error.to_string()))?;
             let from = format!("--pathspec-from-file={}", list.display());
             self.git
-                .run(operation, &["add", "-A", &from, "--pathspec-file-nul"])
+                .run(operation, &[
+                        "--literal-pathspecs",
+                        "add",
+                        "-A",
+                        &from,
+                        "--pathspec-file-nul",
+                    ])
                 .await?;
         }
         let args = ["diff", "--cached", "--name-status"];

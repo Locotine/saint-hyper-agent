@@ -19,6 +19,8 @@ const reviewedRustLaunches = new Map<string, string>([
   ["crates/saint-server/src/cyber_security/sandbox.rs#run_relay", "runs inside a Linux sandbox"],
   ["apps/desktop-rust/src/appsnap.rs#list_windows", "the helper exists on macOS only"],
   ["apps/desktop-rust/src/appsnap.rs#list_microphones", "the helper exists on macOS only"],
+  ["apps/desktop-rust/src/cua_host/escape_monitor.rs#start", "the helper exists on macOS only"],
+  ["apps/desktop-rust/src/cua_host/linux_apps.rs#start", "compiled on Linux only"],
   ["apps/desktop-rust/src/state.rs#reveal_path_in_file_manager", "explorer.exe is a window"],
 ]);
 

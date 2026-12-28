@@ -4189,6 +4189,7 @@ mod tests {
                             all_attachment_paths: vec![],
                             cwd: None,
                             waits_for_tasks: true,
+                            joins_live_turn: false,
                             dispatch_origin: None,
                             source_proposed_plan: None,
                         },

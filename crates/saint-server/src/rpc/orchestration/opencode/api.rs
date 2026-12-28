@@ -296,6 +296,36 @@ impl Link {
         self.post(&path, &wanted).await.map(|_| ())
     }
 
+    /// Says something to a session at work, which reads it at its next step. Version 2 only.
+    /// Returns the id under which it waits for that.
+    pub async fn steer(&self, session: &str, said: &str, files: &[Value]) -> Result<String, Refused> {
+        let prompt = json!({ "parts": files });
+        let wanted = json!({ "text": said, "files": self::files(&prompt), "delivery": "steer" });
+        let path = format!("/api/session/{session}/prompt");
+        let taken = self.data(Method::POST, &path, Some(&wanted)).await?;
+        Ok(text(&taken["id"]).unwrap_or_default().to_string())
+    }
+
+    /// What waits for a session of version 2 to read it, as `{ id, text }`.
+    pub async fn inbox(&self, session: &str) -> Result<Vec<(String, String)>, Refused> {
+        let path = format!("/api/session/{session}/inbox");
+        let items = self.data(Method::GET, &path, None).await?;
+        let items = items.as_array().into_iter().flatten().filter_map(|entry| {
+            let id = text(&entry["id"]).or(text(&entry["inboxID"]))?;
+            // The entry is the item itself, or wraps it as the event does.
+            let payload = [&entry["payload"], &entry["item"]["payload"]];
+            let said = payload.into_iter().find_map(|payload| payload["text"].as_str());
+            Some((id.to_string(), said?.to_string()))
+        });
+        Ok(items.collect())
+    }
+
+    /// Takes something back that a session of version 2 has not read.
+    pub async fn take_back(&self, session: &str, id: &str) -> Result<(), Refused> {
+        let path = format!("/api/session/{session}/inbox/{}", segment(id));
+        self.call(Method::DELETE, &path, None).await.map(|_| ())
+    }
+
     /// Runs one of OpenCode's commands. Version 1 answers when it is done, version 2 at once.
     pub async fn command(
         &self,

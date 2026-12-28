@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import "../../index.css";
 
+import { useStore } from "~/store";
 import { FlowCanvas, type FlowCanvasSelection } from "./FlowCanvas";
 
 const spec: FlowSpec = {
@@ -20,7 +21,7 @@ const spec: FlowSpec = {
 };
 
 const run = (nodeId: string, status: FlowNodeRun["status"]) =>
-  [nodeId, { nodeId, status } as FlowNodeRun] as const;
+  [nodeId, { nodeId, status, threadId: `chat-${nodeId}` } as FlowNodeRun] as const;
 
 let root: Root;
 let host: HTMLDivElement;
@@ -75,6 +76,19 @@ describe("FlowCanvas", () => {
     expect(host.textContent).toContain("api · Running");
     // A read-only Canvas has no connect handles.
     expect(host.querySelector('[title="Drag onto another step to connect"]')).toBeNull();
+  });
+
+  it("names the approval a step's agent waits for instead of Running", () => {
+    render({ editable: false });
+    const before = useStore.getState().sidebarThreadSummaryById;
+    const summary = { hasPendingApprovals: true } as (typeof before)[string];
+    try {
+      flushSync(() => useStore.setState({ sidebarThreadSummaryById: { "chat-api": summary } }));
+      expect(host.textContent).toContain("api · Needs approval");
+      expect(host.textContent).not.toContain("Running");
+    } finally {
+      flushSync(() => useStore.setState({ sidebarThreadSummaryById: before }));
+    }
   });
 
   it("selects a step on click and connects two steps by dragging the handle", () => {

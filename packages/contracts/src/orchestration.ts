@@ -712,6 +712,10 @@ export const OrchestrationMessage = Schema.Struct({
   dispatchMode: Schema.optional(TurnDispatchMode),
   dispatchOrigin: Schema.optional(MessageDispatchOrigin),
   startsNewTurn: Schema.optional(Schema.Boolean),
+  /** The agent has not read the message yet. */
+  waiting: Schema.optional(Schema.Boolean),
+  /** When the agent read the message in the middle of a turn. */
+  readAt: Schema.optional(IsoDateTime),
   turnId: Schema.NullOr(TurnId),
   streaming: Schema.Boolean,
   source: OrchestrationMessageSource.pipe(Schema.withDecodingDefault(() => "native")),
@@ -1608,6 +1612,9 @@ export const ThreadTurnStartCommand = Schema.Struct({
     Schema.withDecodingDefault(() => DEFAULT_PROVIDER_INTERACTION_MODE),
   ),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  // With `dispatchMode: "queue"`: the running turn reads the message at its next pause.
+  // Without a running turn, or where the provider cannot do that, the message starts a turn.
+  intoLiveTurn: Schema.optional(Schema.Boolean),
   // Accept a steer only while this turn is the one running. A client that keeps its own
   // queue sets it, so a steer that arrives after the run ended is refused and can wait
   // behind that queue instead of opening a new turn ahead of it.
@@ -1651,6 +1658,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  intoLiveTurn: Schema.optional(Schema.Boolean),
   expectedActiveTurnId: Schema.optional(TurnId),
   createdAt: IsoDateTime,
 });
@@ -1695,6 +1703,15 @@ const ThreadTurnInterruptCommand = Schema.Struct({
   turnId: Schema.optional(TurnId),
   // Explicit intent provenance. Historical/automatic requests may omit it.
   requestedBy: Schema.optional(TurnInterruptRequestedBy),
+  createdAt: IsoDateTime,
+});
+
+// Interrupts the running turn so that the agent reads a waiting message right away.
+const ThreadMessageSendNowCommand = Schema.Struct({
+  type: Schema.Literal("thread.message.send-now"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
   createdAt: IsoDateTime,
 });
 
@@ -1835,6 +1852,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadTurnStartCommand,
   ThreadClaudeCacheRespondCommand,
   ThreadTurnInterruptCommand,
+  ThreadMessageSendNowCommand,
   ThreadTaskStopCommand,
   ThreadTaskBackgroundCommand,
   ThreadApprovalRespondCommand,
@@ -1872,6 +1890,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ClientThreadTurnStartCommand,
   ThreadClaudeCacheRespondCommand,
   ThreadTurnInterruptCommand,
+  ThreadMessageSendNowCommand,
   ThreadTaskStopCommand,
   ThreadTaskBackgroundCommand,
   ThreadApprovalRespondCommand,
@@ -2344,6 +2363,10 @@ export const ThreadMessageSentPayload = Schema.Struct({
   dispatchMode: Schema.optional(TurnDispatchMode),
   dispatchOrigin: Schema.optional(MessageDispatchOrigin),
   startsNewTurn: Schema.optional(Schema.Boolean),
+  /** The agent has not read the message yet. */
+  waiting: Schema.optional(Schema.Boolean),
+  /** When the agent read the message in the middle of a turn. */
+  readAt: Schema.optional(IsoDateTime),
   turnId: Schema.NullOr(TurnId),
   streaming: Schema.Boolean,
   source: OrchestrationMessageSource.pipe(Schema.withDecodingDefault(() => "native")),

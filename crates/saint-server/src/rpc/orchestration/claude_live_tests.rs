@@ -39,7 +39,7 @@ def work(lines):
     # What an agent does once the test lets it.
     while not os.path.exists(__file__ + ".go"): time.sleep(0.01)
     for value in lines: out(value)
-started = tasks = news = False
+started = tasks = news = ignored = False
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["type"] == "control_response":
@@ -71,6 +71,9 @@ for line in sys.stdin:
         continue
     text = msg["message"]["content"][-1]["text"]
     note("prompt", text)
+    if "Prior session history follows" in text:
+        # What was said before asks for nothing.
+        text = text.split("\n\n")[-1]
     stuck = "stuck" in text
     if not started:
         started = True
@@ -81,6 +84,21 @@ for line in sys.stdin:
     if "slow" in text or stuck:
         waiting = msg["uuid"]
         out({"type": "assistant", "message": {"id": "slow", "usage": {"input_tokens": 7, "output_tokens": 1}, "content": [{"type": "text", "text": "working"}]}})
+        continue
+    if "read midway" in text:
+        # Taken up between two tool calls, once the test lets it.
+        out({"type": "command_lifecycle", "command_uuid": msg["uuid"], "state": "queued"})
+        both = [waiting, msg["uuid"]]
+        def midway(uuid=msg["uuid"]):
+            work([{"type": "command_lifecycle", "command_uuid": uuid, "state": "started"},
+                  {"type": "assistant", "message": {"id": "mid", "content": [{"type": "text", "text": "got it"}]}}])
+            while not os.path.exists(__file__ + ".end"): time.sleep(0.01)
+            result(result="got it", user_message_uuids=both)
+        threading.Thread(target=midway, daemon=True).start()
+        continue
+    if "second time" in text and not ignored:
+        ignored = True
+        out({"type": "command_lifecycle", "command_uuid": msg["uuid"], "state": "queued"})
         continue
     if "one result" in text:
         # Read between two tool calls: one result answers both messages.
@@ -962,6 +980,110 @@ async fn dropping_the_conversation_stops_its_process() {
     f.run("fresh", json!({})).await;
     let args = f.log("launch").pop().unwrap().1["args"].to_string();
     assert!(!args.contains("--resume"));
+    // The new conversation knows what the user still sees, each message once.
+    let prompt = f.log("prompt").pop().unwrap().1.to_string();
+    for said in ["[User]\\none", "[User]\\nslow", "fresh"] {
+        assert_eq!(prompt.matches(said).count(), 1, "{said}: {prompt}");
+    }
+}
+
+/// The text a handoff recorded is as old as the handoff.
+#[tokio::test]
+async fn a_lost_session_brings_along_what_was_said_after_a_handoff() {
+    let f = fixture();
+    let handoff = json!({ "sourceProvider": "codex", "targetProvider": "claudeAgent",
+        "contextText": "only the old part" });
+    emit_activity(&f.state, THREAD, "", "info", "provider.handoff", "Handed off", handoff);
+    f.run("after the handoff", json!({})).await;
+    f.run("resumed", json!({})).await;
+    let stop = json!({ "type": "thread.session.stop", "commandId": "stop", "threadId": THREAD, "createdAt": now_iso() });
+    dispatch_command(f.state.clone(), stop).await.unwrap();
+    f.run("again", json!({})).await;
+    let prompts: Vec<String> = f.log("prompt").into_iter().map(|p| p.1.to_string()).collect();
+    assert!(!prompts[1].contains("after the handoff"), "{}", prompts[1]);
+    assert!(prompts[2].contains("provider handoff codex -> claudeAgent"), "{}", prompts[2]);
+    assert!(prompts[2].contains("after the handoff") && prompts[2].contains("resumed"));
+    assert!(!prompts[2].contains("only the old part"));
+}
+
+#[tokio::test]
+async fn a_turn_whose_answer_was_not_saved_does_not_end_well() {
+    let f = fixture();
+    let run_sql = |sql: &str| {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.connection().execute_batch(sql).unwrap();
+    };
+    run_sql(
+        "CREATE TEMP TRIGGER disk_full BEFORE INSERT ON projection_thread_messages
+         WHEN NEW.role = 'assistant' AND NEW.is_streaming = 0
+         BEGIN SELECT RAISE(ABORT, 'disk is full'); END;",
+    );
+    f.run("one", json!({})).await;
+    let ended = f.payloads("turn.completed").pop().unwrap();
+    assert_eq!(ended["state"], "failed");
+    let reason = ended["errorMessage"].as_str().unwrap();
+    assert!(reason.contains("could not save this answer") && reason.contains("disk is full"), "{reason}");
+    let turn = || {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.get_latest_turn_json(THREAD).unwrap().unwrap()
+    };
+    assert_eq!(turn()["state"], "error");
+    // The open window still gets the text.
+    let answered = |event: &Value| {
+        event["type"] == "thread.message-sent"
+            && event["payload"]["role"] == "assistant"
+            && event["payload"]["streaming"] == false
+    };
+    assert!(f.events().iter().any(answered));
+
+    // One failure says nothing about the next turn.
+    run_sql("DROP TRIGGER disk_full");
+    f.run("two", json!({})).await;
+    assert_eq!(turn()["state"], "completed");
+}
+
+#[tokio::test]
+async fn an_edited_message_keeps_its_files() {
+    use crate::attachment_cleanup::tests::{state_of, upload};
+    let f = fixture();
+    let id = format!("att_v2_{}", "a".repeat(32));
+    let file = upload(&f.state, &id, THREAD, "2099-01-01T00:00:00.000Z");
+    let attachment = json!({ "type": "file", "id": id, "name": "a.txt", "mimeType": "text/plain", "sizeBytes": 1 });
+    let message = json!({ "messageId": "m", "role": "user", "text": "read @a.md and $lint",
+        "attachments": [attachment], "skills": [{ "name": "lint" }, { "name": "gone" }],
+        "mentions": [{ "name": "a.md", "path": "a.md" }] });
+    f.run("", json!({ "message": message })).await;
+
+    let edit = |text: &str| {
+        let command = json!({ "type": "thread.message.edit-and-resend", "commandId": Uuid::new_v4().to_string(),
+            "threadId": THREAD, "messageId": "m", "text": text, "runtimeMode": "full-access",
+            "interactionMode": "default", "createdAt": now_iso() });
+        dispatch_command(f.state.clone(), command)
+    };
+    let stored = || {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.thread_message_json(THREAD, "m").unwrap().unwrap()
+    };
+    edit("only $lint now").await.unwrap();
+    f.wait("the edited turn", |f| f.turns_completed() == 2).await;
+    let message = stored();
+    assert_eq!(message["text"], "only $lint now");
+    assert_eq!(message["attachments"][0]["id"], json!(id));
+    assert_eq!(message["skills"], json!([{ "name": "lint" }]));
+    assert!(message["mentions"].as_array().is_none_or(Vec::is_empty), "{message}");
+    let prompt = f.log("prompt").pop().unwrap().1.to_string();
+    assert!(prompt.contains(file.to_str().unwrap()), "{prompt}");
+    assert_eq!(prompt.matches("only $lint now").count(), 1, "{prompt}");
+    // The cleanup after an edit runs in the background.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(file.exists());
+    assert_eq!(state_of(&f.state, &id), "claimed");
+
+    // A file that is gone refuses the edit, and nothing is lost.
+    std::fs::remove_file(&file).unwrap();
+    let error = edit("third").await.unwrap_err();
+    assert!(error.message.contains("could not be found"), "{}", error.message);
+    assert_eq!(stored()["text"], "only $lint now");
 }
 
 #[tokio::test]

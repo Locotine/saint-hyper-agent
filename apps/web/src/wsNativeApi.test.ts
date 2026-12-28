@@ -334,6 +334,7 @@ describe("wsNativeApi", () => {
       settings: {
         backgroundCompactionEnabled: false,
         idleCompactionEnabled: false,
+        claudeUsageChecksEnabled: true,
         enableAssistantStreaming: true,
         enableProviderUpdateChecks: true,
         keepAwakeMode: "off",

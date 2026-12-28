@@ -49,14 +49,32 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Drops one waiting message of a thread, or all of them.
+    /// The agent read a waiting message in the middle of a turn, so it starts none of its own.
+    pub fn waiting_message_read(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.promote_waiting_message(thread_id, message_id)?;
+        self.conn.execute(
+            "UPDATE projection_thread_messages SET starts_new_turn = 0
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Drops one waiting message of a thread, or all of them. All of them go when the user stops
+    /// the thread: `claim_owner` tells these from one that was taken out, since the chat still
+    /// shows them and the next turn has to hand them over.
     pub fn cancel_waiting_messages(
         &self,
         thread_id: &str,
         message_id: Option<&str>,
     ) -> Result<(), SqliteStoreError> {
         self.conn.execute(
-            "UPDATE queued_turn_promotions SET state = 'cancelled', updated_at = ?3
+            "UPDATE queued_turn_promotions SET state = 'cancelled', updated_at = ?3,
+               claim_owner = CASE WHEN ?2 IS NULL THEN 'stopped' END
              WHERE thread_id = ?1 AND (?2 IS NULL OR message_id = ?2)
                AND state IN ('queued', 'promoting')",
             params![thread_id, message_id, now_iso()],

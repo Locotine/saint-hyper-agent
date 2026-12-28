@@ -9,25 +9,30 @@ use super::*;
 const MAX_CARRIED: usize = 10;
 
 /// Puts what the user sent in vain in front of this turn's prompt, with its images and files.
-pub(super) fn carry_over(req: &mut LiveTurnRequest, provider: &str, resume_id: Option<&str>) {
+/// Returns the ids of those messages.
+pub(super) fn carry_over(
+    req: &mut LiveTurnRequest,
+    provider: &str,
+    resume_id: Option<&str>,
+) -> Vec<String> {
     // A native command has to start the prompt.
     if req.woken.is_some() || crate::harness_policy::is_native_slash_command(&req.prompt) {
-        return;
+        return Vec::new();
     }
     let messages = {
         let Some(db) = req.state.db.as_ref().and_then(|db| db.lock().ok()) else {
-            return;
+            return Vec::new();
         };
         match db.unanswered_user_messages_json(&req.thread_id, &req.turn_id) {
             Ok(messages) => messages,
             Err(error) => {
                 tracing::warn!(%error, "could not look for unanswered messages");
-                return;
+                return Vec::new();
             }
         }
     };
     if messages.is_empty() {
-        return;
+        return Vec::new();
     }
     let read = resume_id.and_then(|id| Conversation::read(&req.state, provider, id));
     let mut messages: Vec<Value> = messages
@@ -38,6 +43,7 @@ pub(super) fn carry_over(req: &mut LiveTurnRequest, provider: &str, resume_id: O
 
     let mut images = Vec::new();
     let mut parts = Vec::new();
+    let mut carried = Vec::new();
     for message in &messages {
         let mut text = message["text"].as_str().unwrap_or_default().trim().to_string();
         let mut lines = Vec::new();
@@ -62,10 +68,11 @@ pub(super) fn carry_over(req: &mut LiveTurnRequest, provider: &str, resume_id: O
             continue;
         }
         append_attached_files(&mut text, &lines);
+        carried.extend(message["id"].as_str().map(ToString::to_string));
         parts.push(format!("<message>\n{text}\n</message>"));
     }
     if parts.is_empty() {
-        return;
+        return Vec::new();
     }
     images.append(&mut req.image_attachments);
     req.image_attachments = images;
@@ -76,6 +83,7 @@ pub(super) fn carry_over(req: &mut LiveTurnRequest, provider: &str, resume_id: O
         parts.join("\n"),
         req.prompt
     );
+    carried
 }
 
 /// The user messages in the provider's own record of the conversation.

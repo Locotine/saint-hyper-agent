@@ -3,7 +3,7 @@
 //          right handle drags onto another node to connect them, and a click selects a node or
 //          an edge for the inspector. Run state colours nodes and marks live/done/hold edges.
 // Layer: Web flow view
-// Exports: FlowCanvas, FLOW_NODE_STATUS_LABEL, flowNodeStatusClassName
+// Exports: FlowCanvas, FlowNodeStatusChip
 
 import type { FlowNodeRun, FlowNodeStatus, FlowSpec } from "@saint/contracts";
 import { formatModelDisplayName } from "@saint/shared/model";
@@ -12,8 +12,10 @@ import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } fro
 import { ProviderIcon } from "~/components/ProviderIcon";
 import { StatusChip } from "~/components/ui/status-chip";
 import { cn } from "~/lib/utils";
+import { useStore } from "~/store";
 import { GLASS_RAISED_SURFACE_CLASS_NAME } from "~/surfaceStyles";
 import { RAISED_SURFACE_CHROME_CLASS_NAME } from "../chat/composerPickerStyles";
+import { flowStepAwaitsApproval } from "./flowAttention.logic";
 import {
   FLOW_NODE_HEIGHT,
   FLOW_NODE_WIDTH,
@@ -24,7 +26,7 @@ import {
   type FlowPoint,
 } from "./flowCanvas.logic";
 
-export const FLOW_NODE_STATUS_LABEL: Record<FlowNodeStatus, string> = {
+const FLOW_NODE_STATUS_LABEL: Record<FlowNodeStatus, string> = {
   pending: "Pending",
   ready: "Ready",
   running: "Running",
@@ -35,7 +37,7 @@ export const FLOW_NODE_STATUS_LABEL: Record<FlowNodeStatus, string> = {
   needs_you: "Needs you",
 };
 
-export function flowNodeStatusClassName(status: FlowNodeStatus | undefined): string {
+function flowNodeStatusClassName(status: FlowNodeStatus | undefined): string {
   switch (status) {
     case "running":
     case "gating":
@@ -50,6 +52,37 @@ export function flowNodeStatusClassName(status: FlowNodeStatus | undefined): str
     default:
       return "text-muted-foreground";
   }
+}
+
+/** A step's state as its agent's chat knows it, between the texts of the caller. */
+export function FlowNodeStatusChip({
+  run,
+  before = "",
+  after = "",
+  className,
+}: {
+  run: FlowNodeRun | undefined;
+  before?: string;
+  after?: string;
+  className?: string;
+}) {
+  const awaitsApproval = useStore((state) =>
+    flowStepAwaitsApproval(run, state.sidebarThreadSummaryById),
+  );
+  const status = awaitsApproval ? "needs_you" : run?.status;
+  const label = awaitsApproval ? "Needs approval" : status && FLOW_NODE_STATUS_LABEL[status];
+  return (
+    <StatusChip
+      pulse={status === "running" || status === "gating"}
+      className={cn(className, flowNodeStatusClassName(status))}
+    >
+      <span className="truncate">
+        {before}
+        {label ? `${before && " · "}${label}` : ""}
+        {after}
+      </span>
+    </StatusChip>
+  );
 }
 
 const EDGE_CLASS_NAME: Record<FlowEdgeState, string> = {
@@ -190,7 +223,6 @@ export function FlowCanvas({
           const point = layout.positions.get(node.id) ?? { x: 0, y: 0 };
           const run = nodeRuns.get(node.id);
           const selected = selection?.kind === "node" && selection.id === node.id;
-          const live = run?.status === "running" || run?.status === "gating";
           const modelProvider = run?.modelOverride?.provider ?? node.provider ?? null;
           const modelSlug = run?.modelOverride?.model ?? node.model ?? null;
           const modelLabel = modelSlug
@@ -242,15 +274,7 @@ export function FlowCanvas({
                     />
                   ) : null}
                 </span>
-                <StatusChip
-                  pulse={live}
-                  className={cn("text-ui-xs", flowNodeStatusClassName(run?.status))}
-                >
-                  <span className="truncate">
-                    {node.id}
-                    {run ? ` · ${FLOW_NODE_STATUS_LABEL[run.status]}` : ""}
-                  </span>
-                </StatusChip>
+                <FlowNodeStatusChip run={run} before={node.id} className="text-ui-xs" />
                 {modelLabel ? (
                   <span className="flex min-w-0 items-center gap-1 text-ui-xs text-muted-foreground">
                     {modelProvider ? (

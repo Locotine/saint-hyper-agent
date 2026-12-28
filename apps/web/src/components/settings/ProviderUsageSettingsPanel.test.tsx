@@ -12,6 +12,7 @@ import { ProviderUsageSettingsPanel } from "./ProviderUsageSettingsPanel";
 
 const appSettings = vi.hoisted(() => ({
   disabledProviders: [] as string[],
+  claudeUsageChecksEnabled: true,
   railUsageProviders: [] as string[],
 }));
 vi.mock("~/appSettings", () => ({

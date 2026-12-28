@@ -31,8 +31,7 @@ const CHATGPT_VOICE_ORIGIN: &str = "https://chatgpt.com/";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_VOICE_UPLOAD_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
-AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+const USER_AGENT: &str = concat!("Saint/", env!("CARGO_PKG_VERSION"));
 
 /// `MAX_CONCURRENT_VOICE_UPLOADS` in `apps/server/src/voiceUploadAdmission.ts`.
 const MAX_CONCURRENT_VOICE_UPLOADS: usize = 2;
@@ -44,6 +43,7 @@ const VOICE_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
 const APP_SERVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 const EXPIRED_LOGIN_MESSAGE: &str = "Your ChatGPT login has expired. Sign in again.";
+const REFUSED_MESSAGE: &str = "ChatGPT refused the transcription request from Saint.";
 const EMPTY_TEXT_MESSAGE: &str = "The transcription response did not include any text.";
 const UNDECODABLE_AUDIO_MESSAGE: &str = "The recorded audio could not be decoded.";
 
@@ -139,9 +139,10 @@ pub fn resolve_voice_instance(
         return Err(unavailable());
     }
     if provider != "codex" {
-        return Err(RpcError::exception("Error", format!(
-            "Voice transcription is unavailable for provider '{provider}'."
-        )));
+        return Err(RpcError::exception(
+            "Error",
+            format!("Voice transcription is unavailable for provider '{provider}'."),
+        ));
     }
     Ok(instance_id.to_string())
 }
@@ -292,6 +293,10 @@ fn read_string(value: Option<&Value>) -> Option<String> {
 
 /// TS `readTranscriptionErrorMessage`.
 pub fn transcription_error_message(status: u16, body: &[u8]) -> String {
+    if status == 403 && body.trim_ascii_start().starts_with(b"<") {
+        // A web page instead of an answer is the site's bot protection, not the login.
+        return REFUSED_MESSAGE.to_string();
+    }
     if status == 401 || status == 403 {
         return EXPIRED_LOGIN_MESSAGE.to_string();
     }
@@ -318,20 +323,12 @@ pub fn transcription_text(body: &[u8]) -> Result<String, String> {
 // ChatGPT HTTP transport
 // ---------------------------------------------------------------------------
 
-fn voice_upload_user_agent() -> String {
-    std::env::var("SAINT_VOICE_UPLOAD_USER_AGENT")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']))
-        .unwrap_or_else(|| DEFAULT_VOICE_UPLOAD_USER_AGENT.to_string())
-}
-
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(voice_upload_user_agent())
+            .user_agent(USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -756,6 +753,10 @@ mod tests {
             EXPIRED_LOGIN_MESSAGE
         );
         assert_eq!(transcription_error_message(403, b""), EXPIRED_LOGIN_MESSAGE);
+        assert_eq!(
+            transcription_error_message(403, b"\n<!DOCTYPE html>"),
+            REFUSED_MESSAGE
+        );
     }
 
     #[test]

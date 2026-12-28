@@ -165,13 +165,13 @@ fn delete(root: &Path, id: &str, relative: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rpc::server_and_provider::tests::isolated_state;
 
     const NOW: &str = "2026-01-01T00:00:00.000Z";
 
-    fn upload(state: &AppState, id: &str, thread: &str, expires: &str) -> std::path::PathBuf {
+    pub(crate) fn upload(state: &AppState, id: &str, thread: &str, expires: &str) -> std::path::PathBuf {
         let relative = format!("objects/aa/{id}.txt");
         let file = state.config.attachments_dir.join(&relative);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -223,7 +223,7 @@ mod tests {
         db.claim_managed_attachments(&ids, "c", "m").unwrap();
     }
 
-    fn state_of(state: &AppState, id: &str) -> String {
+    pub(crate) fn state_of(state: &AppState, id: &str) -> String {
         let db = state.db.as_ref().unwrap().lock().unwrap();
         db.get_managed_attachment(id).unwrap().unwrap().state
     }

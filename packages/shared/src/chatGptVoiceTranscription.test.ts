@@ -14,7 +14,7 @@ afterEach(() => {
 });
 
 describe("requestChatGptVoiceTranscription", () => {
-  it("uses the accepted browser identity for transcription uploads", async () => {
+  it("names itself, not a browser, in transcription uploads", async () => {
     const request = vi.spyOn(outboundHttp, "request").mockResolvedValue({
       status: 200,
       headers: new Headers(),
@@ -33,7 +33,7 @@ describe("requestChatGptVoiceTranscription", () => {
         method: "POST",
         headers: expect.objectContaining({
           Authorization: "Bearer test-token",
-          "User-Agent": expect.stringContaining("Mozilla/5.0"),
+          "User-Agent": "Saint",
         }),
       }),
     );

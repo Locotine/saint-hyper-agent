@@ -1942,7 +1942,8 @@ try {
   await fs.promises.rm(TMP_ROOT, {
     recursive: true,
     force: true,
-    maxRetries: process.platform === "win32" ? 20 : 0,
+    // A provider CLI the server just asked for its version may still write its cache.
+    maxRetries: 20,
     retryDelay: 150,
   });
 }

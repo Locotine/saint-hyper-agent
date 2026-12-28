@@ -14,7 +14,8 @@ use serde_json::Value;
 use crate::AppState;
 use saint_sqlite::repo_project_agent::ProjectAgentConfigRow;
 
-/// `list_provider_usage` caches for longer than this, so a refresh is usually free.
+/// `list_provider_usage` caches for longer than this (Claude for 15 minutes), so a refresh is
+/// usually free.
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long an account's last limits count after its usage stopped being readable.

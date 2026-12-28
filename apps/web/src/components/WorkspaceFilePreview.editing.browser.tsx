@@ -561,6 +561,47 @@ it("keeps rapid Markdown checkbox edits while a save is in flight", async () => 
   }
 });
 
+it("toggles a checkbox against the file as it is after someone else changed it", async () => {
+  const file = (contents: string, version: string) =>
+    loadedFile({ relativePath: "README.md", contents, version });
+  const readFile = vi.fn().mockResolvedValue(file("- [ ] first\n- [ ] second\n", "sha256:read"));
+  const writeFile = vi
+    .fn()
+    .mockResolvedValue({ relativePath: "README.md", version: "sha256:first-toggle" });
+  const restoreNativeApi = installNativeApi({
+    projects: { readFile, writeFile },
+  } as unknown as NativeApi);
+  const queryClient = makeQueryClient();
+  try {
+    await render(
+      <QueryClientProvider client={queryClient}>
+        <WorkspaceFilePreview workspaceRoot={WORKSPACE_ROOT} filePath="README.md" />
+      </QueryClientProvider>,
+    );
+    await page.getByRole("radio", { name: "Preview", exact: true }).click();
+    const boxes = page.getByRole("checkbox");
+    await boxes.nth(0).click();
+    await vi.waitFor(() => expect(writeFile).toHaveBeenCalledTimes(1));
+
+    readFile.mockResolvedValue(file("- [x] first\n- [ ] second\n- [ ] agent's\n", "sha256:agent"));
+    await queryClient.invalidateQueries();
+    await expect.element(boxes.nth(2)).toBeVisible();
+    await boxes.nth(1).click();
+    await vi.waitFor(() =>
+      expect(writeFile).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          contents: "- [x] first\n- [x] second\n- [ ] agent's\n",
+          expectedVersion: "sha256:agent",
+        }),
+      ),
+    );
+  } finally {
+    await cleanup();
+    restoreNativeApi();
+  }
+});
+
 it("keeps oversized and mixed-line-ending files read-only", async () => {
   const readFile = vi
     .fn()

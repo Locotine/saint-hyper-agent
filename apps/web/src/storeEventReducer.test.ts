@@ -275,6 +275,33 @@ describe("store event reducer", () => {
     expect(threadsOf(next)[0]?.messages[0]?.startsNewTurn).toBe(true);
   });
 
+  it("shows a message as waiting until the server says the agent has read it", () => {
+    const sent = {
+      threadId: ThreadId.makeUnsafe("thread-1"),
+      messageId: MessageId.makeUnsafe("message-midway"),
+      role: "user" as const,
+      text: "Use the other branch",
+      attachments: [],
+      dispatchMode: "queue" as const,
+      turnId: null,
+      streaming: false,
+      source: "native" as const,
+      createdAt: "2026-02-27T00:00:00.000Z",
+      updatedAt: "2026-02-27T00:00:00.000Z",
+    };
+    const waits = applyOrchestrationEvents(makeState(makeThread()), [
+      makeDomainEvent("thread.message-sent", { ...sent, startsNewTurn: true, waiting: true }),
+    ]);
+    expect(threadsOf(waits)[0]?.messages[0]?.waiting).toBe(true);
+
+    const readAt = "2026-02-27T00:00:09.000Z";
+    const read = applyOrchestrationEvents(waits, [
+      makeDomainEvent("thread.message-sent", { ...sent, startsNewTurn: false, readAt }),
+    ]);
+    expect(threadsOf(read)[0]?.messages[0]).toMatchObject({ readAt, startsNewTurn: false });
+    expect(threadsOf(read)[0]?.messages[0]).not.toHaveProperty("waiting");
+  });
+
   it("updates thread error and marks the running latest turn failed from session-set events", () => {
     const initialState = makeState(
       makeThread({

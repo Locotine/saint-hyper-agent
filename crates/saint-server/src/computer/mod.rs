@@ -17,6 +17,8 @@ use std::sync::{Mutex, MutexGuard};
 use serde_json::{json, Value};
 
 pub(crate) use approval::Answer;
+use approval::Scope;
+
 pub(crate) use audit::Entry as AuditEntry;
 
 use crate::agent_gateway::GatewayCaller;
@@ -369,28 +371,34 @@ impl Computer {
     }
 
     /// Asks the user, unless the session has full access or this turn was already answered.
-    /// Reading the clipboard is asked about every time.
+    /// Reading the clipboard is asked about every time, and `real_input`, which takes the
+    /// person's own pointer or keyboard, once in every turn even with full access.
     pub async fn authorize(
         &self,
         state: &AppState,
         caller: &GatewayCaller,
         tool: &str,
         args: &Value,
+        real_input: bool,
     ) -> Result<Answer, ActionError> {
         let Some(turn_id) = caller.turn_id.as_deref() else {
             return Ok(Answer::Cancelled);
         };
         let thread_id = &caller.thread_id;
-        let answer = if caller.workspace_write {
+        let approvals = &self.approvals;
+        let answer = if real_input {
+            approvals
+                .for_turn(state, caller, turn_id, tool, args, Scope::RealInput)
+                .await?
+        } else if caller.workspace_write {
             Answer::Accepted
         } else if tool == "computer_read_clipboard" {
-            let approvals = &self.approvals;
             approvals
-                .ask(state, thread_id, turn_id, tool, args, false)
+                .ask(state, thread_id, turn_id, tool, args, None)
                 .await?
         } else {
-            self.approvals
-                .for_turn(state, caller, turn_id, tool, args)
+            approvals
+                .for_turn(state, caller, turn_id, tool, args, Scope::Task)
                 .await?
         };
         if answer == Answer::Accepted && self.first_action(thread_id, turn_id) {
@@ -478,7 +486,9 @@ impl Computer {
             "name": name,
             "args": &args,
             "task": { "threadId": caller.thread_id, "turnId": caller.turn_id },
-            "deliveryMode": "background",
+                        // Only the person's own pointer and keyboard work on the desktop as a whole.
+            "deliveryMode": if args["scope"] == "desktop" { "foreground" } else { "background" },
+
             "modelObservation": observes,
         });
         let unknown = |sent: bool| {

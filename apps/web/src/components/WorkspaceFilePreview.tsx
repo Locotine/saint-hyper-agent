@@ -1049,6 +1049,11 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
         queryClient.setQueryData<ProjectReadFileResult>(options.queryKey, (cached) =>
           cached ? { ...cached, version: result.version } : cached,
         );
+        // Only toggles queued behind this one follow its version. A later one starts from what
+        // is shown then, which may be someone else's change.
+        if (latestTaskWriteVersionRef.current.byFile.get(fileKey) === writeVersion) {
+          taskFileDiskVersionRef.current.delete(fileKey);
+        }
       })
       .then(() => undefined)
       .catch(() => {

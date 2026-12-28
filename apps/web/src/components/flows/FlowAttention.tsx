@@ -1,7 +1,7 @@
 // FILE: FlowAttention.tsx
-// Purpose: The flow side of "needs you": a hook that gathers held steps and hand-offs across
-//          running flows, and the strip the Kanban board shows above its columns with
-//          Approve, Open and a riskiest-first Approve all.
+// Purpose: The flow side of "needs you": a hook that gathers held steps, hand-offs and tool
+//          approvals across running flows, and the strip the Kanban board shows above its columns with
+//          Approve or Open chat, and a riskiest-first Approve all.
 // Layer: Web flow view
 // Exports: useFlowAttention, FlowAttentionStrip
 
@@ -14,7 +14,12 @@ import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
 import { flowListQueryOptions, flowQueryKeys, flowViewQueryOptions } from "~/lib/flowQueryOptions";
 import { ensureLocalNativeApi } from "~/nativeApi";
-import { collectFlowAttention, type FlowAttentionItem } from "./flowAttention.logic";
+import { useStore } from "~/store";
+import {
+  collectFlowAttention,
+  flowStepAwaitsApproval,
+  type FlowAttentionItem,
+} from "./flowAttention.logic";
 
 export function useFlowAttention(projectId?: ProjectId): FlowAttentionItem[] {
   const list = useQuery(flowListQueryOptions());
@@ -24,9 +29,16 @@ export function useFlowAttention(projectId?: ProjectId): FlowAttentionItem[] {
       (projectId === undefined || run.projectId === projectId),
   );
   const views = useQueries({ queries: active.map((run) => flowViewQueryOptions(run.id)) });
-  return collectFlowAttention(
-    views.flatMap((query) => (query.data?.view ? [query.data.view] : [])),
+  const current = views.flatMap((query) => (query.data?.view ? [query.data.view] : []));
+  // As text, so that other changes in the thread list do not render the callers.
+  const awaitingApproval = useStore((state) =>
+    current
+      .flatMap((view) => view.nodes)
+      .filter((node) => flowStepAwaitsApproval(node, state.sidebarThreadSummaryById))
+      .map((node) => node.threadId)
+      .join(" "),
   );
+  return collectFlowAttention(current, new Set(awaitingApproval.split(" ").filter(Boolean)));
 }
 
 export function FlowAttentionStrip({ projectId }: { projectId: ProjectId }) {
@@ -37,7 +49,8 @@ export function FlowAttentionStrip({ projectId }: { projectId: ProjectId }) {
     // One at a time, riskiest first, so a failure stops the batch where it happened.
     mutationFn: async (batch: ReadonlyArray<FlowAttentionItem>) => {
       for (const item of batch) {
-        await ensureLocalNativeApi().flows.action({ flowId: item.flowId, ...item.approve });
+        if (!("approve" in item.next)) continue;
+        await ensureLocalNativeApi().flows.action({ flowId: item.flowId, ...item.next.approve });
       }
     },
     onSettled: () => void queryClient.invalidateQueries({ queryKey: flowQueryKeys.flows }),
@@ -49,18 +62,19 @@ export function FlowAttentionStrip({ projectId }: { projectId: ProjectId }) {
       }),
   });
   if (items.length === 0) return null;
+  const approvable = items.filter((item) => "approve" in item.next);
   return (
     <section aria-label="Flows waiting for you" className="flex flex-col gap-1 px-4 pb-3">
       <div className="flex items-center gap-2">
         <span className="flex-1 text-ui font-medium">Flows waiting for you</span>
-        {items.length > 1 ? (
+        {approvable.length > 1 ? (
           <Button
             size="xs"
             variant="outline"
             disabled={approve.isPending}
-            onClick={() => approve.mutate(items)}
+            onClick={() => approve.mutate(approvable)}
           >
-            Approve all ({items.length})
+            Approve all ({approvable.length})
           </Button>
         ) : null}
       </div>
@@ -83,11 +97,38 @@ export function FlowAttentionStrip({ projectId }: { projectId: ProjectId }) {
           >
             View evidence
           </Button>
-          <Button size="xs" disabled={approve.isPending} onClick={() => approve.mutate([item])}>
-            Approve
-          </Button>
+          <FlowAttentionAction
+            item={item}
+            disabled={approve.isPending}
+            onApprove={() => approve.mutate([item])}
+          />
         </div>
       ))}
     </section>
+  );
+}
+
+function FlowAttentionAction({
+  item,
+  disabled,
+  onApprove,
+}: {
+  item: FlowAttentionItem;
+  disabled: boolean;
+  onApprove: () => void;
+}) {
+  const navigate = useNavigate();
+  if ("openChat" in item.next) {
+    const threadId = item.next.openChat;
+    return (
+      <Button size="xs" onClick={() => void navigate({ to: "/$threadId", params: { threadId } })}>
+        Open chat
+      </Button>
+    );
+  }
+  return (
+    <Button size="xs" disabled={disabled} onClick={onApprove}>
+      Approve
+    </Button>
   );
 }

@@ -27,6 +27,15 @@ mod calls;
 #[cfg(target_os = "linux")]
 mod desktop_pauses;
 mod escape_monitor;
+#[cfg(target_os = "linux")]
+mod linux_access;
+#[cfg(target_os = "linux")]
+mod linux_apps;
+#[cfg(target_os = "linux")]
+mod linux_input;
+
+#[cfg(target_os = "windows")]
+mod windows_input;
 
 use calls::{DriverSessions, Recent, Task};
 
@@ -100,6 +109,11 @@ fn input_is_released(reply: &Value, pid: u32, admission: &str) -> bool {
         && result.get(admission).and_then(Value::as_bool) == Some(true)
 }
 
+/// Windows ships the driver as its makers publish it, which names no revision of Saint's.
+fn is_built_in_revision(revision: Option<u64>, as_published: bool) -> bool {
+    revision == (!as_published).then_some(DRIVER_NATIVE_REVISION)
+}
+
 fn is_valid_shield_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -145,7 +159,11 @@ struct HostControlState {
     /// Counts the drivers that were started.
     generation: u64,
     preview_target: Option<PreviewTarget>,
+    /// The size of the last picture of the whole screen an agent got, and the epoch it is from.
+    screen_picture: Option<((f64, f64), u64)>,
     metadata: DriverMetadataState,
+    /// An action was sent to the driver and its answer was not read.
+    unanswered_input: bool,
 }
 
 #[cfg(test)]
@@ -177,8 +195,11 @@ pub struct CuaDriverHost {
     sessions: tokio::sync::Mutex<DriverSessions>,
     /// Two stops at once must not both ask the driver.
     interrupting: tokio::sync::Mutex<()>,
-    #[cfg(target_os = "linux")]
     escape: escape_monitor::EscapeMonitor,
+    #[cfg(target_os = "linux")]
+    access: linux_access::Accessibility,
+    #[cfg(target_os = "linux")]
+    real_input: linux_input::RealInput,
     app_handle: Mutex<Option<tauri::AppHandle>>,
     preview_channel: Mutex<Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>>,
     #[cfg(test)]
@@ -251,8 +272,11 @@ impl CuaDriverHost {
             epoch: tokio::sync::watch::Sender::new(0),
             sessions: tokio::sync::Mutex::new(DriverSessions::default()),
             interrupting: tokio::sync::Mutex::new(()),
-            #[cfg(target_os = "linux")]
             escape: escape_monitor::EscapeMonitor::default(),
+            #[cfg(target_os = "linux")]
+            access: linux_access::Accessibility::default(),
+            #[cfg(target_os = "linux")]
+            real_input: linux_input::RealInput::default(),
             app_handle: Mutex::new(None),
             preview_channel: Mutex::new(None),
             #[cfg(test)]
@@ -302,7 +326,10 @@ impl CuaDriverHost {
         };
         // Tauri's resource dir: next to the exe on Windows, `Contents/Resources`
         // on macOS, `/usr/lib/<product>` (also inside an AppImage) on Linux.
-        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(PathBuf::from))
+        {
             let candidates = [
                 dir.clone(),
                 dir.join("../Resources"),
@@ -413,17 +440,13 @@ impl CuaDriverHost {
                 if !host.preview_subscribed.load(Ordering::SeqCst) {
                     break;
                 }
-                let target = host
-                    .control
-                    .lock()
-                    .ok()
-                    .and_then(|ctrl| {
-                        if ctrl.active_tasks.is_empty() || ctrl.admission_closed {
-                            None
-                        } else {
-                            ctrl.preview_target.clone()
-                        }
-                    });
+                let target = host.control.lock().ok().and_then(|ctrl| {
+                    if ctrl.active_tasks.is_empty() || ctrl.admission_closed {
+                        None
+                    } else {
+                        ctrl.preview_target.clone()
+                    }
+                });
                 if let Some(target) = target {
                     if host.is_driver_alive() {
                         let req = json!({
@@ -513,6 +536,7 @@ impl CuaDriverHost {
             "--embedded",
             "--socket",
             &self.driver_socket_path,
+            // The driver of Windows has no such cursor and ignores this.
             "--compact-cursor",
             "--idle-hide-ms",
             &CUA_CURSOR_IDLE_HIDE_MS.to_string(),
@@ -525,7 +549,10 @@ impl CuaDriverHost {
         .env("SAINT_CUA_FOREGROUND_OBSERVATION_MS", "100")
         .env("SAINT_CUA_BACKGROUND_OBSERVATION_MS", "350")
         .env("CUA_DRIVER_PARENT_LIVENESS_STDIN", "1")
-        .env("CUA_DRIVER_EMBEDDED_HOST_PID", std::process::id().to_string())
+        .env(
+            "CUA_DRIVER_EMBEDDED_HOST_PID",
+            std::process::id().to_string(),
+        )
         .env("CUA_DRIVER_RS_HOME", &driver_state_dir)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -557,6 +584,7 @@ impl CuaDriverHost {
         if let Ok(mut ctrl) = self.control.lock() {
             ctrl.generation = ctrl.generation.wrapping_add(1);
             ctrl.input_cleanup_pending = false;
+            ctrl.unanswered_input = false;
             ctrl.seen_pages.clear();
             ctrl.metadata = DriverMetadataState {
                 handshaken: false,
@@ -602,8 +630,9 @@ impl CuaDriverHost {
         mutation: bool,
         timeout: Duration,
     ) -> Result<Value, DriverRpcError> {
-        let mut encoded = serde_json::to_string(payload)
-            .map_err(|e| DriverRpcError::NotDispatched(format!("Failed to encode driver request: {e}")))?;
+        let mut encoded = serde_json::to_string(payload).map_err(|e| {
+            DriverRpcError::NotDispatched(format!("Failed to encode driver request: {e}"))
+        })?;
         encoded.push('\n');
         let bytes = encoded.into_bytes();
 
@@ -649,8 +678,8 @@ impl CuaDriverHost {
                 }
             }
             Err(_) => {
-                let message = "Cua Driver request timed out; do not replay an uncertain action."
-                    .to_string();
+                let message =
+                    "Cua Driver request timed out; do not replay an uncertain action.".to_string();
                 if mutation && dispatched {
                     Err(DriverRpcError::DispatchedUnknown(message))
                 } else {
@@ -673,7 +702,11 @@ impl CuaDriverHost {
             return Ok(());
         }
         let reply = self
-            .send_driver_request(&json!({ "method": "metadata" }), false, Duration::from_secs(10))
+            .send_driver_request(
+                &json!({ "method": "metadata" }),
+                false,
+                Duration::from_secs(10),
+            )
             .await?;
         if reply.get("ok").and_then(Value::as_bool) != Some(true) {
             let err = reply
@@ -683,9 +716,7 @@ impl CuaDriverHost {
             return Err(DriverRpcError::NotDispatched(err.to_string()));
         }
         let result = reply.get("result").unwrap_or(&Value::Null);
-        let native_revision = result
-            .get("saint_native_revision")
-            .and_then(Value::as_u64);
+        let native_revision = result.get("saint_native_revision").and_then(Value::as_u64);
         let browser_input_control = result
             .get("saint_browser_input_control")
             .map(|v| v.as_u64() == Some(1) || v.as_bool() == Some(true))
@@ -697,7 +728,7 @@ impl CuaDriverHost {
         let expected_pid = self.current_driver_pid();
         let matches_release = result.get("driver_version").and_then(Value::as_str)
             == Some(DRIVER_VERSION)
-            && native_revision == Some(DRIVER_NATIVE_REVISION)
+            && is_built_in_revision(native_revision, cfg!(target_os = "windows"))
             && result.get("embedded").and_then(Value::as_bool) == Some(true)
             && reported_pid.is_some()
             && (expected_pid.is_none() || expected_pid == reported_pid);
@@ -837,6 +868,14 @@ impl CuaDriverHost {
         let Some(pid) = self.current_driver_pid() else {
             return Ok(());
         };
+        if self.ends_to_stop() {
+            // Without an action under way there is nothing to stop.
+            let acting = self.control.lock().is_ok_and(|ctrl| ctrl.unanswered_input);
+            if acting {
+                self.end_driver_with_its_input().await;
+            }
+            return Ok(());
+        }
         let request = json!({ "method": "interrupt_input", "args": { "expected_pid": pid } });
         if let Ok(reply) = self
             .send_driver_request(&request, false, DRIVER_CANCEL_TIMEOUT)
@@ -872,6 +911,10 @@ impl CuaDriverHost {
     /// A driver that may still hold input is never killed and replaced: the held
     /// key would outlive it.
     async fn retire_driver_after_release(&self, pid: u32) -> Result<(), String> {
+        if self.ends_to_stop() {
+            self.end_driver_with_its_input().await;
+            return Ok(());
+        }
         let request = json!({ "method": "cancel_input", "args": { "expected_pid": pid } });
         let problem = match self
             .send_driver_request(&request, false, DRIVER_CANCEL_TIMEOUT)
@@ -895,6 +938,33 @@ impl CuaDriverHost {
             ctrl.admission_closed_reason = Some(problem.clone());
         }
         Err(problem)
+    }
+
+    /// Whether the running driver cannot stop an action itself, as the published one cannot.
+    fn ends_to_stop(&self) -> bool {
+        self.control
+            .lock()
+            .is_ok_and(|ctrl| ctrl.metadata.handshaken && ctrl.metadata.native_revision.is_none())
+    }
+
+    /// Ends the driver in the middle of its action. What it may hold down outlives it, so the
+    /// host lets go of that itself; the next call starts a new driver.
+    async fn end_driver_with_its_input(&self) {
+        let child = self
+            .driver_child
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(DRIVER_CANCEL_TIMEOUT, child.wait()).await;
+        }
+        #[cfg(target_os = "windows")]
+        windows_input::release_held();
+        if let Ok(mut ctrl) = self.control.lock() {
+            ctrl.metadata = DriverMetadataState::default();
+            ctrl.unanswered_input = false;
+        }
     }
 
     fn retire_driver_child(&self) {
@@ -1038,7 +1108,9 @@ impl CuaDriverHost {
                                 Ok(n) => n,
                                 Err(_) => break,
                             };
-                            if n == 0 || (buf.len() > MAX_CUA_SOCKET_LINE_BYTES && !buf.ends_with(b"\n")) {
+                            if n == 0
+                                || (buf.len() > MAX_CUA_SOCKET_LINE_BYTES && !buf.ends_with(b"\n"))
+                            {
                                 break;
                             }
                             let Ok(line) = String::from_utf8(buf) else {
@@ -1047,8 +1119,12 @@ impl CuaDriverHost {
                             if line.trim().is_empty() {
                                 continue;
                             }
-                            let response = host_conn.handle_socket_json_line(&cap_conn, &line).await;
-                            if write_half.write_all(format!("{response}\n").as_bytes()).await.is_err()
+                            let response =
+                                host_conn.handle_socket_json_line(&cap_conn, &line).await;
+                            if write_half
+                                .write_all(format!("{response}\n").as_bytes())
+                                .await
+                                .is_err()
                                 || write_half.flush().await.is_err()
                             {
                                 break;
@@ -1097,7 +1173,9 @@ impl CuaDriverHost {
                                 Ok(n) => n,
                                 Err(_) => break,
                             };
-                            if n == 0 || (buf.len() > MAX_CUA_SOCKET_LINE_BYTES && !buf.ends_with(b"\n")) {
+                            if n == 0
+                                || (buf.len() > MAX_CUA_SOCKET_LINE_BYTES && !buf.ends_with(b"\n"))
+                            {
                                 break;
                             }
                             let Ok(line) = String::from_utf8(buf) else {
@@ -1106,8 +1184,12 @@ impl CuaDriverHost {
                             if line.trim().is_empty() {
                                 continue;
                             }
-                            let response = host_conn.handle_socket_json_line(&cap_conn, &line).await;
-                            if write_half.write_all(format!("{response}\n").as_bytes()).await.is_err()
+                            let response =
+                                host_conn.handle_socket_json_line(&cap_conn, &line).await;
+                            if write_half
+                                .write_all(format!("{response}\n").as_bytes())
+                                .await
+                                .is_err()
                                 || write_half.flush().await.is_err()
                             {
                                 break;
@@ -1151,7 +1233,8 @@ fn extract_jpeg_from_driver_result(result: &Value) -> Option<Vec<u8>> {
         for item in content {
             if item.get("type").and_then(Value::as_str) == Some("image") {
                 let mime = item.get("mimeType").and_then(Value::as_str).unwrap_or("");
-                if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg") {
+                if mime.eq_ignore_ascii_case("image/jpeg") || mime.eq_ignore_ascii_case("image/jpg")
+                {
                     if let Some(data) = item.get("data").and_then(Value::as_str) {
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
                             if !bytes.is_empty() {
@@ -1190,7 +1273,10 @@ mod tests {
                 found.map(|(_, value)| value.into())
             })
         };
-        assert!(wants(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]));
+        assert!(wants(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0")
+        ]));
         assert!(!wants(&[("DISPLAY", ":0")]));
         assert!(!wants(&[("WAYLAND_DISPLAY", "")]));
         assert!(!wants(&[
@@ -1520,6 +1606,7 @@ mod tests {
         let host = driver.host();
         host.test_stop_key.store(false, Ordering::SeqCst);
         std::env::remove_var("XDG_SESSION_TYPE");
+        std::env::remove_var("WAYLAND_DISPLAY");
         let refused = ask(&host, call("browser_click", json!({}))).await;
         assert_eq!(code(&refused), Some("input_monitor_unavailable"));
         assert!(driver.calls("browser_click").is_empty());
@@ -1651,6 +1738,509 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
+    /// Presses and fills the controls of real GTK and Qt apps through the whole host.
+    /// `scripts/test-linux-access.sh` runs it in a desktop session of its own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs a desktop session; run scripts/test-linux-access.sh"]
+    async fn live_accessibility_acts_on_real_apps() {
+        struct App(i32, PathBuf);
+        impl Drop for App {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+        impl App {
+            fn log(&self) -> Vec<String> {
+                let text = std::fs::read_to_string(&self.1).unwrap_or_default();
+                text.lines().map(ToString::to_string).collect()
+            }
+        }
+
+        let state = PathBuf::from("/tmp").join(format!(
+            "sc-access-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&state).unwrap();
+        let probe = state.join("probe.py");
+        std::fs::write(&probe, include_str!("cua_host/linux_access_probe.py")).unwrap();
+        // The host never acts on a child of the app, which this test stands for. A shell that
+        // ends at once hands the probe over to the system.
+        let start = |toolkit: &str| {
+            let log = state.join(toolkit);
+            let output = std::process::Command::new("sh")
+                .args(["-c", "python3 \"$@\" >/dev/null 2>&1 & echo $!", "sh"])
+                .arg(&probe)
+                .arg(toolkit)
+                .arg(&log)
+                .output()
+                .unwrap();
+            let pid = String::from_utf8(output.stdout).unwrap();
+            App(pid.trim().parse().unwrap(), log)
+        };
+        let mut paths = SaintPaths::resolve();
+        paths.state_dir = state.clone();
+        paths.agent_cursor_preference_path = state.join("cursor.json");
+        let host = Arc::new(CuaDriverHost::new(paths));
+        for toolkit in ["gtk", "qt"] {
+            let app = start(toolkit);
+            let title = format!("Saint probe {toolkit}");
+            let window = {
+                let mut found = None;
+                for _ in 0..50 {
+                    let list = ask(&host, call("list_windows", json!({}))).await;
+                    let rows = list["result"]["structuredContent"]["windows"].clone();
+                    found = rows.as_array().and_then(|rows| {
+                        // The desktop's own hidden surfaces are not windows.
+                        assert!(rows.iter().all(|row| row["app_name"] != "kwin"), "{rows:?}");
+                        rows.iter()
+                            .find(|row| row["title"] == json!(title))
+                            .cloned()
+                    });
+                    if found.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                found.expect("the probe shows a window")
+            };
+            let target = json!({ "pid": window["pid"], "window_id": window["window_id"] });
+            let with = |more: Value| {
+                let mut args = target.clone();
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(more.as_object().unwrap().clone());
+                args
+            };
+            let read = || async {
+                let args = with(json!({
+                    "include_screenshot": false, "include_accessibility_tree": true,
+                }));
+                let reply = ask(&host, call("get_window_state", args)).await;
+                reply["result"]["structuredContent"]["elements"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{reply}"))
+                    .clone()
+            };
+            let find = |elements: &[Value], label: &str| {
+                let found = elements.iter().find(|e| e["label"] == json!(label));
+                found
+                    .unwrap_or_else(|| panic!("{label} in {elements:?}"))
+                    .clone()
+            };
+            let press =
+                |element: &Value| ask(&host, call("click", with(json!({ "ref": element["ref"] }))));
+            let fill = |element: &Value, value: &str| {
+                let args = with(json!({ "ref": element["ref"], "value": value }));
+                ask(&host, call("set_value", args))
+            };
+            let effect = |reply: &Value| reply["result"]["structuredContent"]["effect"].clone();
+
+            let elements = read().await;
+            eprintln!("{toolkit}: {}", json!(elements));
+            assert!(!json!(elements).to_string().contains("hunter2"));
+
+            let filled = fill(&find(&elements, "Title"), "Xin chào ✓").await;
+            assert_eq!(effect(&filled), "verified", "{filled}");
+            assert_eq!(find(&read().await, "Title")["value"], "Xin chào ✓");
+
+            let remember = find(&elements, "Remember");
+            assert_eq!(remember["selected"], false);
+            let pressed = press(&remember).await;
+            assert_eq!(effect(&pressed), "verified", "{pressed}");
+            assert_eq!(find(&read().await, "Remember")["selected"], true);
+
+            let save = find(&elements, "Save");
+            assert_eq!(effect(&press(&save).await), "dispatched-unknown");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // The same button now deletes. The old reference must not press it.
+            assert_eq!(code(&press(&save).await), Some("stale_ref"));
+
+            // The driver's own check looks at the same window.
+            let expect = with(json!({ "expect": [{ "element": {
+                "selector": { "label_contains": "Remember" }, "exists": true, "selected": true,
+            } }] }));
+            let checked = ask(&host, call("verify_state", expect)).await;
+            let checked = &checked["result"]["structuredContent"];
+            assert_eq!(checked["status"], "satisfied", "{checked}");
+
+            let password = find(&elements, "Password");
+            assert_eq!(password.get("ref"), None, "{password}");
+            let guessed = with(json!({ "ref": "0000000000000000", "value": "x" }));
+            let guessed = ask(&host, call("set_value", guessed)).await;
+            assert_eq!(code(&guessed), Some("stale_ref"));
+
+            if toolkit == "gtk" {
+                assert_eq!(find(&elements, "Locked").get("ref"), None);
+                assert!(elements.iter().all(|e| e["label"] != "Hidden"));
+                let volume = fill(&find(&elements, "Volume"), "40").await;
+                assert_eq!(effect(&volume), "verified", "{volume}");
+                press(&find(&elements, "Ask")).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                // The dialog has to be answered first.
+                assert_eq!(code(&press(&remember).await), Some("blocked_by_dialog"));
+                let list = ask(&host, call("list_windows", json!({}))).await;
+                let rows = &list["result"]["structuredContent"]["windows"];
+                let rows = rows.as_array().unwrap();
+                let same = rows
+                    .iter()
+                    .find(|row| row["window_id"] == window["window_id"]);
+                assert_eq!(same.unwrap()["title"], json!(title), "{rows:?}");
+
+                let dialog = rows.iter().find(|row| row["title"] == "Question").unwrap();
+                let in_dialog = |more: Value| {
+                    let mut args = more;
+                    args["pid"] = dialog["pid"].clone();
+                    args["window_id"] = dialog["window_id"].clone();
+                    args
+                };
+                let args = in_dialog(json!({ "include_screenshot": false }));
+                let shown = ask(&host, call("get_window_state", args)).await;
+                let shown = &shown["result"]["structuredContent"]["elements"];
+                let yes = find(shown.as_array().unwrap(), "Yes");
+                ask(
+                    &host,
+                    call("click", in_dialog(json!({ "ref": yes["ref"] }))),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(effect(&press(&remember).await), "verified");
+                assert_eq!(effect(&press(&remember).await), "verified");
+
+                // An app that waits inside its own click handler answers nobody.
+                press(&find(&elements, "Ask and wait")).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let silent = press(&remember).await;
+                assert_eq!(code(&silent), Some("app_not_answering"), "{silent}");
+            } else {
+                // A menu and a list show their entries once they are open.
+                let mut open = Vec::new();
+                for (closed, entry) in [("File", "Export"), ("Red", "Blue")] {
+                    assert!(elements.iter().all(|e| e["label"] != json!(entry)));
+                    press(&find(&elements, closed)).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    open.push(press(&find(&read().await, entry)).await);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                assert!(app.log().contains(&"export".to_string()), "{open:?}");
+                // Qt highlights the entry without choosing it, and that is what is said.
+                assert!(!app.log().contains(&"colour Blue".to_string()));
+                assert_eq!(effect(&open[1]), "dispatched-unknown", "{open:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let log = app.log();
+            eprintln!("{toolkit} log: {log:?}");
+            assert_eq!(log.iter().filter(|line| *line == "save").count(), 1);
+            assert!(log.contains(&"title Xin chào ✓".to_string()));
+            assert!(log.contains(&"remember True".to_string()));
+            assert!(!log.iter().any(|line| line == "password"));
+
+            // A stopped turn does nothing more.
+            let task = json!({ "threadId": "t1", "turnId": "u1" });
+            if toolkit == "qt" {
+                ask(&host, json!({ "method": "stop", "task": task })).await;
+                let refused = press(&find(&elements, "Remember")).await;
+                assert_eq!(refused["effect"], "not-dispatched", "{refused}");
+                assert_eq!(app.log(), log);
+            }
+        }
+        host.kill_sync();
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Opens an app from the menu and uses the real pointer and keyboard on it, through the
+    /// portal under Wayland and through XTEST on X11.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs a desktop session of its own; run scripts/test-linux-access.sh"]
+    async fn live_real_input_reaches_an_app_and_stops() {
+        let state = PathBuf::from("/tmp").join(format!(
+            "sc-input-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&state).unwrap();
+        let (probe, log) = (state.join("probe.py"), state.join("log"));
+        std::fs::write(&probe, include_str!("cua_host/linux_access_probe.py")).unwrap();
+        let menu = PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/applications");
+        std::fs::create_dir_all(&menu).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Saint Probe\nExec=python3 {} screen {}\n",
+            probe.display(),
+            log.display()
+        );
+        std::fs::write(menu.join("org.example.SaintProbe.desktop"), entry).unwrap();
+        let lines = || {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            text.lines().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        // What the app wrote since the last look.
+        let seen = std::cell::Cell::new(0);
+        let news = || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let all = lines();
+            all[seen.replace(all.len())..].to_vec()
+        };
+
+        let mut paths = SaintPaths::resolve();
+        paths.state_dir = state.clone();
+        paths.agent_cursor_preference_path = state.join("cursor.json");
+        let host = Arc::new(CuaDriverHost::new(paths));
+        let opened = ask(&host, call("launch_app", json!({ "app": "saint probe" }))).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let mut window = Value::Null;
+        for _ in 0..60 {
+            let list = ask(&host, call("list_windows", json!({}))).await;
+            let rows = &list["result"]["structuredContent"]["windows"];
+            let rows = rows.as_array().cloned().unwrap_or_default();
+            if let Some(row) = rows.iter().find(|r| r["title"] == "Saint probe screen") {
+                window = row.clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!window.is_null(), "the opened app shows a window");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let real = |name: &str, args: Value| {
+            let mut request = call(name, args);
+            request["args"]["scope"] = json!("desktop");
+            request["deliveryMode"] = json!("foreground");
+            ask(&host, request)
+        };
+        let at_window = |more: Value| {
+            let mut args = more;
+            args["pid"] = window["pid"].clone();
+            args["window_id"] = window["window_id"].clone();
+            args
+        };
+        let look_host = &host;
+        let look = |turn: &'static str| async move {
+            let mut request = call("get_desktop_state", json!({}));
+            request["task"]["turnId"] = json!(turn);
+            request["modelObservation"] = json!(true);
+            let mut reply = ask(look_host, request).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+            reply["result"]["structuredContent"].take()
+        };
+        let blind = real("click", json!({ "x": 5, "y": 5 })).await;
+        assert_eq!(code(&blind), Some("screen_not_seen"), "{blind}");
+        let picture = look("u1").await;
+        eprintln!("picture: {picture}");
+        news().await;
+
+        let clicked = real("click", json!({ "x": 700, "y": 500 })).await;
+        eprintln!("clicked: {clicked}");
+        assert_ne!(clicked["result"]["isError"], true, "{clicked}");
+        assert_eq!(news().await, ["press left 700 500", "release left 700 500"]);
+        real("click", json!({ "x": 30, "y": 700, "button": "right" })).await;
+        assert_eq!(news().await, ["press right 30 700", "release right 30 700"]);
+        real("click", json!({ "x": 900, "y": 600, "count": 2 })).await;
+        assert!(news().await.contains(&"double left 900 600".to_string()));
+        let drag = json!({ "from_x": 600, "from_y": 300, "to_x": 800, "to_y": 450 });
+        real("drag", drag).await;
+        assert_eq!(news().await, ["press left 600 300", "release left 800 450"]);
+        let down = json!({ "x": 700, "y": 500, "direction": "down", "amount": 3 });
+        real("scroll", down).await;
+        let wheel = news().await;
+        let turned = |line: &String| line.rsplit(' ').next().unwrap().parse::<i32>().unwrap();
+        assert_eq!(wheel.iter().map(turned).sum::<i32>(), -360, "{wheel:?}");
+
+        real("click", json!({ "x": 200, "y": 60 })).await;
+        let text = "Hello, World! {[~@#\"'\\|]}";
+        let typed = real("type_text", at_window(json!({ "text": text }))).await;
+        assert_eq!(typed["ok"], true, "{typed}");
+        assert_eq!(news().await.last().unwrap(), &format!("title {text}"));
+        let all = at_window(json!({ "key": "a", "modifiers": ["ctrl"] }));
+        real("press_key", all).await;
+        real("type_text", at_window(json!({ "text": "x" }))).await;
+        assert_eq!(news().await.last().unwrap(), "title x");
+        let accent = real("type_text", at_window(json!({ "text": "ạ" }))).await;
+        assert_eq!(code(&accent), Some("character_not_on_keyboard"));
+
+        real("click", json!({ "x": 200, "y": 120 })).await;
+        let guessed = real("type_text", at_window(json!({ "text": "secret" }))).await;
+        assert_eq!(code(&guessed), Some("protected_field"), "{guessed}");
+        assert!(news().await.is_empty());
+
+        // Qt chooses an entry by the keyboard, which accessibility alone does not do.
+        real("click", json!({ "x": 200, "y": 180 })).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for key in ["ArrowDown", "Enter"] {
+            let pressed = real("press_key", at_window(json!({ "key": key }))).await;
+            assert_eq!(pressed["ok"], true, "{pressed}");
+        }
+        assert_eq!(news().await, ["colour Blue"]);
+
+        // The chat's Stop ends a text half way.
+        real("click", json!({ "x": 200, "y": 60 })).await;
+        let long = "a".repeat(400);
+        let (stopped, _) = tokio::join!(
+            real("type_text", at_window(json!({ "text": long }))),
+            async {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                let task = json!({ "threadId": "t1", "turnId": "u1" });
+                ask(&host, json!({ "method": "stop", "task": task })).await;
+            }
+        );
+        assert_eq!(stopped["effect"], "dispatched-unknown", "{stopped}");
+        let typed = news().await.len();
+        assert!((1..400).contains(&typed), "{typed}");
+
+        // So does the person's own stop key, which the desktop hears here.
+        let next = |name: &str, args: Value| {
+            let mut request = call(name, args);
+            request["args"]["scope"] = json!("desktop");
+            request["deliveryMode"] = json!("foreground");
+            request["task"]["turnId"] = json!("u2");
+            ask(&host, request)
+        };
+        look("u2").await;
+        let ready = next("click", json!({ "x": 200, "y": 60 })).await;
+        assert_eq!(ready["ok"], true, "{ready}");
+        let before = *host.epoch.borrow();
+        let keys = if linux_input::is_wayland() {
+            json!({ "key": "Escape", "modifiers": ["ctrl", "alt"] })
+        } else {
+            json!({ "key": "Escape" })
+        };
+        let plan = linux_input::Plan::new("press_key", keys.as_object().unwrap(), None);
+        let plan = plan.ok().unwrap();
+        let epoch = host.epoch.subscribe();
+        let _ = host.real_input.run(plan, None, epoch, before).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(*host.epoch.borrow() > before, "the stop key reached Saint");
+        let after = next("type_text", at_window(json!({ "text": "b" }))).await;
+        assert_eq!(code(&after), Some("computer_input_paused"), "{after}");
+
+        let pid = i32::try_from(window["pid"].as_i64().unwrap()).unwrap();
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        host.real_input.close().await;
+        host.kill_sync();
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// The driver as its makers publish it types into Notepad without the focus.
+    /// `.github/workflows/cua-native-check.yml` runs it.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "needs the published driver and a desktop"]
+    async fn live_windows_driver_types_in_the_background() {
+        let state = std::env::temp_dir().join(format!("sc-win-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&state).unwrap();
+        let mut paths = SaintPaths::resolve();
+        paths.state_dir = state.clone();
+        paths.agent_cursor_preference_path = state.join("cursor.json");
+        let host = Arc::new(CuaDriverHost::new(paths));
+        let opened = ask(&host, call("launch_app", json!({ "name": "notepad" }))).await;
+        assert_eq!(opened["ok"], true, "{opened}");
+        let mut window = Value::Null;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let list = ask(&host, call("list_windows", json!({}))).await;
+            let rows = list["result"]["structuredContent"]["windows"]
+                .as_array()
+                .cloned();
+            let is_notepad = |row: &Value| {
+                let title = row["title"].as_str().unwrap_or_default();
+                title.ends_with("Notepad")
+            };
+            if let Some(row) = rows.unwrap_or_default().into_iter().find(is_notepad) {
+                window = row;
+                break;
+            }
+        }
+        assert!(!window.is_null(), "Notepad shows a window");
+        let target = json!({ "pid": window["pid"], "window_id": window["window_id"] });
+        let read = || async {
+            let reply = ask(&host, call("get_window_state", target.clone())).await;
+            let rows = reply["result"]["structuredContent"]["elements"]
+                .as_array()
+                .cloned();
+            let mut rows = rows.unwrap_or_else(|| panic!("{reply}")).into_iter();
+            let is_text = |row: &Value| matches!(row["role"].as_str(), Some("Edit" | "Document"));
+            rows.find(is_text).expect("Notepad has a text field")
+        };
+        let field = read().await;
+        eprintln!("field: {field}");
+        let mut words = target.clone();
+        words["element_token"] = field["element_token"].clone();
+        words["text"] = json!("hello from Saint");
+        words["delivery_mode"] = json!("background");
+        let typed = ask(&host, call("type_text", words.clone())).await;
+        eprintln!("typed: {typed}");
+        assert_eq!(typed["ok"], true, "{typed}");
+        assert_ne!(typed["result"]["isError"], true, "{typed}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = read().await.to_string();
+        assert!(after.contains("hello from Saint"), "{after}");
+
+        // What Escape does: the next action waits for a fresh look.
+        host.emergency_stop();
+        let refused = ask(&host, call("type_text", words)).await;
+        assert_eq!(code(&refused), Some("computer_input_paused"), "{refused}");
+        let pid = window["pid"].to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid])
+            .status();
+        host.kill_sync();
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A Chromium browser shows its page to accessibility only when it was started that way.
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs Google Chrome and a session of its own; run scripts/test-linux-access.sh"]
+    async fn live_chrome_opened_from_the_menu_shows_its_controls() {
+        let state = PathBuf::from("/tmp").join(format!(
+            "sc-chrome-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&state).unwrap();
+        let mut paths = SaintPaths::resolve();
+        paths.state_dir = state.clone();
+        paths.agent_cursor_preference_path = state.join("cursor.json");
+        let host = Arc::new(CuaDriverHost::new(paths));
+        let opened = ask(&host, call("launch_app", json!({ "app": "Google Chrome" }))).await;
+        assert_ne!(opened["result"]["isError"], true, "{opened}");
+        let (mut pid, mut controls) = (0, Vec::new());
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let list = ask(&host, call("list_windows", json!({}))).await;
+            let rows = &list["result"]["structuredContent"]["windows"];
+            eprintln!("{rows}");
+            let is_chrome = |row: &&Value| {
+                let name = row["app_name"].as_str().unwrap_or_default();
+                name.to_lowercase().contains("chrome")
+            };
+            let mut rows = rows.as_array().into_iter().flatten();
+            let Some(window) = rows.find(is_chrome) else {
+                continue;
+            };
+            pid = i32::try_from(window["pid"].as_i64().unwrap()).unwrap();
+            let read = json!({
+                "pid": window["pid"], "window_id": window["window_id"], "include_screenshot": false,
+            });
+            let read = ask(&host, call("get_window_state", read)).await;
+            let rows = read["result"]["structuredContent"]["elements"]
+                .as_array()
+                .cloned();
+            controls = rows.unwrap_or_default();
+            controls.retain(|row| row["ref"].is_string());
+            if !controls.is_empty() {
+                break;
+            }
+        }
+        eprintln!("{} controls: {}", controls.len(), json!(controls));
+        if pid > 0 {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        host.kill_sync();
+        let _ = std::fs::remove_dir_all(&state);
+        assert!(!controls.is_empty());
+    }
+
     #[tokio::test]
     async fn streams_binary_preview_frames_over_tauri_channel_and_clears_on_unsubscribe() {
         let host = Arc::new(CuaDriverHost::new(SaintPaths::resolve()));
@@ -1678,7 +2268,10 @@ mod tests {
         assert_eq!(frames.len(), 2);
 
         let first = &frames[0];
-        assert_eq!(first.len(), COMPUTER_PREVIEW_BINARY_HEADER_BYTES + jpeg_a.len());
+        assert_eq!(
+            first.len(),
+            COMPUTER_PREVIEW_BINARY_HEADER_BYTES + jpeg_a.len()
+        );
         assert_eq!(
             u64::from_le_bytes(first[0..8].try_into().unwrap()),
             0x0000_0001_0000_002A

@@ -7,6 +7,11 @@ on:
       - "apps/desktop-rust/patches/cua-driver/**"
       - "packages/shared/src/cuaDriver*"
       - "packages/shared/src/cuaActionDiagnostics*"
+      - "apps/desktop-rust/native/appsnap/**"
+      - "apps/desktop-rust/src/cua_host.rs"
+      - "apps/desktop-rust/src/cua_host/**"
+      - "crates/saint-server/src/agent_gateway/computer_*"
+
   push:
     branches: ["codex/cua-verify-*"]
   workflow_dispatch:
@@ -83,3 +88,57 @@ jobs:
 
       - name: Run native Rust server workspace regressions
         run: cargo test --workspace
+
+  desktop:
+    name: Computer host on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CUA_DRIVER_RS_TELEMETRY_ENABLED: "0"
+      # No server is packaged here.
+      TAURI_CONFIG: '{"bundle":{"externalBin":[],"resources":[]}}'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-workspace
+        with:
+          scope: runtime
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop-rust -> target"
+
+      - name: Test the Computer host
+        shell: bash
+        run: |
+          mkdir -p apps/web/dist
+          cargo test --manifest-path apps/desktop-rust/Cargo.toml --lib -- cua_host
+
+      - name: Test the Computer tools of the server
+        shell: bash
+        run: cargo test -p saint-server --lib -- computer
+
+      # The published driver types into a real app in the background.
+      - name: Work in Notepad with the published driver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node apps/desktop-rust/scripts/provision-cua-driver.mjs --platform win32 --arch x64 --destination apps/desktop-rust/resources/cua-driver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path apps/desktop-rust/Cargo.toml --lib -- live_windows --ignored --nocapture
+          exit $LASTEXITCODE
+
+      # Whether the key is heard depends on a permission that only a person can give, so this
+      # checks that the helper builds, starts and answers in the words the host understands.
+      - name: Build the stop key helper and ask it
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/desktop-rust/scripts/build-appsnap-helper.mjs --release
+          answer=$( (echo arm; sleep 3) | apps/desktop-rust/resources/appsnap/saint-appsnap-helper --escape-monitor || true)
+          echo "$answer"
+          echo "$answer" | jq -se 'any(.[]; .type == "ready" or (.type == "error" and (.code | type == "string")))'

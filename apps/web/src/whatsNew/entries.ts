@@ -22,6 +22,42 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.1.1",
+    date: "Dec 28",
+    features: [
+      {
+        id: "send-while-working",
+        title: "Send While the Agent Works",
+        description:
+          "Your message goes straight into the chat and the agent reads it at its next pause, images included. Press Send now to have it read right away, or choose Queue in Settings → Chat behavior.",
+      },
+      {
+        id: "computer-input",
+        title: "Computer Clicks and Types",
+        description:
+          "Computer opens apps, clicks, types, scrolls and drags on Linux, Windows and macOS. It asks in every turn before it uses your own mouse and keyboard.",
+      },
+      {
+        id: "usage-from-provider-apps",
+        title: "Usage From Your Own Apps",
+        description:
+          "Claude and Antigravity limits now come from their own command-line apps. Turn off Check Claude usage in Settings → Usage and Saint never asks for Claude's limits.",
+      },
+      {
+        id: "flow-approvals",
+        title: "See Which Flow Step Needs You",
+        description:
+          "A flow step whose agent waits for a tool approval says Needs approval, with a button that opens its chat.",
+      },
+      {
+        id: "messages-keep-attachments",
+        title: "Messages Keep Their Attachments",
+        description:
+          "Editing a message keeps its files, and a message lost with the connection comes back in the composer with them.",
+      },
+    ],
+  },
+  {
     version: "2.1.0",
     date: "Dec 27",
     features: [

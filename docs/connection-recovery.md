@@ -25,6 +25,13 @@ Disposal cancels both waits. These budgets do not remove ordinary RPC deadlines 
 automatically retry mutations. Reconnect restores each thread from its last
 successfully applied `afterSequence`, rather than replaying its original input.
 
+## A message that did not arrive
+
+A sent message stays in the saved draft until the server has it. When the
+connection or the app ends before that, the message and its attachments come back
+in the composer, in front of anything typed since. It is never sent again by
+itself: the server may have received it, so the user decides.
+
 ## Bounded stream overflow
 
 `ORCHESTRATION_STREAM_OVERFLOW_CODE` is exported by `@saint/contracts`. The server

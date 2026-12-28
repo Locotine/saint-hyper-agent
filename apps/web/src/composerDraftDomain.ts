@@ -6,6 +6,7 @@ import type { ComposerComputerControlMode } from "./computerControlMode";
 // Exports: Internal domain primitives plus public facade types.
 
 import {
+  type MessageId,
   type ModelSelection,
   type OrchestrationLatestTurn,
   type OrchestrationThreadPullRequest,
@@ -45,6 +46,7 @@ import {
 import {
   INLINE_TERMINAL_CONTEXT_PLACEHOLDER,
   type TerminalContextDraft,
+  ensureInlineTerminalContextPlaceholders,
   normalizeTerminalContextText,
 } from "./lib/terminalContext";
 import {
@@ -125,6 +127,12 @@ export interface ComposerPromptHistorySavedDraft {
   mentions: ProviderMentionReference[];
 }
 
+/** A message taken out of the composer whose arrival at the server is not confirmed yet. */
+export interface UnsentComposerMessage {
+  messageId: MessageId;
+  content: ComposerPromptHistorySavedDraft;
+}
+
 export type ComposerAssistantSelectionAttachment = ChatAssistantSelectionAttachment;
 
 export type ModelSelectionByProviderInstance = Partial<Record<ProviderInstanceId, ModelSelection>>;
@@ -193,6 +201,9 @@ export interface ComposerThreadDraftState {
   // entry. Restored (and cleared) when a browse is interrupted by a thread
   // switch or reload.
   promptHistorySavedDraft: ComposerPromptHistorySavedDraft | null;
+  // Kept until the server has the message, so a failed send or a reload while it is
+  // on its way gives the text back (see lib/unsentMessageRecovery.ts).
+  unsentMessage?: UnsentComposerMessage | null;
   images: ComposerImageAttachment[];
   files: ComposerFileAttachment[];
   nonPersistedImageIds: string[];
@@ -467,8 +478,16 @@ export interface ComposerDraftStoreState {
   ) => void;
   clearComposerContent: (
     threadId: ScopedThreadId,
-    options?: { readonly preservePreviewUrls?: boolean },
+    options?: {
+      readonly preservePreviewUrls?: boolean;
+      /** Keep the cleared content under this message until it is known to have arrived. */
+      readonly keepUnsent?: { readonly messageId: MessageId; readonly prompt: string };
+    },
   ) => void;
+  /** The server has the message: drop the copy kept for it. */
+  forgetUnsentMessage: (threadId: ScopedThreadId, messageId: MessageId) => void;
+  /** The message never arrived: put it back in front of anything typed since. */
+  restoreUnsentMessage: (threadId: ScopedThreadId, messageId: MessageId) => boolean;
 }
 
 export function projectDraftThreadMappingKey(
@@ -918,11 +937,86 @@ function clonePromptHistorySavedDraft(
   };
 }
 
+/** The composer fields of a draft, without its queue, model or mode choices. */
+export function captureComposerContent(
+  draft: ComposerPromptHistorySavedDraft,
+  prompt: string,
+): ComposerPromptHistorySavedDraft {
+  return {
+    prompt,
+    images: draft.images,
+    files: draft.files,
+    nonPersistedImageIds: draft.nonPersistedImageIds,
+    persistedAttachments: draft.persistedAttachments,
+    assistantSelections: draft.assistantSelections,
+    browserAnnotations: draft.browserAnnotations,
+    terminalContexts: draft.terminalContexts,
+    fileComments: draft.fileComments,
+    pastedTexts: draft.pastedTexts,
+    pullRequestContexts: draft.pullRequestContexts,
+    skills: draft.skills,
+    mentions: draft.mentions,
+  };
+}
+
+/**
+ * Puts `earlier` in front of `later` without dropping either. The attachment limit is not
+ * applied here: sending checks it, and cutting files silently would lose them.
+ */
+export function mergeComposerContent(
+  threadId: ScopedThreadId,
+  earlier: ComposerPromptHistorySavedDraft,
+  later: ComposerPromptHistorySavedDraft,
+): ComposerPromptHistorySavedDraft {
+  const terminalContexts = normalizeTerminalContextsForThread(threadId, [
+    ...earlier.terminalContexts,
+    ...later.terminalContexts,
+  ]);
+  const laterImageIds = new Set(later.images.map((image) => image.id));
+  const laterAttachmentIds = new Set(later.persistedAttachments.map((entry) => entry.id));
+  const prompt = [earlier.prompt, later.prompt].filter((text) => text.length > 0).join("\n\n");
+  return {
+    prompt: ensureInlineTerminalContextPlaceholders(prompt, terminalContexts.length),
+    images: [
+      ...earlier.images
+        .filter((image) => !laterImageIds.has(image.id))
+        .map(cloneComposerImageAttachment),
+      ...later.images,
+    ],
+    files: [...earlier.files, ...later.files],
+    nonPersistedImageIds: [
+      ...new Set([...earlier.nonPersistedImageIds, ...later.nonPersistedImageIds]),
+    ],
+    persistedAttachments: [
+      ...earlier.persistedAttachments.filter((entry) => !laterAttachmentIds.has(entry.id)),
+      ...later.persistedAttachments,
+    ],
+    assistantSelections: normalizeAssistantSelections([
+      ...earlier.assistantSelections,
+      ...later.assistantSelections,
+    ]),
+    browserAnnotations: normalizeBrowserAnnotations([
+      ...earlier.browserAnnotations,
+      ...later.browserAnnotations,
+    ]),
+    terminalContexts,
+    fileComments: normalizeFileComments([...earlier.fileComments, ...later.fileComments]),
+    pastedTexts: normalizePastedTexts([...earlier.pastedTexts, ...later.pastedTexts]),
+    pullRequestContexts: normalizePullRequestContexts([
+      ...earlier.pullRequestContexts,
+      ...later.pullRequestContexts,
+    ]),
+    skills: [...earlier.skills, ...later.skills],
+    mentions: [...earlier.mentions, ...later.mentions],
+  };
+}
+
 export function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
   return (
     Object.keys(draft.pendingUserInputDrafts ?? {}).length === 0 &&
     draft.prompt.length === 0 &&
     draft.promptHistorySavedDraft === null &&
+    draft.unsentMessage == null &&
     draft.images.length === 0 &&
     draft.files.length === 0 &&
     draft.persistedAttachments.length === 0 &&

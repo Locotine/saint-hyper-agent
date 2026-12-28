@@ -10,7 +10,7 @@ use super::hashline::{
     compute_file_etag, compute_line_hash, format_hash_line, join_file_text, parse_anchor,
     split_file_text, SplitFileText,
 };
-use super::paths::{read_workspace_text_file, write_workspace_file_atomic};
+use super::paths::{lock_workspace_writes, read_workspace_text_file, write_workspace_file_atomic};
 use super::syntax::check_syntax_text;
 use super::{
     FastToolsAnchorWindow, FastToolsError, FastToolsSyntaxResult, FAST_TOOLS_MAX_EDITS_PER_PATCH,
@@ -246,6 +246,7 @@ pub fn execute_patch_lines(
         ));
     }
 
+    let writing = lock_workspace_writes();
     let loaded = read_workspace_text_file(&request.cwd, &request.path)?;
     let current_etag = compute_file_etag(&loaded.bytes);
     let split = split_file_text(&loaded.text);
@@ -419,6 +420,7 @@ pub fn execute_patch_lines(
     let mode = None;
 
     write_workspace_file_atomic(&loaded.file.absolute_path, next_bytes, mode)?;
+    drop(writing);
     let syntax = check_syntax_text(&loaded.file.relative_path, &next_text);
 
     Ok(FastToolsPatchLinesResponse::Applied {

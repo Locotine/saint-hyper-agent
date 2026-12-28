@@ -148,6 +148,7 @@ pub(super) fn answer(state: &Arc<AppState>, thread_id: &str, review: &Value, dec
         "compact" => {
             let compaction = QueuedTurnItem {
                 waits_for_tasks: false,
+                joins_live_turn: false,
                 command_id: None,
                 // Nobody wrote it, so it shows no message.
                 message_id: String::new(),

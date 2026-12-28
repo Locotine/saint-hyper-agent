@@ -2480,9 +2480,11 @@ describe("ChatView transcript geometry (full app)", () => {
     localStorage.clear();
     // These cases were written for the pre-1.2.2 defaults: Codex, and new chats
     // reusing the last model. Settings now pins Claude Opus 5.5 for new chats.
+    // Most follow-up tests are about the queue, which is no longer the default either.
     localStorage.setItem(
       "saint:app-settings:v1",
       JSON.stringify({
+        followUpMode: "queue",
         defaultProvider: "codex",
         defaultModel: LAST_USED_MODEL_VALUE,
         defaultEffort: MODEL_DEFAULT_EFFORT_VALUE,
@@ -9942,45 +9944,77 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
-  it("steers a running turn when Follow-up behavior is set to Steer", async () => {
-    localStorage.setItem("saint:app-settings:v1", JSON.stringify({ followUpBehavior: "steer" }));
+  it("sends into the chat of a running turn and can interrupt it for a waiting message", async () => {
+    localStorage.removeItem("saint:app-settings:v1");
     useComposerDraftStore
       .getState()
-      .setPrompt(scopeLocalThread(THREAD_ID), "steer this running turn");
-
+      .setPrompt(scopeLocalThread(THREAD_ID), "read this at the next pause");
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-running-send" as MessageId,
+      targetText: "running send target",
+      sessionStatus: "running",
+    });
+    const waitingId = MessageId.makeUnsafe("msg-user-waiting");
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-running-steer-setting" as MessageId,
-        targetText: "running steer setting target",
-        sessionStatus: "running",
-      }),
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: waitingId,
+                    role: "user" as const,
+                    text: "sent a moment ago",
+                    turnId: null,
+                    startsNewTurn: true,
+                    waiting: true,
+                    streaming: false,
+                    source: "native" as const,
+                    createdAt: isoAt(900),
+                    updatedAt: isoAt(900),
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
     });
 
     try {
+      const sendNow = await waitForElement(
+        () =>
+          [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+            (button) => button.textContent === "Send now",
+          ) ?? null,
+        "Unable to find Send now.",
+      );
+      expect(document.body.textContent).toContain("Waiting to be read");
+      sendNow.click();
+      await vi.waitFor(() => {
+        const commands = wsRequests.map(readDispatchedCommand);
+        expect(commands).toContainEqual(
+          expect.objectContaining({ type: "thread.message.send-now", messageId: waitingId }),
+        );
+      });
+
       const composerForm = await waitForElement(
         () => document.querySelector<HTMLFormElement>('form[data-chat-composer-form="true"]'),
         "Unable to find composer form.",
       );
       composerForm.requestSubmit();
-
       await vi.waitFor(
         () => {
           const turnStart = wsRequests
             .map(readDispatchedCommand)
-            .find(
-              (command) =>
-                command?.type === "thread.turn.start" &&
-                command.dispatchMode === "steer" &&
-                typeof command.message === "object" &&
-                command.message !== null &&
-                "text" in command.message &&
-                typeof command.message.text === "string" &&
-                command.message.text.includes("steer this running turn"),
-            );
-          expect(turnStart).toBeTruthy();
+            .find((command) => command?.type === "thread.turn.start");
+          expect(turnStart).toMatchObject({ dispatchMode: "queue", intoLiveTurn: true });
           expect(document.querySelector('[data-testid="queued-follow-up-row"]')).toBeNull();
-          expect(document.body.textContent).toContain("Steering conversation");
+          expect(document.body.textContent).toContain("read this at the next pause");
+          expect(document.body.textContent).not.toContain("Steering conversation");
         },
         { timeout: 8_000, interval: 16 },
       );
@@ -13140,6 +13174,58 @@ describe("ChatView transcript geometry (full app)", () => {
     } finally {
       restoreNativeApi();
       await mounted.cleanup();
+    }
+  });
+
+  it("gives a failed message back in front of what was typed while it was sending", async () => {
+    let releaseSend!: () => void;
+    const sendBarrier = new Promise<void>((resolve) => {
+      releaseSend = resolve;
+    });
+    const restoreNativeApi = installDeterministicSendNativeApi({
+      beforeTurnStart: () => sendBarrier,
+      rejectTurnStart: true,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: MessageId.makeUnsafe("msg-before-failed-send"),
+        targetText: "Before the failed send",
+      }),
+    });
+    const draft = () =>
+      useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(THREAD_ID)];
+    const turnStarts = () =>
+      wsRequests
+        .map(readDispatchedCommand)
+        .filter((command) => command?.type === "thread.turn.start");
+    try {
+      await page.getByTestId("composer-editor").fill("Sent while the server was away");
+      const sendButton = await waitForSendButton();
+      await vi.waitFor(() => expect(sendButton.disabled).toBe(false));
+      sendButton.click();
+      await vi.waitFor(() => expect(turnStarts()).toHaveLength(1));
+      // A reload here would still find the message.
+      expect(draft()?.unsentMessage?.content.prompt).toBe("Sent while the server was away");
+
+      await page.getByTestId("composer-editor").fill("Typed meanwhile");
+      releaseSend();
+      await vi.waitFor(() =>
+        expect(draft()?.prompt).toBe("Sent while the server was away\n\nTyped meanwhile"),
+      );
+      await vi.waitFor(() => {
+        const editor = page.getByTestId("composer-editor").element().textContent;
+        expect(editor).toContain("Sent while the server was away");
+        expect(editor).toContain("Typed meanwhile");
+      });
+      const { messageId } = turnStarts()[0]!.message as { messageId: MessageId };
+      expect(document.querySelector(`[data-message-id="${messageId}"]`)).toBeNull();
+      expect(draft()?.unsentMessage).toBeNull();
+      expect(turnStarts()).toHaveLength(1);
+    } finally {
+      releaseSend();
+      await mounted.cleanup();
+      restoreNativeApi();
     }
   });
 

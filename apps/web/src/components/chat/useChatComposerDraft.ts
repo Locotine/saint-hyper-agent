@@ -26,6 +26,8 @@ import {
 import { type PastedTextDraft } from "../../lib/composerPastedText";
 import { type FileCommentDraft } from "../../lib/fileComments";
 import { type PullRequestContextDraft } from "../../lib/pullRequestContext";
+import { recoverUnsentMessage } from "../../lib/unsentMessageRecovery";
+
 import {
   removeInlineTerminalContextPlaceholder,
   type TerminalContextDraft,
@@ -243,6 +245,21 @@ export function useChatComposerDraft({ threadId }: ChatComposerDraftInput) {
       ),
     );
   }, [composerPromptHistorySavedDraft, restoreComposerDraftPromptHistorySavedDraft, threadId]);
+  // A message still marked unsent with no send running was cut off, for example by a reload.
+  const unsentMessageId = composerDraft.unsentMessage?.messageId ?? null;
+  useEffect(() => {
+    const api = chatHost.api();
+    if (unsentMessageId === null || !api) return;
+    const controller = new AbortController();
+    void recoverUnsentMessage({
+      hostId: chatHost.hostId,
+      threadId,
+      messageId: unsentMessageId,
+      api: api.orchestration,
+      signal: controller.signal,
+    });
+    return () => controller.abort();
+  }, [chatHost, threadId, unsentMessageId]);
   const setRestoredQueuedSourceProposedPlan = useCallback(
     (targetThreadId: ThreadId, source: RestoredComposerSourceProposedPlan | null) => {
       restoredQueuedSourceProposedPlanRef.current = source;

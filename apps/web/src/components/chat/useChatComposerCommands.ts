@@ -9,7 +9,7 @@ import {
 import type { Dispatch, RefObject, SetStateAction } from "react";
 import { useCallback } from "react";
 import { formatComposerMentionToken, SKILL_MENTION_PREFIX } from "~/lib/composerMentions";
-import type { AppSettings } from "../../appSettings";
+import type { AppSettings, FollowUpDispatchMode } from "../../appSettings";
 import { resolveFollowUpDispatchMode } from "../../appSettings";
 import { collapseExpandedComposerCursor, detectComposerTrigger } from "../../composer-logic";
 import {
@@ -112,7 +112,7 @@ interface ChatComposerCommandsInput {
   composerMenuOpenRef: RefObject<boolean>;
   onSend: (
     e?: { preventDefault: () => void },
-    requestedDispatchMode?: "queue" | "steer",
+    requestedDispatchMode?: FollowUpDispatchMode,
     queuedTurn?: QueuedComposerChatTurn,
   ) => Promise<boolean>;
   settings: AppSettings;
@@ -482,7 +482,7 @@ export function useChatComposerCommands({
       void onSend(
         undefined,
         resolveFollowUpDispatchMode({
-          behavior: settings.followUpBehavior,
+          behavior: settings.followUpMode,
           hasLiveTurn,
           useOppositeBehavior: event.metaKey || event.ctrlKey,
         }),
@@ -597,7 +597,7 @@ export function useChatComposerCommands({
       void onSend(
         undefined,
         resolveFollowUpDispatchMode({
-          behavior: settings.followUpBehavior,
+          behavior: settings.followUpMode,
           hasLiveTurn,
           useOppositeBehavior: event.metaKey || event.ctrlKey,
         }),

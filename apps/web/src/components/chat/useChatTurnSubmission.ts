@@ -16,7 +16,7 @@ import {
 } from "~/lib/composerMentions";
 import { resolveProviderSendAvailabilityWithRefresh } from "~/lib/providerAvailability";
 import { newMessageId, randomUUID } from "~/lib/utils";
-import { resolveFollowUpDispatchMode } from "../../appSettings";
+import { resolveFollowUpDispatchMode, type FollowUpDispatchMode } from "../../appSettings";
 import { useComposerDraftStore, type QueuedComposerChatTurn } from "../../composerDraftStore";
 import { appendAssistantSelectionsToPrompt } from "../../lib/assistantSelections";
 import { appendBrowserAnnotationsToPrompt } from "../../lib/browserAnnotations";
@@ -167,15 +167,6 @@ export function useChatTurnSubmission({
   composerTerminalContextsRef,
   composerPastedTextsRef,
   composerPullRequestContextsRef,
-  setPrompt,
-  addComposerImagesToDraft,
-  addComposerFilesToDraft,
-  addComposerAssistantSelectionToDraft,
-  addComposerDraftBrowserAnnotations,
-  addComposerFileCommentToDraft,
-  addComposerTerminalContextsToDraft,
-  addComposerPastedTextsToDraft,
-  addComposerPullRequestContextsToDraft,
   selectedComposerSkillsRef,
   selectedComposerMentionsRef,
   updateSelectedComposerSkills,
@@ -239,16 +230,7 @@ export function useChatTurnSubmission({
     failLocalDispatchWorktreeSetup,
     setOptimisticUserMessages,
     promptRef,
-    setPrompt,
     setComposerCursor,
-    addComposerImagesToDraft,
-    addComposerFilesToDraft,
-    addComposerAssistantSelectionToDraft,
-    addComposerDraftBrowserAnnotations,
-    addComposerFileCommentToDraft,
-    addComposerTerminalContextsToDraft,
-    addComposerPastedTextsToDraft,
-    addComposerPullRequestContextsToDraft,
     updateSelectedComposerSkills,
     updateSelectedComposerMentions,
     setComposerTrigger,
@@ -262,17 +244,18 @@ export function useChatTurnSubmission({
   const onSend = useCallback(
     async (
       e?: { preventDefault: () => void },
-      requestedDispatchMode?: "queue" | "steer",
+      requestedDispatchMode?: FollowUpDispatchMode,
       queuedTurn?: QueuedComposerChatTurn,
     ): Promise<boolean> => {
       const isSubagentThread = activeThread?.parentThreadId != null;
-      const dispatchMode = isSubagentThread
+      const followUpMode = isSubagentThread
         ? "steer"
         : (requestedDispatchMode ??
           resolveFollowUpDispatchMode({
-            behavior: settings.followUpBehavior,
+            behavior: settings.followUpMode,
             hasLiveTurn,
           }));
+      const dispatchMode = followUpMode === "steer" ? "steer" : "queue";
       e?.preventDefault();
       const api = chatHost.api();
       const lateSendHandlers = lateComposerSendHandlersRef.current;
@@ -694,7 +677,19 @@ export function useChatTurnSubmission({
       composerImagesForSend = captures.composerImagesForSend;
       if (hasPendingCacheReview()) return false;
 
-      if (hasQueueableLiveTurn && dispatchMode === "queue" && queuedChatTurn === null) {
+      // A provider switch has to wait for the end of the turn.
+      const intoLiveTurn =
+        followUpMode === "send" &&
+        !turnNeedsProviderHandoff({
+          thread: activeThread,
+          modelSelection: selectedModelSelectionForSend,
+        });
+      if (
+        hasQueueableLiveTurn &&
+        dispatchMode === "queue" &&
+        !intoLiveTurn &&
+        queuedChatTurn === null
+      ) {
         clearComposerInput(activeThread.id);
         scheduleComposerFocus();
         const queuedImagesForPersistence = await Promise.all(
@@ -833,8 +828,6 @@ export function useChatTurnSubmission({
       const composerTerminalContextsSnapshot = [...sendableComposerTerminalContexts];
       const composerPastedTextsSnapshot = [...sendableComposerPastedTexts];
       const composerPullRequestContextsSnapshot = [...sendableComposerPullRequestContexts];
-      const composerSkillsSnapshot = [...selectedComposerSkillsForSend];
-      const composerMentionsSnapshot = [...selectedComposerMentionsForSend];
       // Trailing blocks are appended innermost-to-outermost: assistant selections,
       // terminal contexts, file comments, pasted text, pull request contexts, then
       // browser annotations (outermost). The display extractors unwrap them in the
@@ -961,7 +954,10 @@ export function useChatTurnSubmission({
         applyingPromptHistoryNavigationRef.current = false;
         expectedPromptHistoryPromptRef.current = null;
         promptRef.current = "";
-        clearComposerDraftContent(threadIdForSend, { preservePreviewUrls: true });
+        clearComposerDraftContent(threadIdForSend, {
+          preservePreviewUrls: true,
+          keepUnsent: { messageId: messageIdForSend, prompt: promptForSend },
+        });
         if (isLivePlanFollowUpSubmission) {
           setComposerDraftInteractionMode(threadIdForSend, interactionModeForSend);
         }
@@ -1008,21 +1004,12 @@ export function useChatTurnSubmission({
         mentionedSkillsForSend,
         mentionedPluginMentionsForSend,
         dispatchMode,
+        intoLiveTurn,
         sourceProposedPlanForSend,
         shouldResumeSettledLocalThread,
         currentActiveGitBranchForSend,
         queuedChatTurn,
         promptForSend,
-        composerImagesSnapshot,
-        composerFilesSnapshot,
-        composerAssistantSelectionsSnapshot,
-        composerBrowserAnnotationsSnapshot,
-        composerFileCommentsSnapshot,
-        composerTerminalContextsSnapshot,
-        composerPastedTextsSnapshot,
-        composerPullRequestContextsSnapshot,
-        composerSkillsSnapshot,
-        composerMentionsSnapshot,
       });
       // A message the user sends by hand (or steers from the queue) resumes a queue
       // paused by Stop; it goes first and the queue follows once its turn ends.

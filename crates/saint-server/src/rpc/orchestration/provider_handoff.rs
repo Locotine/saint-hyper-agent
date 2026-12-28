@@ -8,6 +8,7 @@ use super::{
     cache_review, emit_domain_event, forget_claude_session, resolve_configured_binary,
     settle_thread_session,
     thread_metadata::{invariant_error, opt_string},
+    warn_unsaved,
 };
 use crate::{
     rpc::server_and_provider::{load_settings, provider_instance_enabled},
@@ -120,6 +121,7 @@ impl Handoff {
         } else {
             let context = self.context(state);
             let characters = context.as_ref().map_or(0, |text| text.chars().count());
+            // For the record only: a turn reads the conversation when it starts (`history`).
             payload["contextText"] = opt_string(&context);
             payload["contextCharacters"] = json!(characters);
             self.leave_source(state);
@@ -131,7 +133,7 @@ impl Handoff {
             )
         };
         if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
-            let _ = db.insert_thread_activity(
+            let saved = db.insert_thread_activity(
                 &id,
                 &self.thread_id,
                 None,
@@ -142,6 +144,7 @@ impl Handoff {
                 None,
                 now,
             );
+            warn_unsaved("provider handoff", saved);
         }
         let activity = json!({
             "id": id, "tone": tone, "kind": kind, "summary": summary, "payload": payload,
@@ -177,7 +180,10 @@ impl Handoff {
     /// continue it without what was said in between.
     fn leave_source(&self, state: &AppState) {
         if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
-            let _ = db.clear_provider_session_runtime(&self.thread_id);
+            warn_unsaved(
+                "end of the source's session",
+                db.clear_provider_session_runtime(&self.thread_id),
+            );
         }
         forget_claude_session(state, &self.thread_id);
         let provider = self.target["provider"].as_str();

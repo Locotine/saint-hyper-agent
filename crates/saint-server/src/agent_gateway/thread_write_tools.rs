@@ -243,27 +243,28 @@ pub(crate) fn thread_workspace_cwd(thread: &Value, project: &Value) -> Option<St
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
     };
-    let worktree = text(&thread["worktreePath"]);
-    let working = text(&thread["workingDirectory"]);
+    let worktree = thread_worktree_cwd(thread);
     let project_cwd = if project["kind"] == "chat" && worktree.is_none() {
         None
     } else {
         text(&project["workspaceRoot"])
     };
-    let worktree_mode = worktree.is_some() || thread["envMode"] == "worktree";
-    if worktree_mode {
-        if let (Some(worktree), Some(working)) = (&worktree, &working) {
-            let escapes = working
-                .replace('\\', "/")
-                .split('/')
-                .any(|part| part == "..");
-            if !escapes && is_within(working, worktree) {
-                return Some(working.clone());
-            }
-        }
+    if worktree.is_some() || thread["envMode"] == "worktree" {
         return worktree;
     }
-    working.or(project_cwd)
+    text(&thread["workingDirectory"]).or(project_cwd)
+}
+
+/// The folder a thread works in when it has its own worktree: the worktree, or the folder inside
+/// it the thread belongs to.
+pub(crate) fn thread_worktree_cwd(thread: &Value) -> Option<String> {
+    let text = |v: &Value| v.as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned);
+    let worktree = text(&thread["worktreePath"])?;
+    let inside = text(&thread["workingDirectory"]).filter(|working| {
+        let mut parts = working.split(['/', '\\']);
+        !parts.any(|part| part == "..") && is_within(working, &worktree)
+    });
+    Some(inside.unwrap_or(worktree))
 }
 
 async fn set_thread_pull_request(

@@ -537,6 +537,8 @@ interface MessagesTimelineProps {
   onEnableComputerControl?: () => void;
   revertTurnCountByUserMessageId: Map<MessageId, number>;
   onRevertUserMessage: (messageId: MessageId) => void;
+  /** Interrupts the running turn so that the agent reads a waiting message right away. */
+  onSendMessageNow?: ((messageId: MessageId) => void) | undefined;
   onUndoTurnFiles?: (turnCounts: readonly number[]) => void;
   onRespondToAsyncUserInput?: (messageId: MessageId, answers: readonly string[]) => Promise<void>;
   onEditUserMessage?: (messageId: MessageId, text: string) => boolean | Promise<boolean>;
@@ -651,6 +653,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onEnableComputerControl,
   revertTurnCountByUserMessageId,
   onRevertUserMessage: onRevertUserMessageProp,
+  onSendMessageNow,
   onUndoTurnFiles: onUndoTurnFilesProp,
   onEditUserMessage: onEditUserMessageProp,
   onRespondToAsyncUserInput,
@@ -2332,6 +2335,20 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                           </MessageActionButton>
                         ) : null}
                       </div>
+                    </div>
+                  )}
+                  {row.message.waiting && (
+                    <div className="flex items-center justify-end gap-1.5 text-ui-sm text-muted-foreground">
+                      <span>Waiting to be read</span>
+                      {onSendMessageNow && (
+                        <Button
+                          variant="ghost"
+                          size="chip"
+                          onClick={() => onSendMessageNow(row.message.id)}
+                        >
+                          Send now
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>

@@ -1,7 +1,8 @@
 // FILE: ProviderUsageSettingsPanel.tsx
 // Purpose: Settings → Usage panel. One card per supported provider account showing live remaining
 // quota/credits with linear progress meters, the provider brand icon, and plan/status pills.
-// Usage is fetched read-only from each CLI's stored credentials by the server.
+// The server reads usage: Claude's and Antigravity's through their own CLI, the others' with the
+// stored credentials of their CLI.
 
 import { DEFAULT_SERVER_SETTINGS_VIEW, type ServerProviderUsageSnapshot } from "@saint/contracts";
 import { deriveProviderInstances } from "@saint/shared/providerInstances";
@@ -211,7 +212,11 @@ export function ProviderUsageSettingsPanel() {
       })
     : (usageQuery.data ?? []);
   const cards = selectVisibleProviderUsageSnapshots(
-    activeSnapshots.filter((snapshot) => !settings.disabledProviders.includes(snapshot.provider)),
+    activeSnapshots.filter(
+      (snapshot) =>
+        !settings.disabledProviders.includes(snapshot.provider) &&
+        (snapshot.provider !== "claudeAgent" || settings.claudeUsageChecksEnabled),
+    ),
   );
 
   const showInitialLoading = usageQuery.isPending && !usageQuery.data;
@@ -345,6 +350,23 @@ export function ProviderUsageSettingsPanel() {
           </Button>
         }
       >
+        {!settings.disabledProviders.includes("claudeAgent") ? (
+          <SettingsCard>
+            <SettingsListRow
+              title="Check Claude usage"
+              description="Ask Claude Code how much of your plan limits is left, at most every 15 minutes per account. When off, Saint never asks, here or on connected hosts, and hubs do not wait for Claude quota."
+              actions={
+                <Switch
+                  checked={settings.claudeUsageChecksEnabled}
+                  onCheckedChange={(next) =>
+                    updateSettings({ claudeUsageChecksEnabled: Boolean(next) })
+                  }
+                  aria-label="Check Claude usage"
+                />
+              }
+            />
+          </SettingsCard>
+        ) : null}
         {showInitialLoading ? (
           <SettingsCard>
             <div className="px-4 py-3.5 text-ui leading-snug text-muted-foreground">
@@ -373,10 +395,11 @@ export function ProviderUsageSettingsPanel() {
         )}
 
         <p className="px-2 text-ui-sm leading-relaxed text-muted-foreground">
-          Usage is read locally from each provider CLI&apos;s stored credentials and fetched
-          directly from the provider. The list follows whatever you are signed into; unsigned
-          providers stay visible until any account is connected, then drop away. Short-lived tokens
-          are refreshed through the provider&apos;s own CLI or official token endpoint.
+          Claude and Antigravity usage come from your own Claude Code and Antigravity CLI; Saint
+          never uses their logins. Antigravity is asked only when you press Refresh. For the other
+          providers, Saint uses the sign-in stored by their CLI and refreshes short-lived tokens
+          through that CLI or the official token endpoint. The list follows whatever you are signed
+          into; unsigned providers stay visible until any account is connected, then drop away.
         </p>
       </SettingsSectionShell>
     </>

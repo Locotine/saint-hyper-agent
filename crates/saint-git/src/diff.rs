@@ -15,7 +15,9 @@ const PATCH: &[&str] = &[
     // Emit UTF-8 paths verbatim instead of octal-escaped (e.g. Vietnamese filenames).
     "-c",
     "core.quotePath=false",
-    "diff",
+        "diff",
+    // The workspace may be a folder inside the repository.
+    "--relative",
     "--patch",
     "--no-color",
     "--no-ext-diff",
@@ -26,7 +28,8 @@ const PATCH: &[&str] = &[
 const NUMSTAT: &[&str] = &[
     "-c",
     "core.quotePath=false",
-    "diff",
+        "diff",
+    "--relative",
     "--numstat",
     "--no-color",
     "--no-ext-diff",
@@ -221,7 +224,7 @@ fn diff_parts(
     if let Some(file) = file {
         paths.push(format!(":(literal){file}"));
         // Alone, the new name of a renamed file would show as an added one.
-        let mut renames = vec!["diff", "--name-status", "-z", "--diff-filter=R"];
+        let mut renames = vec!["diff", "--relative", "--name-status", "-z", "--diff-filter=R"];
         renames.extend(base.iter().map(String::as_str));
         let renames = run_git(cwd, &renames)?;
         let fields: Vec<&str> = renames.split('\0').collect();

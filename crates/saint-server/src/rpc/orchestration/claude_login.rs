@@ -11,7 +11,7 @@ use crate::provider_runtime::{
 
 /// `errorCode` of the turn; the web shows the sign-in row for it.
 const ERROR_CODE: &str = "login_expired";
-pub(super) const MESSAGE: &str = "Claude login expired. Run `claude auth login`, then retry.";
+pub(crate) const MESSAGE: &str = "Claude login expired. Run `claude auth login`, then retry.";
 
 /// The CLI reports a refused refresh token as a renewal still in progress, then exits before the
 /// first request.

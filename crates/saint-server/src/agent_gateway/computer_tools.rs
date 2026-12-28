@@ -3,7 +3,7 @@
 //! `crate::computer` decides who may call them and talks to the desktop app; this module
 //! checks arguments, maps them to the driver's and shapes the answers.
 //!
-//! Clicking and typing in desktop apps are not served: the driver does that only on macOS.
+//! `computer_input.rs` holds the tools that act on desktop apps.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,8 +19,15 @@ use crate::computer::{ActionError, Answer, AuditEntry, Computer};
 use crate::rpc::observation;
 use crate::AppState;
 
+#[path = "computer_input.rs"]
+mod input;
+
+use input::{Os, OS};
+
 const DEFINITIONS: &str = include_str!("computer_tools.json");
+
 const BROWSER_PREFIX: &str = "computer_browser_";
+
 const MAX_ELEMENTS: usize = 200;
 const MAX_WINDOWS: usize = 512;
 const MAX_CLIPBOARD_CHARS: usize = 16_384;
@@ -64,6 +71,8 @@ struct ThreadMemory {
     profiles: VecDeque<(String, Vec<Value>)>,
     /// The controls of the last read, by window and filter.
     elements: VecDeque<(String, Vec<Value>)>,
+    /// The width and height of the last picture of each window, in which places are given.
+    pictures: VecDeque<(String, Vec<Value>)>,
 }
 
 impl ComputerMemory {
@@ -278,7 +287,11 @@ async fn ask(
     name: &str,
     args: &Value,
 ) -> Result<(), Failure> {
-    let answer = state.computer.authorize(state, caller, name, args).await?;
+    let real_input = input::is_real_input(OS, name, args);
+    let answer = state
+        .computer
+        .authorize(state, caller, name, args, real_input)
+        .await?;
     if answer != Answer::Accepted {
         return Err(Failure::Denied);
     }
@@ -377,7 +390,7 @@ impl Desktop<'_> {
             (Some(window), Some(native)) => Ok(Target { window, native }),
             _ => Err(ActionError::not_sent(
                 "computer_window_not_found",
-                format!("Window \"{window_id}\" is no longer open. List the windows again."),
+                format!("Window \"{window_id}\" is no longer listed: it closed, or its app is not answering, for example while it waits for a dialog the user has to close. List the windows again."),
             )),
         }
     }
@@ -405,7 +418,33 @@ impl Desktop<'_> {
         self.window_state(target, args).await
     }
 
+    fn memory(&self) -> std::sync::MutexGuard<'_, ComputerMemory> {
+        self.computer.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps the size of a picture the agent gets.
+    fn saw(&self, window_id: &str, picture: &Value) {
+        let size = vec![picture["width"].clone(), picture["height"].clone()];
+        let mut memory = self.memory();
+        let thread = memory.thread(&self.caller.thread_id);
+        remember(&mut thread.pictures, window_id, size);
+    }
+
+    fn seen_picture(&self, window_id: &str) -> Option<[f64; 2]> {
+        let mut memory = self.memory();
+        let pictures = &memory.thread(&self.caller.thread_id).pictures;
+        let (_, size) = pictures.iter().find(|(id, _)| id == window_id)?;
+        Some([size.first()?.as_f64()?, size.get(1)?.as_f64()?])
+    }
+
+    /// A picture for the agent.
     async fn picture(&self, target: &Target, side: u64) -> Result<(Value, Value), Failure> {
+        let picture = self.capture(target, side).await?;
+        self.saw(target.id().as_str().unwrap_or_default(), &picture.0);
+        Ok(picture)
+    }
+
+    async fn capture(&self, target: &Target, side: u64) -> Result<(Value, Value), Failure> {
         let args = json!({
             "include_accessibility_tree": false,
             "include_screenshot": true,
@@ -567,6 +606,9 @@ async fn desktop_call(
             }
             position
         }
+        "computer_launch_app" => return input::launch(&desktop, args).await,
+        name if input::is_input_tool(name) => return input::act(&desktop, name, args).await,
+
         "computer_read_clipboard" => {
             let request = json!({ "include_text": true });
             let result = desktop.run("clipboard_read", request, true).await?;
@@ -646,22 +688,41 @@ fn elements(data: &Value, filter: &str) -> Vec<Value> {
     rows.filter_map(|row| {
         let text = |key: &str| row[key].as_str().map(str::trim).filter(|t| !t.is_empty());
         let label = text("label").or_else(|| text("title")).unwrap_or_default();
-        if label.is_empty() && text("value").is_none() {
+        let role = text("role").unwrap_or("Control");
+        // A password is the user's to type, and not for the agent to see.
+        let is_secret = |role: Option<&str>| role.is_some_and(|r| r.contains("SecureTextField"));
+        let secret = is_secret(Some(role)) || is_secret(text("subrole"));
+        let reference = match OS {
+            Os::Linux => text("ref"),
+            _ => text("element_token").filter(|_| !secret),
+        };
+        let is_field =
+            OS != Os::Linux && matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "Edit");
+        // A field without a name can still be filled.
+        let editable = (row["editable"] == true || is_field) && reference.is_some();
+
+        if label.is_empty() && text("value").is_none() && !editable {
             return None;
         }
         if !label.to_lowercase().contains(filter) {
             return None;
         }
-        let mut element = json!({ "role": text("role").unwrap_or("Control"), "label": label });
+        let mut element = json!({ "role": role, "label": label });
         for (key, value) in [
-            ("value", text("value")),
+            ("value", text("value").filter(|_| !secret)),
             ("description", text("value_description")),
         ] {
             if let Some(value) = value.filter(|value| *value != label) {
                 element[key] = json!(value.chars().take(2048).collect::<String>());
             }
         }
-        for key in ["enabled", "selected", "focused"] {
+        if is_field && editable {
+            element["editable"] = json!(true);
+        }
+        if let Some(reference) = reference {
+            element["ref"] = json!(reference);
+        }
+        for key in ["enabled", "selected", "focused", "editable"] {
             if let Some(flag) = row[key].as_bool() {
                 element[key] = json!(flag);
             }
@@ -764,7 +825,9 @@ async fn get_state(
     if !pixels {
         return Ok(text_result(&payload));
     }
-    Ok(with_image(payload, image_of(&result, Some(window_id))?))
+    let picture = image_of(&result, Some(window_id))?;
+    desktop.saw(window_id, &picture.0);
+    Ok(with_image(payload, picture))
 }
 
 async fn wait(desktop: &Desktop<'_>, args: &Value) -> Result<Value, Failure> {

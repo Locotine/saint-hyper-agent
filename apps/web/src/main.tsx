@@ -15,9 +15,11 @@ import {
 import { getRouter } from "./router";
 import { APP_DISPLAY_NAME } from "./branding";
 import { isElectron } from "./env";
+import { isBackdropBlurUnsafe } from "./lib/desktopBackdropBlur";
 import { readDesktopWindowTranslucency } from "./lib/desktopWindowTranslucency";
 import { installGlassOverlayCutout } from "./lib/glassOverlayCutout";
 import { installPwaSafeAreaSync } from "./lib/pwaSafeArea";
+import { getNavigatorPlatform } from "./lib/utils";
 
 const disposePwaSafeAreaSync = installPwaSafeAreaSync();
 if (import.meta.hot) {
@@ -47,6 +49,9 @@ window.addEventListener("drop", blockStrayFileDrop);
 
 if (isElectron) {
   document.documentElement.dataset.runtime = "electron";
+  if (isBackdropBlurUnsafe({ isDesktop: isElectron, platform: getNavigatorPlatform() })) {
+    document.documentElement.dataset.backdropBlur = "off";
+  }
   // Desktop windows backed by macOS vibrancy or the Hyprland compositor blur are transparent
   // (see the desktop shell window setup). A `backdrop-filter` cannot hide page
   // content over a see-through region there, so floating overlays get the page cut out from

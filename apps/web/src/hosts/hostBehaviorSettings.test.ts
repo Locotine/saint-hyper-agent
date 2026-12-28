@@ -21,7 +21,17 @@ describe("pushHostBehaviorSettings", () => {
     expect(updateSettings).toHaveBeenCalledExactlyOnceWith({
       backgroundCompactionEnabled: false,
       idleCompactionEnabled: true,
+      claudeUsageChecksEnabled: true,
     });
+  });
+
+  it("switches Claude usage checks off there too", async () => {
+    const { api, updateSettings } = host({});
+    const off = { ...DEFAULT_SERVER_SETTINGS_VIEW, claudeUsageChecksEnabled: false };
+    await pushHostBehaviorSettings(api, hostBehaviorSettings(off));
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ claudeUsageChecksEnabled: false }),
+    );
   });
 
   it("leaves a host alone that agrees", async () => {
@@ -29,6 +39,7 @@ describe("pushHostBehaviorSettings", () => {
     await pushHostBehaviorSettings(api, {
       backgroundCompactionEnabled: false,
       idleCompactionEnabled: true,
+      claudeUsageChecksEnabled: true,
     });
     expect(updateSettings).not.toHaveBeenCalled();
   });

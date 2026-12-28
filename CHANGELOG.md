@@ -1,5 +1,44 @@
 # Changelog
 
+## 2.1.1 — 2026-12-28
+
+**Computer can click, type, scroll and drag on Linux, Windows and macOS, and Claude and Antigravity usage come only from their own apps. A message you send while an agent works goes straight into the chat, and the agent reads it at its next pause.**
+
+### Added
+
+- **Send now** under a message the agent has not read yet: it interrupts the current step, and the agent reads the message right away and keeps the work done so far.
+- **Computer on Linux** can open apps, press buttons, switches and menus and fill fields of desktop apps, also under Wayland, without moving your pointer. Passwords and permission prompts stay yours. The separate browser works under Wayland too.
+- **Computer on Linux with your pointer and keyboard**, only if you allow it: Saint asks in every turn, minimizes its own windows before it clicks, and stops at once on Escape (X11) or the key your Wayland desktop shows, usually Ctrl+Alt+Esc.
+- **Computer on Windows and macOS** can open apps, click, type, scroll and drag in the background. Escape stops it; macOS asks for the Input Monitoring permission for that.
+- **Check Claude usage** in Settings → Usage: switch it off and Saint never asks for Claude's plan limits.
+
+### Changed
+
+- A message sent while an agent works goes into the chat as **Waiting to be read**, with its images, and Claude, Codex and OpenCode 2 read it at their next pause without stopping. OpenCode 1 and Antigravity read it when the turn ends.
+- This is the new default for everybody. If you had chosen Queue or Steer before, choose again in Settings → Chat behavior → **Follow-up behavior**: **Send** or **Queue**.
+- Claude usage comes only from your own Claude Code. Saint no longer sends your Claude token to Anthropic itself. It asks one account after another, at most every 15 minutes; the plan shows without its 5x or 20x.
+- Antigravity quota comes from `agy usage` and is read only when you press Refresh in Settings → Usage. Saint no longer reads or renews the Antigravity token, and the plan name is gone.
+- Voice input names Saint in its requests instead of posing as Safari.
+- A flow step whose agent waits for a tool approval says **Needs approval** instead of Running, and is listed with **Open chat** under "Flows waiting for you".
+- A project that is a folder inside a repository shows, commits and reverts only the files of that folder.
+
+### Fixed
+
+- Linux: the window no longer freezes for good when a menu, tooltip or label appears while a chat scrolls. A fault in WebKitGTK causes it with blurred backgrounds, so Saint on Linux now uses denser backgrounds without blur.
+- Editing a message keeps its attachments.
+- A blocked flow step shows the hand-off it waits for, with a button to approve it.
+- A message that was not delivered when the connection dropped comes back in the composer with its attachments.
+- A turn whose last answer could not be saved ends with an error instead of looking finished.
+- Two saves of the same file no longer overwrite each other, and a preview shows the file as it is after a save.
+- Agents of a project in a subfolder run in that folder of their worktree, and moving a project moves its chats' folders too.
+- A handoff that Saint could not finish because it was closed is completed or put back at the next start.
+- Linux: the list of open windows no longer contains hidden surfaces of the desktop.
+
+### Not verified
+
+- Messages during a running turn were tried with the real Claude, Codex and OpenCode 2 command-line apps on Linux against a simulated model, not with paid accounts.
+- Computer's new input was tried on Linux only, on virtual KDE Wayland and X11 desktops. GNOME, wlroots and several screens were not tried, nor Windows and macOS by hand.
+
 ## 2.1.0 — 2026-12-27
 
 **Open Word, Excel and PowerPoint files, find every file of every chat in the Library, see what a turn cost, and let a hub wait for quota. Moving work between branches and worktrees no longer loses anything.**

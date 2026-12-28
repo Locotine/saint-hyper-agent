@@ -27,6 +27,15 @@ pub(crate) enum Answer {
     Cancelled,
 }
 
+/// What one answer allows until the turn ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Scope {
+    /// Routine actions, which leave the person's pointer and keyboard alone.
+    Task,
+    /// The person's own pointer and keyboard.
+    RealInput,
+}
+
 struct TurnConsent {
     turn_id: String,
     granted: Mutex<Option<bool>>,
@@ -36,7 +45,9 @@ struct TurnConsent {
 }
 
 pub(super) struct Approvals {
-    turns: Mutex<HashMap<String, Arc<TurnConsent>>>,
+    /// By thread and scope.
+    turns: Mutex<HashMap<(String, Scope), Arc<TurnConsent>>>,
+
     /// Open cards by thread.
     waiting: Mutex<HashMap<String, usize>>,
     expires_after: Duration,
@@ -57,9 +68,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Approvals {
-    fn consent(&self, thread_id: &str, turn_id: &str) -> Arc<TurnConsent> {
+    fn consent(&self, thread_id: &str, turn_id: &str, scope: Scope) -> Arc<TurnConsent> {
         let mut turns = locked(&self.turns);
-        let current = turns.get(thread_id).filter(|c| c.turn_id == turn_id);
+        let key = (thread_id.to_string(), scope);
+        let current = turns.get(&key).filter(|c| c.turn_id == turn_id);
         if let Some(consent) = current {
             return consent.clone();
         }
@@ -69,19 +81,18 @@ impl Approvals {
             asking: tokio::sync::Mutex::default(),
             asked: AtomicU64::new(0),
         });
-        turns.insert(thread_id.to_string(), consent.clone());
+        turns.insert(key, consent.clone());
         consent
     }
 
-    fn still_holds(&self, thread_id: &str, consent: &Arc<TurnConsent>) -> bool {
+    fn still_holds(&self, consent: &Arc<TurnConsent>) -> bool {
         let turns = locked(&self.turns);
-        turns
-            .get(thread_id)
-            .is_some_and(|c| Arc::ptr_eq(c, consent))
+        let mut current = turns.values();
+        current.any(|c| Arc::ptr_eq(c, consent))
     }
 
     pub fn forget(&self, thread_id: &str) {
-        locked(&self.turns).remove(thread_id);
+        locked(&self.turns).retain(|(thread, _), _| thread != thread_id);
     }
 
     /// Someone took the desktop over, so no earlier yes counts any more.
@@ -97,8 +108,9 @@ impl Approvals {
         turn_id: &str,
         tool: &str,
         args: &Value,
+        scope: Scope,
     ) -> Result<Answer, ActionError> {
-        let consent = self.consent(&caller.thread_id, turn_id);
+        let consent = self.consent(&caller.thread_id, turn_id, scope);
         let decided = || {
             let granted = *locked(&consent.granted);
             granted.map(|yes| {
@@ -122,11 +134,11 @@ impl Approvals {
             return Ok(Answer::Cancelled);
         }
         let answer = self
-            .ask(state, &caller.thread_id, turn_id, tool, args, true)
+            .ask(state, &caller.thread_id, turn_id, tool, args, Some(scope))
             .await;
         consent.asked.fetch_add(1, Ordering::SeqCst);
         let answer = answer?;
-        if !self.still_holds(&caller.thread_id, &consent) {
+        if !self.still_holds(&consent) {
             return Ok(Answer::Cancelled);
         }
         if answer != Answer::Cancelled {
@@ -143,7 +155,7 @@ impl Approvals {
         turn_id: &str,
         tool: &str,
         args: &Value,
-        whole_task: bool,
+        scope: Option<Scope>,
     ) -> Result<Answer, ActionError> {
         let _place = self.take_place(thread_id)?;
         let request_id = format!("computer:{}", Uuid::new_v4());
@@ -163,18 +175,21 @@ impl Approvals {
                 "toolParamsDisplay": super::audit::display_args(args),
                 "sessionApprovalAvailable": false,
             });
-            if whole_task {
-                payload["approvalScope"] = json!("computer-task");
+            if let Some(scope) = scope {
+                payload["approvalScope"] = json!(match scope {
+                    Scope::Task => "computer-task",
+                    Scope::RealInput => "computer-foreground",
+                });
             }
             if let Some(decision) = decision {
                 payload["decision"] = json!(decision);
             }
             emit_activity(state, thread_id, turn_id, "info", kind, summary, payload);
         };
-        let summary = if whole_task {
-            "Allow Computer for this task"
-        } else {
-            "Computer action needs approval"
+        let summary = match scope {
+            Some(Scope::Task) => "Allow Computer for this task",
+            Some(Scope::RealInput) => "Allow Computer to use your pointer and keyboard",
+            None => "Computer action needs approval",
         };
         publish("approval.requested", summary, None);
         let mut card = OpenCard {

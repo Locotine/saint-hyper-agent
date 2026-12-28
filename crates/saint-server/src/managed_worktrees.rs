@@ -736,6 +736,40 @@ fn checked_out_branch(worktree_path: &Path) -> Option<String> {
     .filter(|branch| !branch.is_empty())
 }
 
+/// Folders that tools fill and can fill again. Git ignores them in nearly every project, so
+/// keeping a worktree for one of them would keep every worktree.
+const REBUILT_FOLDERS: &[&str] = &[
+    "node_modules", "target", "dist", "build", "out", "coverage", "__pycache__", "venv", ".venv",
+    ".next", ".nuxt", ".turbo", ".cache", ".parcel-cache", ".svelte-kit", ".vite", ".gradle",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+];
+
+/// What would be lost with the worktree: changes, and ignored files such as a local database,
+/// which `git worktree remove` deletes without a word. Files `.worktreeinclude` names are in the
+/// snapshot and come back with the chat.
+fn unsaved_files(path: &Path) -> Result<Vec<String>, String> {
+    let status = git(path, &["status", "--porcelain=v1", "--ignored", "-z"])?;
+    let saved = crate::worktree_ownership::transfer_paths(path)?;
+    let is_saved = |name: &str| match name.strip_suffix('/') {
+        // Git names a folder it ignores as a whole; every file in it has to be saved.
+        Some(_) => {
+            let args = ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", name];
+            git(path, &args).is_ok_and(|files| {
+                files.split('\0').filter(|f| !f.is_empty()).all(|f| saved.iter().any(|s| s == f))
+            })
+        }
+        None => saved.iter().any(|file| file == name),
+    };
+    let kept = status.split('\0').filter(|entry| !entry.is_empty()).filter(|entry| {
+        let Some(name) = entry.strip_prefix("!! ") else {
+            return true;
+        };
+        let folder = name.strip_suffix('/').and_then(|name| name.rsplit('/').next());
+        !folder.is_some_and(|folder| REBUILT_FOLDERS.contains(&folder)) && !is_saved(name)
+    });
+    Ok(kept.map(ToString::to_string).collect())
+}
+
 /// TypeScript `removeManagedWorktreeSafely`: snapshot, refuse dirty worktrees, then remove.
 /// An idle worktree keeps its branch, and stays when only its detached HEAD holds the commits.
 fn remove_safely(worktrees_dir: &Path, snapshots_dir: &Path, candidate: &RemovalCandidate) -> bool {
@@ -751,18 +785,14 @@ fn remove_safely(worktrees_dir: &Path, snapshots_dir: &Path, candidate: &Removal
         // was dirty goes stale once the thread is restored, worked on and re-archived, and a
         // stale recovery net can orphan newer work.
         snapshot_worktree(path, &snapshot)?;
-        // `--ignored` matters: `git worktree remove` deletes ignored files too, but a plain
-        // `status --porcelain` never lists them, so a worktree whose only content is an ignored
-        // `.env` or local SQLite looked clean and was deleted without warning. Refuse instead.
-        match git(path, &["status", "--porcelain=v1", "--ignored", "-z"]) {
-            Ok(status) if !status.is_empty() => {
-                tracing::warn!(thread_id = %candidate.thread_id, worktree = %entry.path, reason = ?candidate.reason, "managed worktree cleanup skipped a worktree with uncommitted or ignored files; refusing silent data loss");
+        match unsaved_files(path) {
+            Ok(files) if !files.is_empty() => {
+                tracing::warn!(thread_id = %candidate.thread_id, worktree = %entry.path, reason = ?candidate.reason, ?files, "managed worktree cleanup skipped a worktree with files it would lose");
                 return Ok(false);
             }
             Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(thread_id = %candidate.thread_id, worktree = %entry.path, %err, "managed worktree cleanup could not read dirty state");
-            }
+            // Not knowing what is there is no reason to delete it.
+            Err(err) => return Err(format!("could not read what the worktree holds: {err}")),
         }
         remove_worktree(Path::new(&entry.workspace_root), &entry.path, false, !idle)?;
         // The snapshot stays as the recovery net; the per-worktree folder has nothing left.
@@ -1428,7 +1458,7 @@ mod tests {
         let repo = tmp.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_ok(&repo, &["init", "-q"]);
-        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env\nnode_modules/\n*.sqlite\n").unwrap();
         std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
         git_ok(&repo, &["add", "."]);
         let commit = |cwd: &Path, message: &str| {
@@ -1485,6 +1515,13 @@ mod tests {
         }
         std::fs::write(paths["idle"].join(".env"), "KEY=1\n").unwrap();
         git_ok(&paths["detached"], &["checkout", "-q", "--detach"]);
+        std::fs::create_dir(paths["idle"].join("node_modules")).unwrap();
+        std::fs::write(paths["idle"].join("node_modules/x.js"), "x").unwrap();
+        // Ignored, and in no snapshot: it would be gone for good.
+        std::fs::write(paths["idle"].join("local.sqlite"), "rows").unwrap();
+        crate::thread_retention::run_sweep(&state, now.timestamp_millis()).await.unwrap();
+        assert!(paths["idle"].join("local.sqlite").exists());
+        std::fs::remove_file(paths["idle"].join("local.sqlite")).unwrap();
         crate::thread_retention::run_sweep(&state, now.timestamp_millis())
             .await
             .unwrap();

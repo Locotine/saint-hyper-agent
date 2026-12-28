@@ -1,10 +1,10 @@
 //! Live provider usage & quota fetchers powering the Usage Ring and Settings → Usage.
 //!
 //! Full native Rust port of `apps/server/src/providerUsage/*`:
-//! - Claude Code (`api.anthropic.com/api/oauth/usage` + `.credentials.json` + macOS Keychain + 429 cooldown + local JSONL token totals)
-//! - Antigravity (`agy` OAuth file + OS keyring (`secret-tool`/D-Bus/Keychain) + Google OAuth refresh + `daily-cloudcode-pa.googleapis.com` `retrieveUserQuotaSummary`/`loadCodeAssist`/`retrieveUserQuota`)
+//! - Claude Code (asked through the user's own `claude`, never with its token + local JSONL token totals)
+//! - Antigravity (`agy usage`, only when the user presses Refresh + local JSONL token totals)
 //! - Codex (`chatgpt.com/backend-api/wham/usage` + rotating OAuth refresh + `codex app-server` reset credits + local session JSONL token totals)
-//! - Per-instance 5-minute TTL caching + single-flight / non-blocking concurrent batch fetching.
+//! - Per-instance 5-minute TTL caching (Claude: 15 minutes, one account at a time) + single-flight / non-blocking concurrent batch fetching.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,28 +19,36 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::{rpc::server_and_provider::load_settings, rpc_ws::RpcError, AppState};
+use crate::{
+    rpc::{orchestration::claude_login, server_and_provider::load_settings},
+    rpc_ws::RpcError,
+    AppState,
+};
 
 const CACHE_TTL_OK: Duration = Duration::from_secs(5 * 60);
 const CACHE_TTL_DEGRADED: Duration = Duration::from_secs(60);
 const LOCAL_ARCHIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Asking about a Claude account starts `claude`, which asks Anthropic, so it happens rarely.
+const CLAUDE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Refresh does not start the CLI of a Claude or Antigravity account again within this time.
+const CLI_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// How long the last values of a Claude account stand in while it cannot be asked.
+const CLAUDE_KEEP_LAST: chrono::Duration = chrono::Duration::hours(1);
 /// How long a Claude session may take to report usage.
 const CLAUDE_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
-const KEYRING_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long what the user last read about an Antigravity account stays shown.
+const AGY_KEEP: Duration = Duration::from_secs(5 * 60 * 60);
 
-const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
-const DAILY_CLOUD_CODE_ORIGIN: &str = "https://daily-cloudcode-pa.googleapis.com";
-const PROD_CLOUD_CODE_ORIGIN: &str = "https://cloudcode-pa.googleapis.com";
-const GOOGLE_REFRESH_URL: &str = "https://oauth2.googleapis.com/token";
-const CLOUD_CODE_USER_AGENT: &str = "antigravity/cli/1.5.25";
+/// The first `agy` with the `usage` command. An older one could take it for a prompt.
+const MINIMUM_AGY_USAGE: &str = "1.5.22";
+const AGY_USAGE_SOURCE: &str = "agy-usage";
 
 #[derive(Clone)]
 struct CachedSnapshot {
@@ -48,19 +56,6 @@ struct CachedSnapshot {
     fetched_at: Instant,
     ttl: Duration,
     credentials: Vec<CredentialStamp>,
-}
-
-#[derive(Clone)]
-struct ClaudeCooldownEntry {
-    last_good: Option<Value>,
-    cooldown_until: Option<Instant>,
-}
-
-#[derive(Clone)]
-struct KeyringCacheEntry {
-    home_dir: PathBuf,
-    value: Value,
-    expires_at: Instant,
 }
 
 // Invalidation detaches the slot, so an older in-flight request cannot
@@ -75,11 +70,11 @@ async fn snapshot_slot(cache: &SnapshotCache, key: String) -> Arc<Mutex<Option<C
 pub struct ProviderUsageRuntime {
     cache: SnapshotCache,
     local_archive_cache: SnapshotCache,
-    claude_rate_limit: Mutex<HashMap<String, ClaudeCooldownEntry>>,
-    /// Account to the saved logins a session could not renew: asking again only starts another
-    /// process that fails, until they change.
-    claude_expired_logins: Mutex<HashMap<String, String>>,
-    agy_keyring_cache: Mutex<Option<KeyringCacheEntry>>,
+    /// Claude accounts are asked one after another.
+    claude_turn: Mutex<()>,
+    /// Account to the login files of a login a session could not renew: asking again only starts
+    /// another process that fails, until they change.
+    claude_expired_logins: Mutex<HashMap<String, Vec<CredentialStamp>>>,
 }
 
 impl ProviderUsageRuntime {
@@ -90,7 +85,6 @@ impl ProviderUsageRuntime {
     pub async fn invalidate_all(&self) {
         self.cache.lock().await.clear();
         self.local_archive_cache.lock().await.clear();
-        *self.agy_keyring_cache.lock().await = None;
     }
 
     pub async fn invalidate_provider(&self, provider: &str) {
@@ -103,9 +97,6 @@ impl ProviderUsageRuntime {
             .lock()
             .await
             .retain(|k, _| !k.starts_with(&prefix));
-        if provider == "antigravity" {
-            *self.agy_keyring_cache.lock().await = None;
-        }
     }
 }
 
@@ -266,6 +257,7 @@ fn account_home(state: &AppState, settings: &Value, provider: &str, id: &str) ->
     }
 }
 
+const CLAUDE_USAGE_SOURCE: &str = "claude-code-cli";
 const CLAUDE_USAGE_NEEDS_AUTH_DETAIL: &str = "No Claude usage credentials were found. A token supplied by a wrapper may support chats without access to usage. Sign in with `claude auth login` for this account to enable usage.";
 
 fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec<UsageTarget> {
@@ -290,12 +282,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                 .collect::<Vec<_>>()
         });
 
-    let supported = [
-        "codex",
-        "claudeAgent",
-        "antigravity",
-        "opencode",
-    ];
+    let supported = ["codex", "claudeAgent", "antigravity", "opencode"];
     let mut targets = Vec::new();
     let mut seen_instances = std::collections::HashSet::new();
 
@@ -400,6 +387,9 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
         }
     }
 
+    if settings["claudeUsageChecksEnabled"] == false {
+        targets.retain(|target| target.provider != "claudeAgent");
+    }
     targets
 }
 
@@ -410,10 +400,18 @@ pub async fn list_provider_usage(
 ) -> Vec<Value> {
     let targets = resolve_usage_targets(&state, filter_provider.as_deref());
     let futs = targets.into_iter().map(|target| {
-        let st = state.clone();
-        async move { fetch_target_usage_cached(st, target, force_refresh).await }
+        // On its own task: a caller that stops waiting must not stop a `claude` that is renewing
+        // its login, and the answer still reaches the cache.
+        tokio::spawn(fetch_target_usage_cached(
+            state.clone(),
+            target,
+            force_refresh,
+        ))
     });
-    join_all(futs).await.into_iter().flatten().collect()
+    let rows = join_all(futs).await;
+    rows.into_iter()
+        .filter_map(|row| row.ok().flatten())
+        .collect()
 }
 
 /// Local-archive-only provider usage snapshot (30s TTL, zero network I/O).
@@ -560,27 +558,27 @@ async fn fetch_target_usage_cached(
     let requested_at = Instant::now();
     let slot = snapshot_slot(&state.provider_usage.cache, cache_key).await;
     let mut cached = slot.lock().await;
+    if target.provider == "antigravity" {
+        return Some(antigravity_usage(&state, &target, force_refresh, &mut cached).await);
+    }
     let home = &state.config.home_dir;
     let paths = match target.provider.as_str() {
         "codex" => codex_credential_paths(home, target.home_path.as_deref()),
         "claudeAgent" => claude_credential_paths(home, target.home_path.as_deref()),
-        "antigravity" => {
-            let (mut agy, cli) = gemini_credential_paths(&state, target.home_path.as_deref());
-            agy.extend(cli);
-            agy
-        }
         _ => Vec::new(),
     };
     let credentials = credential_stamps(paths).await.ok();
+    let is_claude = target.provider == "claudeAgent";
     if let Some(entry) = cached.as_ref() {
+        let force_refresh =
+            force_refresh && !(is_claude && entry.fetched_at.elapsed() < CLI_MIN_INTERVAL);
         if entry.can_reuse(credentials.as_deref(), requested_at, force_refresh) {
             return entry.snapshot.clone();
         }
     }
 
-    let snapshot = match target.provider.as_str() {
+    let mut snapshot = match target.provider.as_str() {
         "claudeAgent" => fetch_claude_usage(&state, &target).await,
-        "antigravity" => fetch_antigravity_usage(&state, &target).await,
         "codex" => fetch_codex_usage(&state, &target).await,
         "opencode" => fetch_opencode_usage(&state, &target).await,
         other => build_snapshot(
@@ -597,9 +595,23 @@ async fn fetch_target_usage_cached(
         ),
     };
 
+    if is_claude && snapshot["status"] == "error" {
+        let same_login = |entry: &&CachedSnapshot| credentials.as_ref() == Some(&entry.credentials);
+        let last = cached.as_ref().filter(same_login);
+        if let Some(last) = last.and_then(|entry| last_claude_values(entry.snapshot.as_ref()?)) {
+            snapshot = last;
+        }
+    }
+
     let status = snapshot["status"].as_str().unwrap_or("ok");
     let stale = snapshot["stale"].as_bool().unwrap_or(false);
-    let ttl = if stale {
+    let ttl = if is_claude {
+        if status == "ok" && !stale {
+            CLAUDE_CACHE_TTL
+        } else {
+            CACHE_TTL_OK
+        }
+    } else if stale {
         Duration::from_secs(0)
     } else if status == "error" {
         CACHE_TTL_DEGRADED
@@ -618,78 +630,20 @@ async fn fetch_target_usage_cached(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Claude Code live usage (`api.anthropic.com/api/oauth/usage`)
+// 1. Claude Code live usage (the user's own `claude`)
 // ---------------------------------------------------------------------------
 
-struct ClaudeCreds {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_at_ms: Option<i64>,
-    subscription_type: Option<String>,
-    rate_limit_tier: Option<String>,
-    scopes: Vec<String>,
-}
-
-fn parse_claude_creds(val: &Value) -> Option<ClaudeCreds> {
-    let oauth = val.get("claudeAiOauth")?.as_object()?;
-    let access_token = oauth
-        .get("accessToken")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let scopes = if let Some(arr) = oauth.get("scopes").and_then(Value::as_array) {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .map(ToString::to_string)
-            .collect()
-    } else if let Some(s) = oauth.get("scope").and_then(Value::as_str) {
-        s.split_whitespace().map(ToString::to_string).collect()
-    } else {
-        Vec::new()
-    };
-    Some(ClaudeCreds {
-        access_token,
-        refresh_token: oauth
-            .get("refreshToken")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        expires_at_ms: oauth
-            .get("expiresAt")
-            .and_then(Value::as_f64)
-            .map(|n| n as i64),
-        subscription_type: oauth
-            .get("subscriptionType")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        rate_limit_tier: oauth
-            .get("rateLimitTier")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        scopes,
-    })
-}
-
-fn claude_plan_name(creds: &ClaudeCreds) -> Option<String> {
-    let sub = creds.subscription_type.as_deref()?.trim();
-    if sub.is_empty() {
+/// The values of an account that could be read before but not now, marked as old.
+fn last_claude_values(snapshot: &Value) -> Option<Value> {
+    let read_at = DateTime::parse_from_rfc3339(snapshot["updatedAt"].as_str()?).ok()?;
+    let recent = Utc::now().signed_duration_since(read_at) < CLAUDE_KEEP_LAST;
+    if snapshot["status"] != "ok" || !recent {
         return None;
     }
-    let mut name = title_case(sub);
-    if let Some(tier) = creds.rate_limit_tier.as_deref() {
-        // Match e.g. `5x` or `20x`
-        for part in tier.split(['_', '-', ' ']) {
-            let low = part.to_ascii_lowercase();
-            if low.ends_with('x')
-                && low.len() >= 2
-                && low[..low.len() - 1].chars().all(|c| c.is_ascii_digit())
-            {
-                name.push_str(&format!(" ({low})"));
-                break;
-            }
-        }
-    }
-    Some(name)
+    let mut last = snapshot.clone();
+    last["stale"] = json!(true);
+    last["detail"] = json!("Claude Code could not report usage. These are your last values.");
+    Some(last)
 }
 
 async fn read_macos_keychain_json(service: &str) -> Option<Value> {
@@ -756,56 +710,6 @@ fn claude_credential_paths(home_dir: &Path, custom_home: Option<&str>) -> Vec<Pa
     paths.push(home_dir.join(".claude/.credentials.json"));
 
     paths
-}
-
-async fn resolve_claude_creds(home_dir: &Path, custom_home: Option<&str>) -> Vec<ClaudeCreds> {
-    let mut candidates = Vec::new();
-    let paths = claude_credential_paths(home_dir, custom_home);
-    let mut seen_paths = std::collections::HashSet::new();
-    for path in paths {
-        if !seen_paths.insert(path.clone()) {
-            continue;
-        }
-        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(creds) = parse_claude_creds(&val) {
-                    candidates.push(creds);
-                }
-            }
-        }
-    }
-
-    // macOS Keychain fallback ("Claude Code-credentials" or hashed config dir suffix).
-    let claude_config_dir_owned = custom_home.map(ToString::to_string).or_else(|| {
-        std::env::var("CLAUDE_CONFIG_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
-    if let Some(ref h) = claude_config_dir_owned {
-        let expanded = expand_tilde(h, home_dir).to_string_lossy().to_string();
-        let mut hasher = Sha256::new();
-        hasher.update(expanded.as_bytes());
-        let suffix = &hex::encode(hasher.finalize())[..8];
-        if let Some(val) =
-            read_macos_keychain_json(&format!("Claude Code-credentials-{suffix}")).await
-        {
-            if let Some(creds) = parse_claude_creds(&val) {
-                candidates.push(creds);
-            }
-        }
-    }
-    let shared = match custom_home {
-        Some(_) => None,
-        None => read_macos_keychain_json("Claude Code-credentials").await,
-    };
-    if let Some(val) = shared {
-        if let Some(creds) = parse_claude_creds(&val) {
-            candidates.push(creds);
-        }
-    }
-
-    candidates
 }
 
 fn parse_claude_usage_response(
@@ -918,7 +822,7 @@ fn parse_claude_usage_response(
         "claudeAgent",
         Some(instance_id),
         "ok",
-        "claude-oauth-usage",
+        CLAUDE_USAGE_SOURCE,
         limits,
         usage_lines,
         plan_name,
@@ -928,47 +832,40 @@ fn parse_claude_usage_response(
     )
 }
 
-fn saved_logins_key(logins: &[ClaudeCreds]) -> String {
-    let of = |creds: &ClaudeCreds| {
-        let renewal = creds.refresh_token.as_deref().unwrap_or_default();
-        fingerprint(&format!("{}:{renewal}", creds.access_token))
-    };
-    logins.iter().map(of).collect::<Vec<_>>().join("|")
-}
-
-/// The usage a short Claude session reports. Saint never renews a Claude login itself: a renewal
-/// that is cut off makes the saved login useless. The session owns its token and renews it.
-async fn fetch_claude_session_usage(
-    state: &AppState,
-    target: &UsageTarget,
-    saved_logins: Option<&str>,
-    local_lines: &[Value],
-) -> Option<Value> {
+/// What a short session of the user's own `claude` says about the account's limits. Saint never
+/// reads, sends or renews a Claude token: the session owns its login.
+async fn ask_claude_for_usage(state: &AppState, target: &UsageTarget) -> Result<Value, String> {
     let id = &target.instance_id;
+    let home = &state.config.home_dir;
     let account = format!("{id}:{}", target.home_path.as_deref().unwrap_or_default());
+    let _turn = state.provider_usage.claude_turn.lock().await;
+    let logins = claude_credential_paths(home, target.home_path.as_deref());
+    // Without a file, as in the macOS Keychain, a change of the login cannot be seen.
+    let logins = credential_stamps(logins).await.unwrap_or_default();
     let expired_logins = &state.provider_usage.claude_expired_logins;
-    if let Some(logins) = saved_logins {
-        if expired_logins.lock().await.get(&account).map(String::as_str) == Some(logins) {
-            return None;
-        }
+    if !logins.is_empty() && expired_logins.lock().await.get(&account) == Some(&logins) {
+        return Err(claude_login::MESSAGE.into());
     }
-    let (binary, _) =
-        crate::rpc::orchestration::resolve_configured_binary(state, "claudeAgent", id)?;
+    // Without `claude` nobody can be signed in to it.
+    let Some((binary, _)) =
+        crate::rpc::orchestration::resolve_configured_binary(state, "claudeAgent", id)
+    else {
+        return Ok(Value::Null);
+    };
     let mut environment: Vec<(String, String)> = target.env_overrides.clone().into_iter().collect();
     environment.sort();
     let mut command = crate::provider_runtime::build_spawn_command(&binary);
     command
         .env_remove("CLAUDECODE")
-        .env("HOME", &state.config.home_dir)
+        .env("HOME", home)
         .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
         .args(saint_providers::claude_discovery::PROBE_ARGS)
         .args(["--settings", r#"{"disableAllHooks":true}"#])
         .envs(environment.iter().map(|(name, value)| (name, value)));
-    if state.config.home_dir.is_dir() {
-        command.current_dir(&state.config.home_dir);
+    if home.is_dir() {
+        command.current_dir(home);
     }
     let config_dir = target.home_path.as_deref().map(Path::new);
-    let home = &state.config.home_dir;
     crate::provider_runtime::apply_claude_process_env(
         &mut command,
         home,
@@ -978,34 +875,17 @@ async fn fetch_claude_session_usage(
     );
     let answer =
         saint_providers::claude_discovery::run_usage_probe(command, CLAUDE_SESSION_TIMEOUT).await;
-    let usage = match answer {
-        Ok(usage) => usage,
-        Err(error) => {
-            tracing::warn!(account = %id, %error, "a Claude session could not report usage");
-            if let (Some(logins), true) = (
-                saved_logins,
-                crate::rpc::orchestration::claude_login::is_expired(&error),
-            ) {
-                expired_logins.lock().await.insert(account, logins.into());
-            }
-            return None;
+    if let Err(error) = &answer {
+        tracing::warn!(account = %id, %error, "a Claude session could not report usage");
+        if claude_login::is_expired(error) {
+            expired_logins.lock().await.insert(account, logins);
+            return Err(claude_login::MESSAGE.into());
         }
-    };
-    if usage["rate_limits_available"] != true || !usage["rate_limits"].is_object() {
-        return None;
     }
-    let plan = usage["subscription_type"].as_str().map(title_case);
-    let limits = &usage["rate_limits"];
-    Some(parse_claude_usage_response(
-        limits,
-        plan,
-        id,
-        local_lines.to_vec(),
-    ))
+    answer
 }
 
 async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
-    let source = "claude-oauth-usage";
     let local_dir = target
         .home_path
         .as_deref()
@@ -1016,764 +896,51 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
             .await
             .unwrap_or_default();
 
+    let id = &target.instance_id;
+    let without_limits = |status: &str, detail: &str, lines: Vec<Value>| {
+        build_snapshot(
+            "claudeAgent",
+            Some(id),
+            status,
+            CLAUDE_USAGE_SOURCE,
+            Vec::new(),
+            lines,
+            None,
+            Some(detail.to_string()),
+            None,
+            false,
+        )
+    };
     let token = target.env_overrides.get("CLAUDE_CODE_OAUTH_TOKEN").cloned();
     if token
         .or_else(|| std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok())
         .is_some_and(|v| !v.trim().is_empty())
     {
-        return build_snapshot(
-            "claudeAgent",
-            Some(&target.instance_id),
-            "unsupported",
-            source,
-            Vec::new(),
-            local_lines,
-            None,
-            Some("Live usage is unavailable for environment-token authentication.".to_string()),
-            None,
-            false,
-        );
+        let detail = "Live usage is unavailable for environment-token authentication.";
+        return without_limits("unsupported", detail, local_lines);
     }
 
-    let candidates =
-        resolve_claude_creds(&state.config.home_dir, target.home_path.as_deref()).await;
-    if candidates.is_empty() {
-        if let Some(usage) = fetch_claude_session_usage(state, target, None, &local_lines).await {
-            return usage;
+    match ask_claude_for_usage(state, target).await {
+        Ok(usage) if usage["rate_limits"].is_object() => {
+            let plan = usage["subscription_type"].as_str().map(title_case);
+            parse_claude_usage_response(&usage["rate_limits"], plan, id, local_lines)
         }
-        return build_snapshot(
-            "claudeAgent",
-            Some(&target.instance_id),
-            "needs-auth",
-            source,
-            Vec::new(),
-            local_lines,
-            None,
-            Some(CLAUDE_USAGE_NEEDS_AUTH_DETAIL.to_string()),
-            None,
-            false,
-        );
+        // Claude knows of limits but could not read them.
+        Ok(usage) if usage["rate_limits_available"] == true => {
+            let detail = "Claude Code could not read the limits of this account.";
+            without_limits("error", detail, local_lines)
+        }
+        Ok(_) => without_limits("needs-auth", CLAUDE_USAGE_NEEDS_AUTH_DETAIL, local_lines),
+        Err(error) if error == claude_login::MESSAGE => {
+            without_limits("needs-auth", claude_login::MESSAGE, local_lines)
+        }
+        Err(_) => without_limits("error", "Claude Code could not report usage.", local_lines),
     }
-
-    let client = usage_client();
-    let mut last_error: Option<Value> = None;
-    // A saved token was expired or refused, which does not mean that nobody is signed in.
-    let mut token_unusable = false;
-
-    let saved_logins = saved_logins_key(&candidates);
-    for creds in candidates {
-        if !creds.scopes.is_empty() && !creds.scopes.iter().any(|s| s == "user:profile") {
-            last_error = Some(build_snapshot(
-                "claudeAgent",
-                Some(&target.instance_id),
-                "unsupported",
-                source,
-                Vec::new(),
-                local_lines.clone(),
-                claude_plan_name(&creds),
-                Some(
-                    "This Claude login lacks the user:profile scope needed for usage.".to_string(),
-                ),
-                None,
-                false,
-            ));
-            continue;
-        }
-        if creds.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
-            token_unusable = true;
-            continue;
-        }
-
-        let rl_key = format!(
-            "{}:{}",
-            target.instance_id,
-            fingerprint(
-                creds
-                    .refresh_token
-                    .as_deref()
-                    .unwrap_or(&creds.access_token)
-            )
-        );
-
-        // Check active 429 cooldown first so we serve last-good values instead of hammering Anthropic.
-        {
-            let guard = state.provider_usage.claude_rate_limit.lock().await;
-            if let Some(entry) = guard.get(&rl_key) {
-                if let Some(until) = entry.cooldown_until {
-                    let now = Instant::now();
-                    if now < until {
-                        let mins = (until - now).as_secs().div_ceil(60);
-                        if let Some(mut lg) = entry.last_good.clone() {
-                            lg["stale"] = Value::Bool(true);
-                            lg["detail"] = Value::String(format!(
-                                "Anthropic is rate-limiting usage checks — showing your last values, retrying in ~{mins}m."
-                            ));
-                            return lg;
-                        }
-                    }
-                }
-            }
-        }
-
-        let resp = client
-            .get(CLAUDE_USAGE_URL)
-            .header("Authorization", format!("Bearer {}", creds.access_token))
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header("User-Agent", "claude-code/2.1.69")
-            .send()
-            .await;
-
-        match resp {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                if status == 401 || status == 403 {
-                    token_unusable = true;
-                    continue;
-                }
-                if status == 429 {
-                    let retry_secs = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(300)
-                        .clamp(60, 1800);
-                    let until = Instant::now() + Duration::from_secs(retry_secs);
-                    let mins = retry_secs.div_ceil(60);
-                    let mut guard = state.provider_usage.claude_rate_limit.lock().await;
-                    let entry = guard.entry(rl_key).or_insert(ClaudeCooldownEntry {
-                        last_good: None,
-                        cooldown_until: None,
-                    });
-                    entry.cooldown_until = Some(until);
-                    if let Some(mut lg) = entry.last_good.clone() {
-                        lg["stale"] = Value::Bool(true);
-                        lg["detail"] = Value::String(format!(
-                            "Anthropic is rate-limiting usage checks — showing your last values, retrying in ~{mins}m."
-                        ));
-                        return lg;
-                    }
-                    return build_snapshot(
-                        "claudeAgent",
-                        Some(&target.instance_id),
-                        "error",
-                        source,
-                        Vec::new(),
-                        local_lines,
-                        claude_plan_name(&creds),
-                        Some(format!(
-                            "Anthropic is rate-limiting usage checks — retrying in ~{mins}m."
-                        )),
-                        None,
-                        false,
-                    );
-                }
-                if !r.status().is_success() {
-                    last_error = Some(build_snapshot(
-                        "claudeAgent",
-                        Some(&target.instance_id),
-                        "error",
-                        source,
-                        Vec::new(),
-                        local_lines.clone(),
-                        claude_plan_name(&creds),
-                        Some(format!("Claude usage request failed ({status}).")),
-                        None,
-                        false,
-                    ));
-                    continue;
-                }
-                if let Ok(body) = r.json::<Value>().await {
-                    let snap = parse_claude_usage_response(
-                        &body,
-                        claude_plan_name(&creds),
-                        &target.instance_id,
-                        local_lines,
-                    );
-                    let mut guard = state.provider_usage.claude_rate_limit.lock().await;
-                    guard.insert(
-                        rl_key,
-                        ClaudeCooldownEntry {
-                            last_good: Some(snap.clone()),
-                            cooldown_until: None,
-                        },
-                    );
-                    return snap;
-                }
-            }
-            Err(_) => {
-                last_error = Some(build_snapshot(
-                    "claudeAgent",
-                    Some(&target.instance_id),
-                    "error",
-                    source,
-                    Vec::new(),
-                    local_lines.clone(),
-                    claude_plan_name(&creds),
-                    Some("Could not reach the Claude usage endpoint.".to_string()),
-                    None,
-                    false,
-                ));
-            }
-        }
-    }
-
-    if token_unusable {
-        let usage =
-            fetch_claude_session_usage(state, target, Some(&saved_logins), &local_lines).await;
-        if let Some(usage) = usage {
-            return usage;
-        }
-    }
-    last_error.unwrap_or_else(|| {
-        build_snapshot(
-            "claudeAgent",
-            Some(&target.instance_id),
-            "needs-auth",
-            source,
-            Vec::new(),
-            local_lines,
-            None,
-            Some(CLAUDE_USAGE_NEEDS_AUTH_DETAIL.to_string()),
-            None,
-            false,
-        )
-    })
 }
 
 // ---------------------------------------------------------------------------
-// 2. Antigravity (`agy`) live usage (`daily-cloudcode-pa.googleapis.com`)
+// 2. Antigravity usage (the user's own `agy usage`)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GoogleOAuthClientKind {
-    Antigravity,
-    GeminiCli,
-}
-
-#[derive(Clone)]
-struct GeminiOAuthCreds {
-    path: PathBuf,
-    client: GoogleOAuthClientKind,
-    from_keyring: bool,
-    record: Value,
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_at_ms: Option<i64>,
-}
-
-fn agy_oauth_client(kind: GoogleOAuthClientKind) -> (String, String) {
-    match kind {
-        GoogleOAuthClientKind::Antigravity => (
-            [
-                "1071006060591-tmhssin2h21lcre235vtolojh4g403ep",
-                "apps.googleusercontent.com",
-            ]
-            .join("."),
-            ["GOCSPX", "K58FWR486LdLJ1mLB8sXC4z6qDAf"].join("-"),
-        ),
-        GoogleOAuthClientKind::GeminiCli => (
-            std::env::var("GEMINI_OAUTH_CLIENT_ID")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| {
-                    [
-                        "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j",
-                        "apps.googleusercontent.com",
-                    ]
-                    .join(".")
-                }),
-            std::env::var("GEMINI_OAUTH_CLIENT_SECRET")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| ["GOCSPX", "4uHgMPm-1o7Sk-geV6Cu5clXFsxl"].join("-")),
-        ),
-    }
-}
-
-fn expiry_ms_from_value(val: Option<&Value>) -> Option<i64> {
-    let v = val?;
-    if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
-        return Some(if n < 1e12 {
-            (n * 1000.0) as i64
-        } else {
-            n as i64
-        });
-    }
-    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-            return Some(dt.timestamp_millis());
-        }
-    }
-    None
-}
-
-fn parse_gemini_creds(
-    path: PathBuf,
-    client: GoogleOAuthClientKind,
-    from_keyring: bool,
-    val: Value,
-) -> Option<GeminiOAuthCreds> {
-    let token_rec = val.get("token").filter(|v| v.is_object()).unwrap_or(&val);
-    let access_token = token_rec
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let refresh_token = token_rec
-        .get("refresh_token")
-        .or_else(|| val.get("refresh_token"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let expires_at_ms = expiry_ms_from_value(token_rec.get("expiry_date"))
-        .or_else(|| expiry_ms_from_value(token_rec.get("expiry")))
-        .or_else(|| expiry_ms_from_value(val.get("expiry_date")))
-        .or_else(|| expiry_ms_from_value(val.get("expiry")));
-    Some(GeminiOAuthCreds {
-        path,
-        client,
-        from_keyring,
-        record: val,
-        access_token,
-        refresh_token,
-        expires_at_ms,
-    })
-}
-
-fn decode_go_keyring_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(b64) = trimmed.strip_prefix("go-keyring-base64:") {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-            if let Ok(s) = String::from_utf8(bytes) {
-                return s;
-            }
-        }
-    }
-    if let Some(hex_str) = trimmed.strip_prefix("go-keyring-encoded:") {
-        if let Ok(bytes) = hex::decode(hex_str.trim()) {
-            if let Ok(s) = String::from_utf8(bytes) {
-                return s;
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
-async fn read_agy_os_keyring(state: &AppState) -> Option<Value> {
-    let home_dir = state.config.home_dir.clone();
-    {
-        let guard = state.provider_usage.agy_keyring_cache.lock().await;
-        if let Some(ref cached) = *guard {
-            let token_exp = cached
-                .value
-                .pointer("/token/expiry_date")
-                .or_else(|| cached.value.pointer("/token/expiry"))
-                .or_else(|| cached.value.get("expiry_date"))
-                .or_else(|| cached.value.get("expiry"));
-            let token_expired =
-                expiry_ms_from_value(token_exp).is_some_and(|exp| exp <= now_ms() + 60_000);
-            if cached.home_dir == home_dir && Instant::now() < cached.expires_at && !token_expired {
-                return Some(cached.value.clone());
-            }
-        }
-    }
-
-    let raw_out: Option<String> = {
-        #[cfg(target_os = "macos")]
-        {
-            tokio::time::timeout(
-                Duration::from_secs(4),
-                Command::new("security")
-                    .args([
-                        "find-generic-password",
-                        "-s",
-                        "gemini",
-                        "-a",
-                        "antigravity",
-                        "-w",
-                    ])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output(),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut found = None;
-            if let Ok(Ok(out)) = tokio::time::timeout(
-                Duration::from_secs(4),
-                Command::new("secret-tool")
-                    .args(["lookup", "service", "gemini", "username", "antigravity"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output(),
-            )
-            .await
-            {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if out.status.success() && !s.is_empty() {
-                    found = Some(s);
-                }
-            }
-            if found.is_none() {
-                let dbus_py = "\
-import sys
-from gi.repository import Gio, GLib
-bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-def call(path, iface, method, params=None):
-    return bus.call_sync('org.freedesktop.secrets', path, iface, method, params, None, Gio.DBusCallFlags.NONE, 3000, None)
-unlocked, _ = call('/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', 'SearchItems', GLib.Variant('(a{ss})', ({'service': 'gemini', 'username': 'antigravity'},))).unpack()
-if not unlocked: sys.exit(0)
-_, sp = call('/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', 'OpenSession', GLib.Variant('(sv)', ('plain', GLib.Variant('s', '')))).unpack()
-try:
-    secrets = call('/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', 'GetSecrets', GLib.Variant('(aoo)', (unlocked, sp))).unpack()[0]
-    for p in unlocked:
-        s = secrets.get(p)
-        if s and bytes(s[2]):
-            sys.stdout.write(bytes(s[2]).decode('utf-8'))
-            break
-finally:
-    try: call(sp, 'org.freedesktop.Secret.Session', 'Close')
-    except Exception: pass
-";
-                if let Ok(Ok(out)) = tokio::time::timeout(
-                    Duration::from_secs(4),
-                    Command::new("/usr/bin/python3")
-                        .args(["-c", dbus_py])
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .output(),
-                )
-                .await
-                {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if out.status.success() && !s.is_empty() {
-                        found = Some(s);
-                    }
-                }
-            }
-            found
-        }
-        #[cfg(target_os = "windows")]
-        {
-            read_windows_generic_credential("gemini:antigravity")
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            None
-        }
-    };
-
-    let decoded = decode_go_keyring_value(&raw_out?);
-    let parsed = serde_json::from_str::<Value>(&decoded).ok()?;
-    *state.provider_usage.agy_keyring_cache.lock().await = Some(KeyringCacheEntry {
-        home_dir,
-        value: parsed.clone(),
-        expires_at: Instant::now() + KEYRING_CACHE_TTL,
-    });
-    Some(parsed)
-}
-
-#[cfg(target_os = "windows")]
-fn read_windows_generic_credential(target: &str) -> Option<String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    struct CredentialW {
-        flags: u32,
-        cred_type: u32,
-        target_name: *const u16,
-        comment: *const u16,
-        last_written: FileTime,
-        credential_blob_size: u32,
-        credential_blob: *const u8,
-        persist: u32,
-        attribute_count: u32,
-        attributes: *const std::ffi::c_void,
-        target_alias: *const u16,
-        user_name: *const u16,
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn CredReadW(
-            target_name: *const u16,
-            cred_type: u32,
-            flags: u32,
-            credential: *mut *mut CredentialW,
-        ) -> i32;
-        fn CredFree(buffer: *mut std::ffi::c_void);
-    }
-
-    const CRED_TYPE_GENERIC: u32 = 1;
-    let wide_target: Vec<u16> = OsStr::new(target)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut ptr: *mut CredentialW = std::ptr::null_mut();
-    // SAFETY: `wide_target` is NUL-terminated UTF-16 and `ptr` is a valid out-pointer.
-    let ok = unsafe { CredReadW(wide_target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
-    if ok == 0 || ptr.is_null() {
-        return None;
-    }
-    let result = unsafe {
-        let cred = &*ptr;
-        if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
-            None
-        } else {
-            let bytes = std::slice::from_raw_parts(
-                cred.credential_blob,
-                cred.credential_blob_size as usize,
-            );
-            match (!bytes.contains(&0))
-                .then(|| std::str::from_utf8(bytes).ok())
-                .flatten()
-            {
-                Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                _ if bytes.len() % 2 == 0 => {
-                    let u16s: Vec<u16> = bytes
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    let s = String::from_utf16_lossy(&u16s);
-                    let trimmed = s.trim_matches('\0').trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    }
-                }
-                _ => None,
-            }
-        }
-    };
-    // SAFETY: `ptr` was allocated by `CredReadW` and is freed exactly once.
-    unsafe { CredFree(ptr as *mut std::ffi::c_void) };
-    result
-}
-
-fn gemini_credential_paths(state: &AppState, own: Option<&str>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    if let Some(home) = own.map(Path::new) {
-        let agy = home.join("antigravity-cli");
-        let agy = ["antigravity-oauth-token", "oauth_creds.json"].map(|name| agy.join(name));
-        return (agy.into(), vec![home.join("oauth_creds.json")]);
-    }
-    let default_gemini_home = state.config.home_dir.join(".gemini");
-    let gemini_home = std::env::var("GEMINI_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| expand_tilde(s.trim(), &state.config.home_dir))
-        .unwrap_or_else(|| default_gemini_home.clone());
-
-    let mut agy_files = vec![
-        gemini_home.join("antigravity-cli/antigravity-oauth-token"),
-        gemini_home.join("antigravity-cli/oauth_creds.json"),
-    ];
-    if gemini_home != default_gemini_home {
-        agy_files.push(default_gemini_home.join("antigravity-cli/antigravity-oauth-token"));
-        agy_files.push(default_gemini_home.join("antigravity-cli/oauth_creds.json"));
-    }
-    let mut gemini_cli_paths = vec![gemini_home.join("oauth_creds.json")];
-    if gemini_home != default_gemini_home {
-        gemini_cli_paths.push(default_gemini_home.join("oauth_creds.json"));
-    }
-    gemini_cli_paths.push(
-        state
-            .config
-            .home_dir
-            .join(".config/gemini/oauth_creds.json"),
-    );
-    (agy_files, gemini_cli_paths)
-}
-
-async fn resolve_gemini_creds(state: &AppState, own: Option<&str>) -> Option<GeminiOAuthCreds> {
-    let (agy_files, gemini_cli_paths) = gemini_credential_paths(state, own);
-    for p in &agy_files {
-        if let Ok(raw) = tokio::fs::read_to_string(p).await {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(c) =
-                    parse_gemini_creds(p.clone(), GoogleOAuthClientKind::Antigravity, false, val)
-                {
-                    return Some(c);
-                }
-            }
-        }
-    }
-
-    // The system keyring has the user's own sign-in only; other accounts keep theirs in a file.
-    let shared = match own {
-        Some(_) => None,
-        None => read_agy_os_keyring(state).await,
-    };
-    if let Some(val) = shared {
-        if let Some(c) = parse_gemini_creds(
-            agy_files[0].clone(),
-            GoogleOAuthClientKind::Antigravity,
-            true,
-            val,
-        ) {
-            return Some(c);
-        }
-    }
-
-    for gemini_cli_path in gemini_cli_paths {
-        if let Ok(raw) = tokio::fs::read_to_string(&gemini_cli_path).await {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(c) = parse_gemini_creds(
-                    gemini_cli_path,
-                    GoogleOAuthClientKind::GeminiCli,
-                    false,
-                    val,
-                ) {
-                    return Some(c);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-async fn refresh_gemini_creds(
-    state: &AppState,
-    client: &reqwest::Client,
-    creds: &GeminiOAuthCreds,
-) -> Result<Option<GeminiOAuthCreds>, &'static str> {
-    let Some(ref refresh_token) = creds.refresh_token else {
-        return Ok(None);
-    };
-    let (client_id, client_secret) = agy_oauth_client(creds.client);
-    let resp = client
-        .post(GOOGLE_REFRESH_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token.as_str()),
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-        ])
-        .send()
-        .await
-        .map_err(|_| "network")?;
-
-    let status = resp.status().as_u16();
-    let body = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
-    if status == 400 && body.get("error").and_then(Value::as_str) == Some("invalid_grant") {
-        return Err("dead");
-    }
-    if !(200..300).contains(&status) {
-        return Err("http");
-    }
-    let Some(new_access) = body
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    else {
-        return Err("parse");
-    };
-    let new_refresh = body
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| creds.refresh_token.clone());
-    let new_expires_ms = body
-        .get("expires_in")
-        .and_then(Value::as_f64)
-        .filter(|&s| s.is_finite() && s > 0.0)
-        .map(|s| now_ms() + (s * 1000.0) as i64);
-
-    let mut next_record = creds.record.clone();
-    let target_obj = if next_record.get("token").is_some_and(Value::is_object) {
-        next_record.get_mut("token").and_then(Value::as_object_mut)
-    } else {
-        next_record.as_object_mut()
-    };
-    if let Some(obj) = target_obj {
-        obj.insert("access_token".into(), Value::String(new_access.clone()));
-        if let Some(ref rt) = new_refresh {
-            obj.insert("refresh_token".into(), Value::String(rt.clone()));
-        }
-        if let Some(exp) = new_expires_ms {
-            obj.insert("expiry_date".into(), json!(exp));
-            if let Some(dt) = Utc.timestamp_millis_opt(exp).single() {
-                obj.insert(
-                    "expiry".into(),
-                    Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-                );
-            }
-        }
-    }
-
-    if creds.from_keyring {
-        *state.provider_usage.agy_keyring_cache.lock().await = Some(KeyringCacheEntry {
-            home_dir: state.config.home_dir.clone(),
-            value: next_record.clone(),
-            expires_at: Instant::now() + KEYRING_CACHE_TTL,
-        });
-    } else {
-        save_sign_in(&creds.path, &next_record).await;
-    }
-
-    Ok(Some(GeminiOAuthCreds {
-        path: creds.path.clone(),
-        client: creds.client,
-        from_keyring: creds.from_keyring,
-        record: next_record,
-        access_token: new_access,
-        refresh_token: new_refresh,
-        expires_at_ms: new_expires_ms,
-    }))
-}
-
-fn parse_agy_plan_name(load_assist: &Value) -> Option<String> {
-    if let Some(name) = load_assist
-        .pointer("/paidTier/name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(name.to_string());
-    }
-    if let Some(name) = load_assist
-        .pointer("/currentTier/name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(name.to_string());
-    }
-    match load_assist
-        .pointer("/currentTier/id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-    {
-        Some("standard-tier") => Some("Paid".to_string()),
-        Some("free-tier") => Some("Free".to_string()),
-        Some("legacy-tier") => Some("Legacy".to_string()),
-        Some(other) if !other.is_empty() => Some(title_case(other)),
-        _ => None,
-    }
-}
 
 fn parse_agy_quota_summary(quota: &Value) -> Option<Vec<Value>> {
     let groups = quota.get("groups")?.as_array()?;
@@ -1782,8 +949,7 @@ fn parse_agy_quota_summary(quota: &Value) -> Option<Vec<Value>> {
         if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
             for bucket in buckets {
                 let bid = bucket
-                    .get("bucketId")
-                    .or_else(|| bucket.get("bucket_id"))
+                    .get("id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
@@ -1802,26 +968,12 @@ fn parse_agy_quota_summary(quota: &Value) -> Option<Vec<Value>> {
         let Some(bucket) = by_id.get(bucket_id) else {
             continue;
         };
-        let remaining = bucket
-            .get("remainingFraction")
-            .or_else(|| bucket.get("remaining_fraction"))
-            .and_then(Value::as_f64);
+        let remaining = bucket.get("remaining_fraction").and_then(Value::as_f64);
         let used = match remaining {
             Some(rem) if rem.is_finite() => clamp_percent(Some(((1.0 - rem) * 100.0).round())),
-            _ => bucket
-                .get("usedFraction")
-                .or_else(|| bucket.get("used_fraction"))
-                .and_then(Value::as_f64)
-                .and_then(|u| {
-                    let pct = if u <= 1.0 {
-                        (u * 100.0).round()
-                    } else {
-                        u.round()
-                    };
-                    clamp_percent(Some(pct))
-                }),
+            _ => None,
         };
-        let resets_at = iso_from_str(bucket.get("resetTime").or_else(|| bucket.get("reset_time")));
+        let resets_at = iso_from_str(bucket.get("reset_time"));
         if used.is_none() && resets_at.is_none() {
             continue;
         }
@@ -1840,475 +992,215 @@ fn parse_agy_quota_summary(quota: &Value) -> Option<Vec<Value>> {
     Some(out)
 }
 
-fn parse_agy_legacy_quota(quota: &Value) -> Vec<Value> {
-    let Some(buckets) = quota.get("buckets").and_then(Value::as_array) else {
-        return Vec::new();
+/// What `agy usage --json` says, or why it says nothing: not signed in (`None`) or a failure.
+async fn ask_agy_for_usage(
+    state: &AppState,
+    target: &UsageTarget,
+) -> Result<Vec<Value>, Option<String>> {
+    use crate::provider_health::{printed, probe, versions};
+    let id = &target.instance_id;
+    // Without `agy` nobody can be signed in to it.
+    let (binary, _) =
+        crate::rpc::orchestration::resolve_configured_binary(state, "antigravity", id)
+            .ok_or(None)?;
+    let command = || {
+        let mut command = crate::provider_runtime::build_spawn_command(&binary);
+        command
+            .env("NO_BROWSER", "true")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .envs(&target.env_overrides);
+        if state.config.home_dir.is_dir() {
+            command.current_dir(&state.config.home_dir);
+        }
+        command
     };
-    let mut grouped: HashMap<String, (Option<f64>, Option<String>)> = HashMap::new();
-    for bucket in buckets {
-        let model_id = bucket
-            .get("modelId")
-            .or_else(|| bucket.get("model_id"))
-            .or_else(|| bucket.get("displayName"))
-            .or_else(|| bucket.get("display_name"))
-            .and_then(Value::as_str)
-            .unwrap_or("Quota");
-        let lower = model_id.to_ascii_lowercase();
-        if lower.contains("claude")
-            || lower.contains("gpt")
-            || lower.starts_with("tab_")
-            || lower.starts_with("chat_")
-        {
-            continue;
-        }
-        let remaining = bucket
-            .get("remainingFraction")
-            .or_else(|| bucket.get("remaining_fraction"))
-            .and_then(Value::as_f64);
-        let used = match remaining {
-            Some(rem) if rem.is_finite() => clamp_percent(Some(((1.0 - rem) * 100.0).round())),
-            _ => bucket
-                .get("usedFraction")
-                .or_else(|| bucket.get("used_fraction"))
-                .and_then(Value::as_f64)
-                .and_then(|u| {
-                    clamp_percent(Some(if u <= 1.0 {
-                        (u * 100.0).round()
-                    } else {
-                        u.round()
-                    }))
-                }),
-        };
-        let resets_at = iso_from_str(bucket.get("resetTime").or_else(|| bucket.get("reset_time")));
-        if used.is_none() && resets_at.is_none() {
-            continue;
-        }
-        let label = if lower.contains("pro") {
-            "Pro".to_string()
-        } else if lower.contains("flash") {
-            "Flash".to_string()
-        } else {
-            model_id.to_string()
-        };
-        let replace = match grouped.get(&label) {
-            None => true,
-            Some((prev_u, _)) => match (used, *prev_u) {
-                (Some(u), Some(pu)) => u >= pu,
-                (Some(_), None) => true,
-                _ => false,
-            },
-        };
-        if replace {
-            grouped.insert(label, (used, resets_at));
-        }
+    let failed = |error: std::io::Error| {
+        tracing::warn!(account = %id, %error, "agy could not be started for its usage");
+        Some("Antigravity CLI could not be started.".to_string())
+    };
+    let version = printed(&probe(command(), &["--version"]).await.map_err(failed)?);
+    if !versions::at_least(versions::find(&version).as_deref(), MINIMUM_AGY_USAGE) {
+        return Err(Some(format!(
+            "Usage needs Antigravity CLI {MINIMUM_AGY_USAGE} or newer."
+        )));
     }
-
-    let mut out = Vec::new();
-    for preferred in ["Pro", "Flash"] {
-        if let Some((used, resets_at)) = grouped.remove(preferred) {
-            let mut row = json!({ "window": preferred });
-            if let Some(u) = used {
-                row["usedPercent"] = json!(u);
-            }
-            if let Some(r) = resets_at {
-                row["resetsAt"] = Value::String(r);
-            }
-            out.push(row);
-        }
+    let finished = probe(command(), &["usage", "--json"])
+        .await
+        .map_err(failed)?;
+    let answer = serde_json::from_str::<Value>(finished.stdout.trim()).unwrap_or_default();
+    if let Some(limits) = parse_agy_quota_summary(&answer["command"]["data"]) {
+        return Ok(limits);
     }
-    type GroupQuotaEntry = (String, (Option<f64>, Option<String>));
-    let mut rest: Vec<GroupQuotaEntry> = grouped.into_iter().collect();
-    rest.sort_by(|a, b| {
-        b.1 .0
-            .unwrap_or(-1.0)
-            .partial_cmp(&a.1 .0.unwrap_or(-1.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    for (window, (used, resets_at)) in rest {
-        if out.len() >= 4 {
-            break;
-        }
-        let mut row = json!({ "window": window });
-        if let Some(u) = used {
-            row["usedPercent"] = json!(u);
-        }
-        if let Some(r) = resets_at {
-            row["resetsAt"] = Value::String(r);
-        }
-        out.push(row);
+    let said = printed(&finished);
+    if said.to_lowercase().contains("sign in") {
+        return Err(None);
     }
-    out
+    tracing::warn!(account = %id, code = ?finished.code, %said, "agy did not report usage");
+    Err(Some("Antigravity CLI did not report usage.".into()))
 }
 
-async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Value {
-    let source = "antigravity-cloudcode";
-    let home_for_scan = target
+/// Google does not support apps that ask for the quota of a personal plan on their own, so only
+/// the user's Refresh starts `agy`. Until the next one, what it said stays shown.
+async fn antigravity_usage(
+    state: &AppState,
+    target: &UsageTarget,
+    refresh: bool,
+    cached: &mut Option<CachedSnapshot>,
+) -> Value {
+    if let Some((entry, snapshot)) = cached
+        .as_ref()
+        .and_then(|e| Some((e, e.snapshot.as_ref()?)))
+    {
+        let (age, was_asked) = (
+            entry.fetched_at.elapsed(),
+            snapshot["source"] == AGY_USAGE_SOURCE,
+        );
+        let reuse = if refresh {
+            was_asked && age < CLI_MIN_INTERVAL
+        } else {
+            age < entry.ttl
+        };
+        if reuse {
+            return aged_agy_reading(snapshot, age);
+        }
+    }
+    let agy_home = target
         .home_path
         .as_deref()
         .map(|h| expand_tilde(h, &state.config.home_dir))
         .unwrap_or_else(|| state.config.home_dir.join(".gemini"));
     let local_lines =
-        tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&home_for_scan).0)
+        tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&agy_home).0)
             .await
             .unwrap_or_default();
-    let Some(mut creds) = resolve_gemini_creds(state, target.home_path.as_deref()).await else {
-        let key = target.env_overrides.get("GEMINI_API_KEY").cloned();
-        if key
-            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
-            .is_some_and(|v| !v.trim().is_empty())
-        {
-            let mut lines = vec![json!({
-                "label": "Credits",
-                "value": "This Gemini API key has no Cloud Code quota window; remaining limits stay in `agy`.",
-            })];
-            lines.extend(local_lines);
-            return build_snapshot(
-                "antigravity",
-                Some(&target.instance_id),
-                "ok",
-                source,
-                Vec::new(),
-                lines,
-                Some("API key".to_string()),
-                None,
-                None,
-                false,
-            );
-        }
-        return build_snapshot(
+    let line = |label: &str, value: &str| {
+        let mut lines = vec![json!({ "label": label, "value": value })];
+        lines.extend(local_lines.clone());
+        lines
+    };
+    let answer = |status, source, limits, lines, detail: Option<String>| {
+        let id = Some(target.instance_id.as_str());
+        build_snapshot(
             "antigravity",
-            Some(&target.instance_id),
-            "needs-auth",
+            id,
+            status,
             source,
-            Vec::new(),
-            local_lines,
+            limits,
+            lines,
             None,
-            Some("Sign in with `agy login` to enable usage.".to_string()),
+            detail,
             None,
             false,
-        );
-    };
-
-    let client = usage_client();
-    let needs_refresh = creds
-        .expires_at_ms
-        .is_some_and(|exp| exp <= now_ms() + 5 * 60 * 1000);
-    if creds.refresh_token.is_some() && needs_refresh {
-        match refresh_gemini_creds(state, &client, &creds).await {
-            Ok(Some(refreshed)) => creds = refreshed,
-            Err("dead") => {
-                return build_snapshot(
-                    "antigravity",
-                    Some(&target.instance_id),
-                    "needs-auth",
-                    source,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Some("Antigravity login expired. Sign in again with `agy login`.".to_string()),
-                    None,
-                    false,
-                );
-            }
-            Err(other_err) => {
-                return build_snapshot(
-                    "antigravity",
-                    Some(&target.instance_id),
-                    "error",
-                    source,
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Some(format!(
-                        "Could not refresh Antigravity OAuth token ({other_err})."
-                    )),
-                    None,
-                    false,
-                );
-            }
-            Ok(None) => {}
-        }
-    }
-
-    let load_body = json!({
-        "metadata": {
-            "ideType": "GEMINI_CLI",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-        }
-    });
-
-    let mut origin = match creds.client {
-        GoogleOAuthClientKind::Antigravity => DAILY_CLOUD_CODE_ORIGIN,
-        GoogleOAuthClientKind::GeminiCli => PROD_CLOUD_CODE_ORIGIN,
-    };
-
-    let post_cc = |url: String, token: String, body: Value| {
-        let c = client.clone();
-        async move {
-            c.post(url)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("Content-Type", "application/json")
-                .header("User-Agent", CLOUD_CODE_USER_AGENT)
-                .json(&body)
-                .send()
-                .await
-        }
-    };
-
-    let mut summary_resp = match post_cc(
-        format!("{origin}/v1internal:retrieveUserQuotaSummary"),
-        creds.access_token.clone(),
-        json!({}),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => {
-            return build_snapshot(
-                "antigravity",
-                Some(&target.instance_id),
-                "error",
-                source,
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some("Could not reach Google Code Assist usage.".to_string()),
-                None,
-                false,
-            );
-        }
-    };
-
-    if origin == DAILY_CLOUD_CODE_ORIGIN && matches!(summary_resp.status().as_u16(), 403 | 404) {
-        origin = PROD_CLOUD_CODE_ORIGIN;
-        if let Ok(r) = post_cc(
-            format!("{origin}/v1internal:retrieveUserQuotaSummary"),
-            creds.access_token.clone(),
-            json!({}),
         )
-        .await
-        {
-            summary_resp = r;
-        }
-    }
-
-    let summary_status = summary_resp.status().as_u16();
-    if summary_status == 401 {
-        return build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "needs-auth",
-            source,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some("Sign in with `agy login` to enable usage.".to_string()),
-            None,
-            false,
-        );
-    }
-
-    if summary_resp.status().is_success() {
-        if let Ok(summary_json) = summary_resp.json::<Value>().await {
-            if let Some(mut summary_limits) = parse_agy_quota_summary(&summary_json) {
-                let load_json = match post_cc(
-                    format!("{origin}/v1internal:loadCodeAssist"),
-                    creds.access_token.clone(),
-                    load_body.clone(),
+    };
+    let signed_out = || Some("Run `agy` in a terminal to sign in, then press Refresh.".to_string());
+    let (snapshot, ttl) = if !refresh {
+        // Who never used `agy` here gets no row of its own.
+        let snapshot = if local_lines.is_empty() {
+            answer(
+                "needs-auth",
+                "agy-local",
+                Vec::new(),
+                Vec::new(),
+                signed_out(),
+            )
+        } else {
+            let lines = line("Quota", "Press Refresh in Settings → Usage");
+            answer("ok", "agy-local", Vec::new(), lines, None)
+        };
+        (snapshot, CACHE_TTL_OK)
+    } else {
+        let has_key = || {
+            let own = target.env_overrides.get("GEMINI_API_KEY").cloned();
+            let key = own.or_else(|| std::env::var("GEMINI_API_KEY").ok());
+            key.is_some_and(|key| !key.trim().is_empty())
+        };
+        match ask_agy_for_usage(state, target).await {
+            Ok(limits) => {
+                let lines = local_lines.clone();
+                (
+                    answer("ok", AGY_USAGE_SOURCE, limits, lines, None),
+                    AGY_KEEP,
                 )
-                .await
-                {
-                    Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
-                    _ => None,
-                };
-                let plan_name = load_json.as_ref().and_then(parse_agy_plan_name);
-                if summary_limits.is_empty() {
-                    if let Some(proj_id) = load_json
-                        .as_ref()
-                        .and_then(|v| v.get("cloudaicompanionProject"))
-                        .and_then(Value::as_str)
-                    {
-                        if let Ok(qr) = post_cc(
-                            format!("{origin}/v1internal:retrieveUserQuota"),
-                            creds.access_token.clone(),
-                            json!({ "project": proj_id }),
-                        )
-                        .await
-                        {
-                            if qr.status().is_success() {
-                                if let Ok(qjson) = qr.json::<Value>().await {
-                                    summary_limits = parse_agy_legacy_quota(&qjson);
-                                }
-                            }
-                        }
-                    }
-                }
-                return build_snapshot(
-                    "antigravity",
-                    Some(&target.instance_id),
-                    "ok",
-                    source,
-                    summary_limits,
-                    local_lines,
-                    plan_name,
-                    None,
-                    None,
-                    false,
+            }
+            Err(None) if has_key() => {
+                let lines = line("Quota", "A Gemini API key has none; see Google AI Studio");
+                (
+                    answer("ok", AGY_USAGE_SOURCE, Vec::new(), lines, None),
+                    AGY_KEEP,
+                )
+            }
+            Err(None) => {
+                let lines = local_lines.clone();
+                let snapshot = answer(
+                    "needs-auth",
+                    AGY_USAGE_SOURCE,
+                    Vec::new(),
+                    lines,
+                    signed_out(),
                 );
+                (snapshot, CACHE_TTL_OK)
+            }
+            Err(why) => {
+                let lines = local_lines.clone();
+                (
+                    answer("error", AGY_USAGE_SOURCE, Vec::new(), lines, why),
+                    CACHE_TTL_OK,
+                )
             }
         }
-    }
-
-    if summary_status == 429 || summary_status >= 500 {
-        return build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "error",
-            source,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(format!(
-                "Antigravity quota request failed ({summary_status})."
-            )),
-            None,
-            false,
-        );
-    }
-
-    // Legacy fallback: loadCodeAssist + retrieveUserQuota
-    let load_resp = match post_cc(
-        format!("{origin}/v1internal:loadCodeAssist"),
-        creds.access_token.clone(),
-        load_body,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => {
-            return build_snapshot(
-                "antigravity",
-                Some(&target.instance_id),
-                "error",
-                source,
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some("Could not reach Google Code Assist usage.".to_string()),
-                None,
-                false,
-            );
-        }
     };
-    if matches!(load_resp.status().as_u16(), 401 | 403) {
-        return build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "needs-auth",
-            source,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some("Sign in with `agy login` to enable usage.".to_string()),
-            None,
-            false,
-        );
-    }
-    if !load_resp.status().is_success() {
-        return build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "error",
-            source,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(format!(
-                "Antigravity Code Assist request failed ({}).",
-                load_resp.status().as_u16()
-            )),
-            None,
-            false,
-        );
-    }
-    let load_json = load_resp
-        .json::<Value>()
-        .await
-        .unwrap_or_else(|_| json!({}));
-    let plan_name = parse_agy_plan_name(&load_json);
-    let project_id = load_json
-        .get("cloudaicompanionProject")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
-        .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT_ID").ok());
-    let qbody = match project_id {
-        Some(p) if !p.trim().is_empty() => json!({ "project": p.trim() }),
-        _ => json!({}),
+    *cached = Some(CachedSnapshot {
+        snapshot: Some(snapshot.clone()),
+        fetched_at: Instant::now(),
+        ttl,
+        credentials: Vec::new(),
+    });
+    snapshot
+}
+
+/// A reading as it counts now: a window that started anew since is left out, and the reader sees
+/// how old the rest is.
+fn aged_agy_reading(snapshot: &Value, age: Duration) -> Value {
+    let mut snapshot = snapshot.clone();
+    let Some(limits) = snapshot["limits"]
+        .as_array_mut()
+        .filter(|limits| !limits.is_empty())
+    else {
+        return snapshot;
     };
-    let quota_resp = post_cc(
-        format!("{origin}/v1internal:retrieveUserQuota"),
-        creds.access_token,
-        qbody,
-    )
-    .await;
-    match quota_resp {
-        Ok(r) if r.status().is_success() => {
-            let qjson = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
-            build_snapshot(
-                "antigravity",
-                Some(&target.instance_id),
-                "ok",
-                source,
-                parse_agy_legacy_quota(&qjson),
-                local_lines,
-                plan_name,
-                None,
-                None,
-                false,
-            )
-        }
-        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "needs-auth",
-            source,
-            Vec::new(),
-            Vec::new(),
-            plan_name,
-            Some("Sign in with `agy login` to enable usage.".to_string()),
-            None,
-            false,
-        ),
-        Ok(r) => build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "error",
-            source,
-            Vec::new(),
-            Vec::new(),
-            plan_name,
-            Some(format!(
-                "Antigravity quota request failed ({}).",
-                r.status().as_u16()
-            )),
-            None,
-            false,
-        ),
-        Err(_) => build_snapshot(
-            "antigravity",
-            Some(&target.instance_id),
-            "error",
-            source,
-            Vec::new(),
-            Vec::new(),
-            plan_name,
-            Some("Could not reach Google Code Assist usage.".to_string()),
-            None,
-            false,
-        ),
+    limits.retain(|limit| {
+        let reset = limit["resetsAt"].as_str();
+        let reset = reset.and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        reset.map_or(true, |at| at > Utc::now())
+    });
+    let minutes = age.as_secs() / 60;
+    let ago = match minutes {
+        0 => return snapshot,
+        1..=59 => format!("{minutes} min ago"),
+        _ => format!("{} h ago", minutes / 60),
+    };
+    if let Some(lines) = snapshot["usageLines"].as_array_mut() {
+        lines.insert(0, json!({ "label": "Quota read", "value": ago }));
     }
+    snapshot
+}
+
+fn expiry_ms_from_value(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+        return Some(if n < 1e12 {
+            (n * 1000.0) as i64
+        } else {
+            n as i64
+        });
+    }
+    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -2612,9 +1504,10 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
         .as_deref()
         .map(|h| expand_tilde(h, &state.config.home_dir))
         .unwrap_or_else(|| state.config.home_dir.join(".codex"));
-    let local_lines = tokio::task::spawn_blocking(move || scan_codex_local_usage_lines(&local_dir).0)
-        .await
-        .unwrap_or_default();
+    let local_lines =
+        tokio::task::spawn_blocking(move || scan_codex_local_usage_lines(&local_dir).0)
+            .await
+            .unwrap_or_default();
 
     let Some(auth) = resolve_codex_auth(&state.config.home_dir, target.home_path.as_deref()).await
     else {
@@ -2856,7 +1749,9 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
             crate::provider_runtime::query_codex_rate_limits(&bin_path, &environment)
                 .await
                 // The credits of another account must not be offered for this one.
-                .filter(|v| account_id.is_some() && v["accountId"].as_str() == account_id.as_deref())
+                .filter(|v| {
+                    account_id.is_some() && v["accountId"].as_str() == account_id.as_deref()
+                })
                 .and_then(|v| parse_codex_reset_credits(&v))
         } else {
             None
@@ -3851,7 +2746,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_expired_claude_token_is_not_a_missing_sign_in() {
+    async fn claude_usage_comes_from_the_cli_alone() {
         use std::os::unix::fs::PermissionsExt;
         if std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_ok_and(|v| !v.trim().is_empty()) {
             return;
@@ -3859,8 +2754,8 @@ mod tests {
         let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
         let own = tmp.join("own");
         std::fs::create_dir_all(&own).unwrap();
-        let login = json!({ "claudeAiOauth": { "accessToken": "old", "refreshToken": "r",
-            "expiresAt": 1, "scopes": ["user:profile"], "subscriptionType": "team" } });
+        let login = json!({ "claudeAiOauth": { "accessToken": "valid", "refreshToken": "r",
+            "expiresAt": 4_102_444_800_000_i64, "scopes": ["user:profile"], "subscriptionType": "team" } });
         std::fs::write(own.join(".credentials.json"), login.to_string()).unwrap();
         let cli = tmp.join("claude");
         let write_cli = |limits: &str| {
@@ -3896,6 +2791,10 @@ done
         write_cli(r#"{"rate_limits_available":false,"rate_limits":null}"#);
         let usage = fetch_claude_usage(&state, &target).await;
         assert_eq!(usage["status"], "needs-auth");
+        // Limits that could not be read are not a missing sign-in.
+        write_cli(r#"{"rate_limits_available":true,"rate_limits":null}"#);
+        let usage = fetch_claude_usage(&state, &target).await;
+        assert_eq!(usage["status"], "error");
 
         // A login that cannot be renewed is asked about once, until it changes.
         let expired = r#"#!/bin/sh
@@ -3921,6 +2820,73 @@ exit 1
         let _ = std::fs::remove_dir_all(tmp);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_accounts_are_asked_rarely_and_one_after_another() {
+        use crate::rpc::server_and_provider::{
+            load_settings, save_settings, tests::isolated_state,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+        if set("CLAUDE_CODE_OAUTH_TOKEN") || set("SAINT_PROVIDERS") {
+            return;
+        }
+        let (state, tmp) = isolated_state();
+        let cli = tmp.join("claude");
+        let script = r#"#!/bin/sh
+echo start >> "$0.log"
+mkdir "$0.busy" || echo overlap >> "$0.log"
+sleep 0.3
+rmdir "$0.busy"
+while read -r line; do
+  case "$line" in *get_usage*)
+    echo '{"type":"control_response","response":{"subtype":"success","request_id":"saint-discovery-usage","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":19}}}}}';;
+  esac
+done
+"#;
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut settings = load_settings(&state);
+        settings["providers"]["claudeAgent"]["binaryPath"] = json!(cli);
+        settings["providerInstances"] = json!({
+            "claude_two": { "driver": "claudeAgent" },
+            "claude_three": { "driver": "claudeAgent" },
+        });
+        save_settings(&state, &settings).unwrap();
+        let ask = |force| list_provider_usage(state.clone(), force, Some("claudeAgent".into()));
+        // Refresh pressed right after a check answers from that check.
+        for force in [false, false, true] {
+            let rows = ask(force).await;
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row["status"] == "ok"), "{rows:?}");
+            let log = std::fs::read_to_string(tmp.join("claude.log")).unwrap();
+            assert_eq!(log, "start\n".repeat(3));
+        }
+
+        // Switched off, not even the cached rows are left.
+        settings["claudeUsageChecksEnabled"] = json!(false);
+        save_settings(&state, &settings).unwrap();
+        assert!(ask(true).await.is_empty());
+        let log = std::fs::read_to_string(tmp.join("claude.log")).unwrap();
+        assert_eq!(log.lines().count(), 3);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn claude_values_stand_in_for_an_hour() {
+        let read = |minutes| {
+            let at = Utc::now() - chrono::Duration::minutes(minutes);
+            json!({ "status": "ok", "updatedAt": at.to_rfc3339(), "limits": [1] })
+        };
+        let last = last_claude_values(&read(20)).unwrap();
+        assert_eq!(
+            (&last["stale"], &last["limits"]),
+            (&json!(true), &json!([1]))
+        );
+        assert_eq!(last_claude_values(&read(61)), None);
+        assert_eq!(last_claude_values(&json!({ "status": "error" })), None);
+    }
+
     #[test]
     fn usage_targets_include_every_enabled_provider_without_path_checks() {
         if std::env::var("SAINT_PROVIDERS").is_ok_and(|v| !v.trim().is_empty()) {
@@ -3937,7 +2903,10 @@ exit 1
             .map(|t| t.provider)
             .collect();
         for p in ["codex", "claudeAgent", "antigravity"] {
-            assert!(providers.iter().any(|x| x == p), "{p} missing from {providers:?}");
+            assert!(
+                providers.iter().any(|x| x == p),
+                "{p} missing from {providers:?}"
+            );
         }
         assert!(!providers.iter().any(|x| x == "opencode"));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3971,24 +2940,88 @@ exit 1
         assert_eq!(snap["usageLines"][0]["value"], "$12.50 of $50.00");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_usage_is_read_by_agy_and_only_on_refresh() {
+        use crate::rpc::server_and_provider::{
+            load_settings, save_settings, tests::isolated_state,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+        if set("GEMINI_API_KEY") || set("SAINT_PROVIDERS") {
+            return;
+        }
+        let (state, tmp) = isolated_state();
+        let cli = tmp.join("agy");
+        let write_cli = |version: &str, usage: &str| {
+            let script = format!(
+                r#"#!/bin/sh
+if [ "$1" = --version ]; then echo {version}; exit; fi
+echo "$*" >> "$0.log"
+{usage}
+"#
+            );
+            std::fs::write(&cli, script).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let asked = || std::fs::read_to_string(tmp.join("agy.log")).unwrap_or_default();
+        let mut settings = load_settings(&state);
+        settings["providers"]["antigravity"]["binaryPath"] = json!(cli);
+        save_settings(&state, &settings).unwrap();
+        let ask = |refresh| {
+            let rows = list_provider_usage(state.clone(), refresh, Some("antigravity".into()));
+            async { rows.await.remove(0) }
+        };
+
+        write_cli("1.5.21", "exit 1");
+        assert_eq!(ask(false).await["status"], "needs-auth");
+        let old = ask(true).await;
+        assert_eq!(old["status"], "error");
+        assert!(old["detail"].as_str().unwrap().contains("1.5.22"));
+        assert_eq!(asked(), "");
+
+        state
+            .provider_usage
+            .invalidate_provider("antigravity")
+            .await;
+        write_cli(
+            "1.6.4",
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"2999-01-01T00:00:00Z"},{"id":"gemini-5h","remaining_fraction":0.72},{"id":"3p-5h","remaining_fraction":0.1}]}]}}}'"#,
+        );
+        assert_eq!(ask(false).await["limits"], json!([]));
+        assert_eq!(asked(), "");
+        // A second Refresh right away and the app's own polling answer from the first.
+        for refresh in [true, true, false] {
+            let usage = ask(refresh).await;
+            assert_eq!(usage["status"], "ok");
+            assert_eq!(usage["limits"][0]["window"], "5h");
+            assert_eq!(usage["limits"][0]["usedPercent"], 28.0);
+            assert_eq!(usage["limits"][1]["usedPercent"], 10.0);
+            assert_eq!(usage["limits"].as_array().unwrap().len(), 2);
+            assert_eq!(asked(), "usage --json\n");
+        }
+
+        state
+            .provider_usage
+            .invalidate_provider("antigravity")
+            .await;
+        write_cli(
+            "1.6.4",
+            "echo 'Error: Please sign in to view account usage.' >&2; exit 1",
+        );
+        assert_eq!(ask(true).await["status"], "needs-auth");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     #[test]
-    fn parses_antigravity_quota_summary_pools() {
-        let body = json!({
-            "groups": [
-                {
-                    "buckets": [
-                        { "bucketId": "gemini-5h", "remainingFraction": 0.72, "resetTime": "2026-12-18T14:00:00Z" },
-                        { "bucketId": "gemini-weekly", "remainingFraction": 0.90, "resetTime": "2026-12-25T00:00:00Z" },
-                        { "bucketId": "3p-5h", "remainingFraction": 0.1 }
-                    ]
-                }
-            ]
-        });
-        let limits = parse_agy_quota_summary(&body).expect("summary");
-        assert_eq!(limits.len(), 2);
-        assert_eq!(limits[0]["window"], "5h");
-        assert_eq!(limits[0]["usedPercent"], 28.0);
-        assert_eq!(limits[1]["window"], "Weekly");
-        assert_eq!(limits[1]["usedPercent"], 10.0);
+    fn an_old_antigravity_reading_says_so_and_drops_windows_that_started_anew() {
+        let at = |hours| (Utc::now() + chrono::Duration::hours(hours)).to_rfc3339();
+        let reading = json!({ "usageLines": [], "limits": [
+            { "window": "5h", "resetsAt": at(-1) }, { "window": "Weekly", "resetsAt": at(9) },
+        ] });
+        let aged = aged_agy_reading(&reading, Duration::from_secs(2 * 60 * 60 + 5));
+        assert_eq!(aged["limits"].as_array().unwrap().len(), 1);
+        assert_eq!(aged["limits"][0]["window"], "Weekly");
+        assert_eq!(aged["usageLines"][0]["value"], "2 h ago");
     }
 }

@@ -54,12 +54,40 @@ pub struct QueuedTurnItem {
     pub source_proposed_plan: Option<Value>,
     /// The turn ends only when its background tasks have.
     pub waits_for_tasks: bool,
+    /// The agent may read the message in the middle of the turn before it.
+    pub joins_live_turn: bool,
+}
+
+impl QueuedTurnItem {
+    fn settings(&self) -> TurnSettings {
+        (
+            self.model_selection.clone(),
+            self.runtime_mode.clone(),
+            self.interaction_mode.clone(),
+        )
+    }
+}
+
+/// The model selection, runtime mode and interaction mode of a turn.
+pub type TurnSettings = (Value, String, String);
+
+/// What the user says to a turn that is already running.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveMessage {
+    /// Set for a message that waits in the queue until the agent has read it.
+    pub waiting_id: Option<String>,
+    pub text: String,
+    pub images: Vec<(PathBuf, String)>,
 }
 
 pub struct ActiveTurnControl {
     pub turn_id: String,
     pub cancel_tx: Option<oneshot::Sender<()>>,
-    pub steer_tx: Option<mpsc::UnboundedSender<String>>,
+    pub steer_tx: Option<mpsc::UnboundedSender<LiveMessage>>,
+    /// Which waiting messages may join the turn. `None` takes none.
+    joined_by: Option<TurnSettings>,
+    /// The waiting messages the turn was given.
+    offered: HashSet<String>,
     tasks_tx: Option<mpsc::UnboundedSender<TaskRequest>>,
     /// Open approvals by id, with their canonical request type.
     approvals: HashMap<String, (oneshot::Sender<String>, &'static str)>,
@@ -183,6 +211,8 @@ pub struct ThreadTurnRuntime {
     session_grants: std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>,
     /// Threads whose agent has background tasks at work between two turns.
     background: std::sync::Mutex<HashSet<String>>,
+    /// Turns with an answer that could not be written to the database, and why.
+    unsaved_answers: std::sync::Mutex<HashMap<String, String>>,
 }
 
 /// How long an unused session-wide approval lasts, like an idle provider session.
@@ -291,7 +321,7 @@ impl ThreadTurnRuntime {
         thread_id: &str,
         turn_id: &str,
         cancel_tx: oneshot::Sender<()>,
-        steer_tx: Option<mpsc::UnboundedSender<String>>,
+        steer_tx: Option<mpsc::UnboundedSender<LiveMessage>>,
     ) {
         let mut guard = self.active_turns.lock().await;
         let starting = self.starting_turns().remove(thread_id);
@@ -305,6 +335,8 @@ impl ThreadTurnRuntime {
                 turn_id: turn_id.to_string(),
                 cancel_tx: Some(cancel_tx),
                 steer_tx,
+                joined_by: None,
+                offered: HashSet::new(),
                 tasks_tx: None,
                 approvals: HashMap::new(),
                 user_inputs: HashMap::new(),
@@ -326,18 +358,99 @@ impl ThreadTurnRuntime {
             .is_some_and(|d| !d.is_empty())
     }
 
-    pub async fn set_steer_sender(
+    /// For a provider that learns only later whether it takes messages during a turn.
+    pub(crate) async fn set_steer_sender(
         &self,
+        state: &AppState,
         thread_id: &str,
         turn_id: &str,
-        steer_tx: mpsc::UnboundedSender<String>,
+        steer_tx: mpsc::UnboundedSender<LiveMessage>,
     ) {
-        let mut guard = self.active_turns.lock().await;
-        if let Some(ctrl) = guard.get_mut(thread_id) {
-            if ctrl.turn_id == turn_id {
-                ctrl.steer_tx = Some(steer_tx);
+        {
+            let mut turns = self.active_turns.lock().await;
+            if let Some(turn) = turns.get_mut(thread_id).filter(|t| t.turn_id == turn_id) {
+                turn.steer_tx = Some(steer_tx);
             }
         }
+        self.offer_waiting(state, thread_id).await;
+    }
+
+    /// Lets waiting messages with the same settings join the turn.
+    pub(crate) async fn let_waiting_join(
+        &self,
+        state: &AppState,
+        thread_id: &str,
+        turn_id: &str,
+        settings: TurnSettings,
+    ) {
+        {
+            let mut turns = self.active_turns.lock().await;
+            if let Some(turn) = turns.get_mut(thread_id).filter(|t| t.turn_id == turn_id) {
+                turn.joined_by = Some(settings);
+            }
+        }
+        self.offer_waiting(state, thread_id).await;
+    }
+
+    /// Gives the running turn the messages that wait. Each stays in the queue until the agent has
+    /// read it, so one it never reads gets a turn of its own. They keep their order: nothing
+    /// overtakes a message that needs its own turn.
+    pub(crate) async fn offer_waiting(&self, state: &AppState, thread_id: &str) {
+        let mut turns = self.active_turns.lock().await;
+        let Some(turn) = turns.get_mut(thread_id) else { return };
+        let (Some(tx), Some(settings)) = (&turn.steer_tx, &turn.joined_by) else {
+            return;
+        };
+        let queue = self.queued_turns.lock().await;
+        for item in queue.get(thread_id).into_iter().flatten() {
+            if !item.joins_live_turn || item.settings() != *settings {
+                return;
+            }
+            if turn.offered.contains(&item.message_id) {
+                continue;
+            }
+            let prompt = item.prompt.clone();
+            let message = LiveMessage {
+                waiting_id: Some(item.message_id.clone()),
+                text: crate::rpc::orchestration::goals::with_goal(state, thread_id, prompt),
+                images: item.image_attachments.clone(),
+            };
+            if tx.send(message).is_err() {
+                return;
+            }
+            turn.offered.insert(item.message_id.clone());
+        }
+    }
+
+    /// Takes a message out of the queue. `None` when it does not wait any more.
+    pub(crate) async fn take_waiting(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Option<QueuedTurnItem> {
+        let mut queues = self.queued_turns.lock().await;
+        let queue = queues.get_mut(thread_id)?;
+        let at = queue.iter().position(|item| item.message_id == message_id)?;
+        let item = queue.remove(at);
+        if queue.is_empty() {
+            queues.remove(thread_id);
+        }
+        item
+    }
+
+    /// Makes a waiting message the next one. False when it does not wait any more.
+    pub(crate) async fn bring_forward(&self, thread_id: &str, message_id: &str) -> bool {
+        let mut queues = self.queued_turns.lock().await;
+        let Some(queue) = queues.get_mut(thread_id) else {
+            return false;
+        };
+        let Some(at) = queue.iter().position(|item| item.message_id == message_id) else {
+            return false;
+        };
+        if let Some(item) = queue.remove(at) {
+            queue.push_front(item);
+        }
+        true
     }
 
     /// Lets the turn take commands for single tasks.
@@ -367,10 +480,14 @@ impl ThreadTurnRuntime {
         Some(answer)
     }
 
-    pub async fn try_steer_active_turn(&self, thread_id: &str, text: &str) -> SteerAttempt {
+    pub async fn try_steer_active_turn(
+        &self,
+        thread_id: &str,
+        message: LiveMessage,
+    ) -> SteerAttempt {
         let guard = self.active_turns.lock().await;
         match guard.get(thread_id).and_then(|ctrl| ctrl.steer_tx.as_ref()) {
-            Some(tx) if tx.send(text.to_string()).is_ok() => SteerAttempt::Delivered,
+            Some(tx) if tx.send(message).is_ok() => SteerAttempt::Delivered,
             // The turn already produced its final answer and closed its input.
             Some(_) => SteerAttempt::TurnClosing,
             None => SteerAttempt::Unsupported,
@@ -443,6 +560,21 @@ impl ThreadTurnRuntime {
         free
     }
 
+    /// Remembers that a part of the turn's answer was not saved, so the turn cannot end well.
+    pub(crate) fn note_unsaved_answer(&self, turn_id: &str, error: String) {
+        let mut unsaved = self
+            .unsaved_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsaved.entry(turn_id.to_string()).or_insert(error);
+    }
+
+    pub(crate) fn take_unsaved_answer(&self, turn_id: &str) -> Option<String> {
+        self.unsaved_answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(turn_id)
+    }
     pub(crate) fn has_occupied_threads(&self) -> bool {
         !self.occupants().is_empty()
     }
@@ -523,9 +655,15 @@ impl ThreadTurnRuntime {
         }
     }
 
-    pub async fn clear_queued_turns(&self, state: &AppState, thread_id: &str) {
+    /// Drops everything that waits and returns it.
+    pub async fn clear_queued_turns(
+        &self,
+        state: &AppState,
+        thread_id: &str,
+    ) -> VecDeque<QueuedTurnItem> {
         forget_waiting(state, thread_id, None);
-        self.queued_turns.lock().await.remove(thread_id);
+        let dropped = self.queued_turns.lock().await.remove(thread_id);
+        dropped.unwrap_or_default()
     }
 
     pub async fn register_pending_approval(
@@ -1237,11 +1375,25 @@ fn map_codex_runtime_mode(runtime_mode: &str) -> (&'static str, &'static str, &'
     }
 }
 
+/// The waiting message that a `userMessage` item of Codex shows as read. Codex versions before
+/// `clientUserMessageId` only repeat the text.
+fn take_read(unread: &mut Vec<(String, String)>, item: &Value) -> Option<String> {
+    let at = match item["clientId"].as_str() {
+        Some(id) => unread.iter().position(|(waiting, _)| waiting == id),
+        None => {
+            let content = item["content"].as_array().into_iter().flatten();
+            let said: Vec<&str> = content.filter_map(|part| part["text"].as_str()).collect();
+            unread.iter().position(|(_, text)| said.contains(&text.as_str()))
+        }
+    };
+    at.map(|at| unread.remove(at).0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_codex_app_server_turn<FDelta, FAct, FReason, FSeal>(
     params: &CodexAppServerTurnParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
-    steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    steer_rx: &mut mpsc::UnboundedReceiver<LiveMessage>,
     tasks_rx: &mut mpsc::UnboundedReceiver<TaskRequest>,
     accumulated_text: &mut String,
     observed_resume_id: &mut Option<String>,
@@ -1376,7 +1528,10 @@ where
     let mut conversation_router = CodexConversationRouter::default();
     let mut plan_draft = crate::codex_notices::PlanDraft::default();
     let mut last_rate_limits: Option<Value> = None;
-    let mut steer_req_ids: HashSet<u64> = HashSet::new();
+    // Whether each steer is a message that waits in the queue, by request.
+    let mut steer_req_ids: HashMap<u64, bool> = HashMap::new();
+    // The waiting messages Codex was given and has not read, with their text.
+    let mut unread: Vec<(String, String)> = Vec::new();
     let mut tasks = CodexTasks::default();
     // The gateway authorizes the calls of an active group's coordinator itself.
     let saint_tools = if params.plan_mode {
@@ -1410,24 +1565,30 @@ where
                     let _ = send_rpc(&mut stdin, rpc).await;
                 }
             }
-            steer_msg = steer_rx.recv() => {
-                if let Some(text) = steer_msg {
-                    if let (Some(ref ptid), Some(ref pturn)) = (&provider_thread_id, &provider_turn_id) {
-                        let s_id = next_id;
-                        next_id += 1;
-                        steer_req_ids.insert(s_id);
-                        let _ = send_rpc(&mut stdin, json!({
-                            "jsonrpc": "2.0",
-                            "id": s_id,
-                            "method": "turn/steer",
-                            "params": {
-                                "threadId": ptid,
-                                "expectedTurnId": pturn,
-                                "input": [{ "type": "text", "text": text }]
-                            }
-                        })).await;
-                    }
+            // One that comes earlier waits until Codex has named its turn.
+            Some(steer) = steer_rx.recv(), if provider_thread_id.is_some() && provider_turn_id.is_some() => {
+                let s_id = next_id;
+                next_id += 1;
+                steer_req_ids.insert(s_id, steer.waiting_id.is_some());
+                let mut input = vec![json!({ "type": "text", "text": steer.text })];
+                input.extend(steer.images.iter().map(|(path, _)| {
+                    json!({ "type": "localImage", "path": path.to_string_lossy() })
+                }));
+                let mut request = json!({
+                    "threadId": provider_thread_id,
+                    "expectedTurnId": provider_turn_id,
+                    "input": input,
+                });
+                if let Some(id) = steer.waiting_id {
+                    request["clientUserMessageId"] = json!(id);
+                    unread.push((id, steer.text));
                 }
+                let _ = send_rpc(&mut stdin, json!({
+                    "jsonrpc": "2.0",
+                    "id": s_id,
+                    "method": "turn/steer",
+                    "params": request,
+                })).await;
             }
             line_res = lines.next_line() => {
                 match line_res {
@@ -1736,6 +1897,11 @@ where
                                 "item/started" | "item/completed" => {
                                     if let Some(item) = val.pointer("/params/item") {
                                         let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                                        if itype == "userMessage" {
+                                            if let Some(id) = take_read(&mut unread, item) {
+                                                crate::rpc::orchestration::waiting_message_read(params.state, params.thread_id, &id).await;
+                                            }
+                                        }
                                         if itype == "reasoning" && method == "item/completed" {
                                             // Without streamed summary deltas the completed item is the only copy.
                                             if current_reasoning.is_none() {
@@ -1898,7 +2064,12 @@ where
                                 continue;
                             }
                             // A refused steer does not end the turn it was meant for.
-                            if resp_id.is_some_and(|id| steer_req_ids.remove(&id)) {
+                            if let Some(waits) = resp_id.and_then(|id| steer_req_ids.remove(&id)) {
+                                if waits {
+                                    // It is still in the queue and gets a turn of its own.
+                                    tracing::debug!(%msg, "Codex did not take a message during its turn");
+                                    continue;
+                                }
                                 emit_act(
                                     params.state,
                                     params.thread_id,

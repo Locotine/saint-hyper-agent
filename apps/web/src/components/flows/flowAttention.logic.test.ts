@@ -1,7 +1,7 @@
 import type { FlowNodeRun, FlowRunView } from "@saint/contracts";
 import { describe, expect, it } from "vitest";
 
-import { collectFlowAttention } from "./flowAttention.logic";
+import { collectFlowAttention, flowStepAwaitsApproval, heldHandOffs } from "./flowAttention.logic";
 
 const node = (nodeId: string, status: FlowNodeRun["status"], extra: Partial<FlowNodeRun> = {}) =>
   ({ nodeId, status, statusReason: null, ...extra }) as FlowNodeRun;
@@ -46,8 +46,28 @@ describe("collectFlowAttention", () => {
       "c needs you",
       "Hand-off a → b",
     ]);
-    expect(items[0]!.approve).toEqual({ action: "approveNode", nodeId: "e" });
-    expect(items[3]!.approve).toEqual({ action: "approveEdge", from: "a", to: "b" });
+    expect(items[0]!.next).toEqual({ approve: { action: "approveNode", nodeId: "e" } });
+    expect(items[3]!.next).toEqual({ approve: { action: "approveEdge", from: "a", to: "b" } });
+  });
+
+  it("offers the hand-off a blocked step waits for", () => {
+    const waiting = view("running", [node("a", "settled"), node("b", "blocked")]);
+    expect(collectFlowAttention([waiting]).map((item) => item.title)).toEqual(["Hand-off a → b"]);
+    expect(heldHandOffs(waiting, "b")).toHaveLength(1);
+    expect(heldHandOffs(waiting, "c")).toEqual([]);
+    expect(heldHandOffs({ ...waiting, approvedEdges: ["a->b"] }, "b")).toEqual([]);
+  });
+
+  it("sends a tool approval to the chat of the step", () => {
+    const threadId = "t1" as NonNullable<FlowNodeRun["threadId"]>;
+    const working = view("running", [node("a", "running", { threadId })]);
+    const awaits = (hasPendingApprovals: boolean, status: FlowNodeRun["status"] = "running") =>
+      flowStepAwaitsApproval(node("a", status, { threadId }), { t1: { hasPendingApprovals } });
+    expect([awaits(true), awaits(false), awaits(true, "settled")]).toEqual([true, false, false]);
+    expect(collectFlowAttention([working])).toEqual([]);
+    const items = collectFlowAttention([working], new Set(["t1"]));
+    expect(items.map((item) => item.title)).toEqual(["a needs approval"]);
+    expect(items[0]!.next).toEqual({ openChat: threadId });
   });
 
   it("ignores finished flows and hand-offs whose source has not settled", () => {

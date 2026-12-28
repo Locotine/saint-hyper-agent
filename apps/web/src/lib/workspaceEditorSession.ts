@@ -1,6 +1,6 @@
 import type { ProjectReadFileResult } from "@saint/contracts";
 import { isWorkspaceFileWriteConflictError } from "@saint/shared/workspaceFileWrite";
-import type { QueryClient } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { apiFor } from "~/hosts/hostApi";
@@ -121,6 +121,7 @@ export class WorkspaceEditorSession {
     if (this.writing) return this.writing;
     if (this.paused) return Promise.resolve(!this.dirty);
     if (!this.dirty) return Promise.resolve(true);
+    const interruptedReads = new Map<string, QueryKey>();
     this.writing = Promise.resolve()
       .then(async () => {
         let guarded = !overwrite;
@@ -151,6 +152,11 @@ export class WorkspaceEditorSession {
                   (query.state.data as ProjectReadFileResult | undefined)?.relativePath ===
                     this.relativePath),
             });
+            // One of them may have been about a change made after this write.
+            for (const query of queries) {
+              if (query.state.fetchStatus !== "idle")
+                interruptedReads.set(query.queryHash, query.queryKey);
+            }
             await Promise.all(
               queries.map((query) =>
                 this.client.cancelQueries({ queryKey: query.queryKey, exact: true }),
@@ -185,6 +191,8 @@ export class WorkspaceEditorSession {
       })
       .finally(() => {
         this.writing = undefined;
+        for (const queryKey of interruptedReads.values())
+          void this.client.invalidateQueries({ queryKey, exact: true });
         this.releaseIfUnused();
       });
     return this.writing;
