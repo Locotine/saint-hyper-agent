@@ -204,6 +204,8 @@ function GeneratedMarkdownImageContent(props: GeneratedMarkdownImageProps) {
       <button
         type="button"
         className="chat-generated-image__frame"
+        // The loading minimum is for an unknown size; it would push a short image's row taller.
+        style={reservedSize ? { minHeight: 0 } : undefined}
         onClick={expandImage}
         aria-label="Expand generated image"
       >

@@ -377,12 +377,26 @@ it("keeps the loaded size on remount while the file needs a new grant", async ()
   const height = () => document.querySelector("[data-row]")!.clientHeight;
   const loadedHeight = height();
 
+  let releaseGrant!: () => void;
+  const grantHeld = new Promise<void>((resolve) => {
+    releaseGrant = resolve;
+  });
+  const createGrant = createLocalFilePreviewGrant.getMockImplementation()!;
+  createLocalFilePreviewGrant.mockImplementationOnce(async (input) => {
+    await grantHeld;
+    return createGrant(input);
+  });
+
   await screen.rerender(visit(1));
   const heights: number[] = [height()];
   let frame = requestAnimationFrame(function sample() {
     heights.push(height());
     frame = requestAnimationFrame(sample);
   });
+  // Paint the wait for the grant, which a fast reply hides between two frames.
+  await vi.waitFor(() => expect(createLocalFilePreviewGrant).toHaveBeenCalledTimes(2));
+  await twoFrames();
+  releaseGrant();
   await expectReady();
   await twoFrames();
   cancelAnimationFrame(frame);
