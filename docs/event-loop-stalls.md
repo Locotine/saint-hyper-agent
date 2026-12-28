@@ -79,7 +79,7 @@ During parallel work, live events suppress redundant replay polls until the stre
 pending dispatches still poll. Activity-driven Git and workspace-file refreshes share a
 2-second leading/trailing throttle per checkout. Turn-end invalidation remains immediate.
 Unary requests wait in FIFO client queues using the server's existing per-class limits.
-The capacity wait budget is 3 seconds after the transport has been open for a full window;
+The capacity wait budget is 30 seconds after the transport has been open for a full window;
 cancellation removes waiters, disposal rejects them, and stream-backed actions bypass the queue.
 A request whose deadline expires before sending reports capacity rather than uncertain delivery.
 

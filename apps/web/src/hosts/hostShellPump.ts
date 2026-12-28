@@ -20,6 +20,7 @@ import {
   useComposerDraftStore,
 } from "../composerDraftStore";
 import { canBatchBackgroundShell } from "../routes/-backgroundShellBatch";
+import { forgettingRemovedThreads } from "../lib/deletedThreadPanelState";
 import type { HostStore } from "../store";
 import { isRemoteHostThreadFollowed } from "./hostThreadDetail";
 import { createShellFence } from "./shellFence";
@@ -60,21 +61,15 @@ export function createHostShellPump(input: {
     );
   };
   let stopped = false;
-  const fence = createShellFence(
-    {
-      syncServerShellSnapshot: (snapshot) => store.getState().syncServerShellSnapshot(snapshot),
-      applyShellEvents: (events) => store.getState().applyShellEvents(events),
-    },
-    {
-      canWait: ({ thread }) =>
-        hostId !== undefined &&
-        !isRemoteHostThreadFollowed(hostId, thread.id) &&
-        !(
-          scopeThread(hostId, thread.id) in useComposerDraftStore.getState().draftThreadsByThreadId
-        ) &&
-        canBatchBackgroundShell(store.getState(), thread),
-    },
-  );
+  const fence = createShellFence(forgettingRemovedThreads(store, hostId), {
+    canWait: ({ thread }) =>
+      hostId !== undefined &&
+      !isRemoteHostThreadFollowed(hostId, thread.id) &&
+      !(
+        scopeThread(hostId, thread.id) in useComposerDraftStore.getState().draftThreadsByThreadId
+      ) &&
+      canBatchBackgroundShell(store.getState(), thread),
+  });
 
   const status = (next: HostShellStatus, message?: string) => {
     if (!stopped) onStatus?.(next, message);

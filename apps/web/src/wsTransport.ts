@@ -35,6 +35,7 @@ import {
   WsDeviceRpcGroup,
   WsComputerRpcGroup,
   WS_METHODS,
+  WsRpcError,
   WsCompatibilityError,
   WsFeatureRpcGroup,
   WsAutomationTodoRpcGroup,
@@ -95,7 +96,9 @@ import { isRequestOutcomeUnknown } from "./lib/requestOutcome";
 import { useDeviceStateStore } from "./deviceStateStore";
 import { useComputerStateStore } from "./computerStateStore";
 import {
+  getRpcCapacityRetryAfterMs,
   getUnaryRpcCapacityRetryDelayMs,
+  isRpcCapacityExceededError,
   MAX_UNARY_RPC_CAPACITY_RETRY_ATTEMPTS,
   UNARY_RPC_CAPACITY_QUEUE_WAIT_MS,
 } from "./lib/expensiveReadRetry";
@@ -1495,6 +1498,15 @@ export class WsTransport {
             delivery: "unknown",
           });
         }
+      }
+      if (isRpcCapacityExceededError(failure)) {
+        failure = new WsRpcError({
+          message: "Saint is busy right now. Try again in a moment.",
+          code: failure.code,
+          retryable: failure.retryable !== false,
+          retryAfterMs: getRpcCapacityRetryAfterMs(failure),
+          cause: failure,
+        });
       }
       if (
         uncertainTurn &&

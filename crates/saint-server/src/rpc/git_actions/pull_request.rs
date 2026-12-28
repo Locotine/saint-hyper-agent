@@ -221,7 +221,7 @@ async fn range(git: &Git<'_>, base: &str) -> Result<Range, Failure> {
         "--no-textconv",
         &changes,
     ];
-    let (log, stat) = (["log", "--oneline", &log], ["diff", "--stat", &changes]);
+    let (log, stat) = (["log", "--no-show-signature", "--oneline", &log], ["diff", "--stat", &changes]);
     let (commits, stat, patch) = tokio::try_join!(
         git.run("readRangeContext.log", &log),
         git.run("readRangeContext.diffStat", &stat),

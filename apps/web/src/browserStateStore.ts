@@ -9,6 +9,7 @@ import type { ThreadBrowserState, ThreadId } from "@saint/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { createMemoryStorage } from "./lib/storage";
+import { isThreadDeleted } from "./deletedThreadGate";
 import { isPlainObject, sanitizeStringKeyedRecord } from "./persistedRecord";
 
 const BROWSER_STATE_STORAGE_KEY = "saint:browser-state:v1";
@@ -170,6 +171,7 @@ export const useBrowserStateStore = create<BrowserStateStore>()(
       recentHistoryByThreadId: {},
       upsertThreadState: (state) =>
         set((current) => {
+          if (isThreadDeleted(state.threadId)) return current;
           const previousState = current.threadStatesByThreadId[state.threadId];
           // Main pushes state before some invoke Promises resolve. A delayed
           // response can therefore arrive after a newer onState snapshot; it

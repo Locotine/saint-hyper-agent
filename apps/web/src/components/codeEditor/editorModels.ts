@@ -37,6 +37,7 @@ const PENDING_LOCATION_TTL_MS = 15_000;
 // Peek views render other workspace files inside a surface; the files a
 // document keeps loaded for that are bounded like a language request.
 const MAX_DEPENDENCY_MODELS = 64;
+export const TYPESCRIPT_MARKER_OWNER = "saint.typescript";
 
 export interface EditorModelEntry {
   model: monaco.editor.ITextModel;
@@ -185,6 +186,8 @@ export function acquireEditorModel(
       store.entries.delete(key);
       entriesByUri.delete(model.uri.toString());
       pendingLocations.delete(model.uri.toString());
+      // Monaco drops a disposed model's markers only for its own URI schemes.
+      monaco.editor.setModelMarkers(model, TYPESCRIPT_MARKER_OWNER, []);
       model.dispose();
       owned.listeners.clear();
       owned.statusListeners.clear();
@@ -288,45 +291,51 @@ function loadDependencyModel(entry: EditorModelEntry, relativePath: string): Pro
       relativePath,
       entry.session?.hostId ?? LOCAL_HOST_ID,
     );
-    let contents = session.getSnapshot().value;
-    const peer = [...registry(entry.client).entries.values()]
-      .find(
-        (candidate) =>
-          candidate !== entry && candidate.cwd === cwd && candidate.loading.has(relativePath),
-      )
-      ?.loading.get(relativePath);
-    if (peer) {
-      // Another visible owner is already refreshing this file. Reuse its
-      // result rather than cancelling the shared query underneath it.
-      await peer;
-      contents = session.getSnapshot().value;
-    } else if (!session.dirty && !session.saving) {
-      // Cancel a read in flight for the pane first, as the session's reload does,
-      // so this fetch is never deduplicated onto an older request.
-      const readOptions = projectReadFileQueryOptions({
-        cwd,
-        relativePath,
-        hostId: session.hostId,
-      });
-      await entry.client.cancelQueries({ queryKey: readOptions.queryKey, exact: true });
-      const data = await entry.client.fetchQuery({ ...readOptions, staleTime: 0 });
-      if (data.relativePath !== relativePath) throw new Error("The file resolved elsewhere.");
-      const reason = resolveWorkspaceFileEditorReadOnlyReason(data);
-      if (reason) throw new Error(reason);
-      session.load(data);
-      contents = session.getSnapshot().key ? session.getSnapshot().value : data.contents;
-    }
-    if (entry.model.isDisposed() || entry.surfaces === 0) throw new Error("The document closed.");
-    if (!entry.dependencies.has(relativePath)) {
-      const handle = acquireEditorModel(
-        entry.client,
-        cwd,
-        relativePath,
-        contents,
-        session.getSnapshot().version,
-        { surface: false, hostId: session.hostId },
-      );
-      entry.dependencies.set(relativePath, handle.release);
+    // A failed load, or a peer sharing this session, must not leave it in the session map.
+    const unpin = session.subscribe(() => undefined);
+    try {
+      let contents = session.getSnapshot().value;
+      const peer = [...registry(entry.client).entries.values()]
+        .find(
+          (candidate) =>
+            candidate !== entry && candidate.cwd === cwd && candidate.loading.has(relativePath),
+        )
+        ?.loading.get(relativePath);
+      if (peer) {
+        // Another visible owner is already refreshing this file. Reuse its
+        // result rather than cancelling the shared query underneath it.
+        await peer;
+        contents = session.getSnapshot().value;
+      } else if (!session.dirty && !session.saving) {
+        // Cancel a read in flight for the pane first, as the session's reload does,
+        // so this fetch is never deduplicated onto an older request.
+        const readOptions = projectReadFileQueryOptions({
+          cwd,
+          relativePath,
+          hostId: session.hostId,
+        });
+        await entry.client.cancelQueries({ queryKey: readOptions.queryKey, exact: true });
+        const data = await entry.client.fetchQuery({ ...readOptions, staleTime: 0 });
+        if (data.relativePath !== relativePath) throw new Error("The file resolved elsewhere.");
+        const reason = resolveWorkspaceFileEditorReadOnlyReason(data);
+        if (reason) throw new Error(reason);
+        session.load(data);
+        contents = session.getSnapshot().key ? session.getSnapshot().value : data.contents;
+      }
+      if (entry.model.isDisposed() || entry.surfaces === 0) throw new Error("The document closed.");
+      if (!entry.dependencies.has(relativePath)) {
+        const handle = acquireEditorModel(
+          entry.client,
+          cwd,
+          relativePath,
+          contents,
+          session.getSnapshot().version,
+          { surface: false, hostId: session.hostId },
+        );
+        entry.dependencies.set(relativePath, handle.release);
+      }
+    } finally {
+      unpin();
     }
   })().finally(() => entry.loading.delete(relativePath));
   entry.loading.set(relativePath, task);

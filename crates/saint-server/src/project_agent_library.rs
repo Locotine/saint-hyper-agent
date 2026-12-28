@@ -454,6 +454,8 @@ async fn run_library_git(
     cmd.creation_flags(0x0800_0000);
     cmd.current_dir(root)
         .args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"])
+        // A signature check in front of a commit would be read as part of it.
+        .args(["-c", "log.showSignature=false"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Saint Library")
         .env("GIT_AUTHOR_EMAIL", "library@saint.local")
@@ -504,6 +506,8 @@ async fn run_library_git_bytes(
     let output = cmd
         .current_dir(root)
         .args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"])
+        // A signature check in front of a commit would be read as part of it.
+        .args(["-c", "log.showSignature=false"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Saint Library")
         .env("GIT_AUTHOR_EMAIL", "library@saint.local")
@@ -1156,6 +1160,22 @@ mod tests {
         let _sha_rename = rename_library_entry(&root, "Notes/spec.md", "Notes/spec-renamed.md")
             .await
             .expect("rename");
+        // A user who shows signatures in `git log`, and a signed commit (valid or not).
+        run_library_git(&root, &["config", "log.showSignature", "true"], false, false)
+            .await
+            .expect("config");
+        let (_, commit, _) = run_library_git(&root, &["cat-file", "commit", "HEAD"], false, false)
+            .await
+            .expect("commit");
+        let signature = "\ngpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\n";
+        let signed = root.join(".git/signed");
+        std::fs::write(&signed, commit.replacen("\n\n", signature, 1)).expect("signed");
+        let write = ["hash-object", "-t", "commit", "-w", ".git/signed"];
+        let (_, id, _) = run_library_git(&root, &write, false, false).await.expect("object");
+        run_library_git(&root, &["update-ref", "HEAD", id.trim()], false, false)
+            .await
+            .expect("head");
+
         let hist = library_history(&root, Some("Notes/spec-renamed.md"))
             .await
             .expect("history");

@@ -508,6 +508,8 @@ import { Button } from "./ui/button";
 import { SidebarHeaderTrigger } from "./ui/sidebar";
 import { Skeleton } from "./ui/skeleton";
 import { toastManager } from "./ui/toast";
+import { githubInboxListQueryOptions } from "~/lib/githubInboxQueryOptions";
+import { projectIdForGitHubRepository } from "./githubInbox/githubInbox.logic";
 import { isSidechatThread, isStandaloneSidechatThread } from "@saint/shared/sidechatThread";
 
 // The terminal panel loads xterm plus its addons (~223 KB gzip). Its mount point
@@ -3044,9 +3046,8 @@ export default function ChatView({
     },
     [chatHost, navigate, onOpenBrowserUrl, resolveRemoteChatUrl, threadId],
   );
-  // Chat links offer the built-in review view only for repositories this project owns,
-  // matching the Environment panel; any other pull request or issue falls back to the in-app
-  // browser. A pull request opens in the thread's PR pane, an issue in the inbox detail.
+  // Chat links offer the built-in review view for repositories that a project holds; any other
+  // pull request or issue falls back to the in-app browser. A pull request opens in the thread's PR pane, an issue in the inbox detail.
   // Left to the React Compiler to memoize: manual hooks here cannot be preserved.
   const openRightDockPane = useRightDockStore((store) => store.openPane);
   // A side chat in a dock (the only chat without a header) has no dock or browser panel of its
@@ -3062,48 +3063,56 @@ export default function ChatView({
     : openBrowserUrl;
   const openGitHubItemLink = (url: string) => {
     const item = parseGitHubItemUrl(url);
-    if (!item || !activeProjectId) {
+    if (!item) {
       openLinkInBrowser(url);
       return;
     }
     const { kind, repository, number } = item;
-    const repositoryQuery = gitGithubRepositoryQueryOptions(
-      gitBranchSourceCwd,
-      true,
-      chatHost.hostId,
-    );
-    void queryClient.fetchQuery(repositoryQuery).then(
-      (result) => {
-        const belongsToProject = result.repositories.some(
+    // The chat's own folder first; then any project on its host that holds the repository, the way
+    // the Pull requests page maps them. A browser only when no project has it.
+    const projectIdForItem = async (): Promise<ProjectId | null> => {
+      if (activeProjectId) {
+        const own = await queryClient
+          .fetchQuery(gitGithubRepositoryQueryOptions(gitBranchSourceCwd, true, chatHost.hostId))
+          .catch(() => null);
+        const ownHolds = own?.repositories.some(
           (candidate) => candidate.nameWithOwner.toLowerCase() === repository.toLowerCase(),
         );
-        if (!belongsToProject) {
-          openLinkInBrowser(url);
-          return;
-        }
-        if (kind === "issue" || opensPullRequestInCodeReview) {
-          void navigate({
-            to: "/pull-requests",
-            search: {
-              ...(chatHost.hostId === LOCAL_HOST_ID ? {} : { host: chatHost.hostId }),
-              kind,
-              selectedProjectId: activeProjectId,
-              selectedRepo: repository,
-              number,
-            },
-          });
-          return;
-        }
-        openRightDockPane(sidechatHostThreadId ?? threadId, {
-          kind: "pullRequest",
-          pullRequestProjectId: activeProjectId,
-          pullRequestRepository: repository,
-          pullRequestNumber: number,
-          pullRequestInitialTab: "summary",
+        if (ownHolds) return activeProjectId;
+      }
+      const inbox = await queryClient
+        .ensureQueryData(
+          githubInboxListQueryOptions("open", settings.githubInboxSort, chatHost.hostId),
+        )
+        .catch(() => null);
+      return inbox ? projectIdForGitHubRepository(inbox, repository, activeProjectId) : null;
+    };
+    void projectIdForItem().then((projectId) => {
+      if (!projectId) {
+        openLinkInBrowser(url);
+        return;
+      }
+      if (kind === "issue" || opensPullRequestInCodeReview) {
+        void navigate({
+          to: "/pull-requests",
+          search: {
+            ...(chatHost.hostId === LOCAL_HOST_ID ? {} : { host: chatHost.hostId }),
+            kind,
+            selectedProjectId: projectId,
+            selectedRepo: repository,
+            number,
+          },
         });
-      },
-      () => openLinkInBrowser(url),
-    );
+        return;
+      }
+      openRightDockPane(sidechatHostThreadId ?? threadId, {
+        kind: "pullRequest",
+        pullRequestProjectId: projectId,
+        pullRequestRepository: repository,
+        pullRequestNumber: number,
+        pullRequestInitialTab: "summary",
+      });
+    });
   };
   const chatLinkActions: ChatLinkActions = {
     openInBrowserPanel: openLinkInBrowser,

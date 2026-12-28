@@ -218,6 +218,23 @@ async fn only_selected_files_are_committed_and_hooks_are_reported() {
 }
 
 #[tokio::test]
+async fn a_shown_signature_does_not_get_into_a_branch_name() {
+    let checkout = Checkout::new();
+    // Git reports on any signature, valid or not, so the test needs no key.
+    checkout.git(
+        "git commit -q --allow-empty -m 'Add search'
+         { git cat-file commit HEAD | sed '/^$/,$d'
+           printf 'gpgsig -----BEGIN SSH SIGNATURE-----\\n AAAA\\n -----END SSH SIGNATURE-----\\n\\nAdd search\\n'
+         } > .git/signed
+         git update-ref HEAD $(git hash-object -t commit -w .git/signed)
+         git config log.showSignature true",
+    );
+    assert!(checkout.git("git log -1 --format=%s 2>&1") != "Add search");
+    let (done, _) = checkout.run("push", json!({"featureBranch":true})).await;
+    assert_eq!(done.unwrap()["branch"]["name"], "feature/add-search");
+}
+
+#[tokio::test]
 async fn a_commit_without_a_message_is_worded_by_the_model_or_its_files() {
     let checkout = Checkout::new();
     checkout.git("echo two >> a.txt");

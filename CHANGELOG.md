@@ -20,6 +20,8 @@
 - Antigravity quota comes from `agy usage` and is read only when you press Refresh in Settings → Usage. Saint no longer reads or renews the Antigravity token, and the plan name is gone.
 - Voice input names Saint in its requests instead of posing as Safari.
 - A flow step whose agent waits for a tool approval says **Needs approval** instead of Running, and is listed with **Open chat** under "Flows waiting for you".
+- A link to a pull request or issue of any of your projects opens in Saint, not only one of the chat's own project.
+- When the server is busy, Saint waits up to 30 seconds before it reports an error, and says that it is busy.
 - A project that is a folder inside a repository shows, commits and reverts only the files of that folder.
 
 ### Fixed
@@ -29,6 +31,8 @@
 - A blocked flow step shows the hand-off it waits for, with a button to approve it.
 - A message that was not delivered when the connection dropped comes back in the composer with its attachments.
 - A turn whose last answer could not be saved ends with an error instead of looking finished.
+- Commit signatures shown by `log.showSignature` no longer get into branch names, pull request texts and the Library history.
+- Saint frees the browser, Computer, device and editor state of deleted chats and closed files, and idle chats with an open plan.
 - Two saves of the same file no longer overwrite each other, and a preview shows the file as it is after a save.
 - Agents of a project in a subfolder run in that folder of their worktree, and moving a project moves its chats' folders too.
 - A handoff that Saint could not finish because it was closed is completed or put back at the next start.

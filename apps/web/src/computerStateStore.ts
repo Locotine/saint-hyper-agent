@@ -6,6 +6,7 @@ import type {
 } from "@saint/contracts";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
+import { isThreadDeleted } from "./deletedThreadGate";
 
 type ComputerActionEvent = Extract<ComputerEvent, { type: "computer.action" }>;
 
@@ -34,6 +35,7 @@ export const useComputerStateStore = create<ComputerStateStore>()((set) => ({
   inputStopped: false,
   upsertThreadState: (state) =>
     set((current) => {
+      if (isThreadDeleted(state.threadId)) return current;
       const previousState = current.threadStatesByThreadId[state.threadId];
       if (previousState && previousState.version >= state.version) {
         return current;
@@ -78,7 +80,7 @@ export const useComputerStateStore = create<ComputerStateStore>()((set) => ({
       // cross-thread "newest action": keeping the state identical leaves every
       // subscriber unnotified instead of re-rendering them for nobody.
       const threadId = action.threadId;
-      if (!threadId) {
+      if (!threadId || isThreadDeleted(threadId)) {
         return current;
       }
       return {

@@ -838,6 +838,7 @@ pub fn git_list_recent_commits(cwd: &Path, limit: usize) -> Result<Vec<GitCommit
         cwd,
         &[
             "log",
+            "--no-show-signature",
             &max_arg,
             "--format=%H\t%h\t%s\t%an\t%ae\t%aI",
         ],
@@ -972,6 +973,18 @@ mod tests {
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].name, "main");
         assert!(branches[0].current);
+
+        // Git reports on any signature, valid or not, in front of a commit when asked to show it.
+        let commit = run_git(&dir, &["cat-file", "commit", "HEAD"]).expect("commit");
+        let signature = "\ngpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\n";
+        let signed = commit.replacen("\n\n", signature, 1) + "\n";
+        std::fs::write(dir.join(".git/signed"), signed).expect("write signed");
+        let id = run_git(&dir, &["hash-object", "-t", "commit", "-w", ".git/signed"]).expect("id");
+        run_git(&dir, &["update-ref", "HEAD", id.trim()]).expect("signed head");
+        run_git(&dir, &["config", "log.showSignature", "true"]).expect("show signatures");
+        let commits = git_list_recent_commits(&dir, 5).expect("commits");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].hash, id.trim());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

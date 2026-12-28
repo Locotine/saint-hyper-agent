@@ -8,9 +8,10 @@ import { estimateJsonChars } from "@saint/shared/schemaJson";
 import { useSyncExternalStore } from "react";
 import { registerIdleCacheReclaimer } from "./lib/rendererIdleCacheRegistry";
 import { useStore } from "./store";
+import { sourceProposedPlansEqual } from "./storeNormalization";
 import type { AppState } from "./storeState";
 
-const THREAD_DETAIL_RETENTION_EVICTION_MS = 15 * 60 * 1000;
+export const THREAD_DETAIL_RETENTION_EVICTION_MS = 15 * 60 * 1000;
 // This is a client-side memory cache, not a stream budget: concurrent server
 // subscriptions stay capped at `WS_STREAM_LIMITS.threadPerClient` by
 // `resolveThreadDetailSubscriptionLeaseIds`, so a larger cache never widens
@@ -120,6 +121,19 @@ function emitEviction(threadId: ThreadId): void {
   }
 }
 
+/** Snapshots keep the pending plan after its turn starts, so only a plan no turn has picked up still pends. */
+function isAwaitingPlanTurnStart(
+  turnState: NonNullable<AppState["threadTurnStateById"]>[ThreadId] | undefined,
+): boolean {
+  return (
+    turnState?.pendingSourceProposedPlan !== undefined &&
+    !sourceProposedPlansEqual(
+      turnState.pendingSourceProposedPlan,
+      turnState.latestTurn?.sourceProposedPlan,
+    )
+  );
+}
+
 /**
  * Whether wiping this thread's detail would discard live or actionable state.
  * Visibility and active retain handles are checked separately; terminal hidden
@@ -133,7 +147,6 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
     if (
       sidebarThread.hasPendingApprovals ||
       sidebarThread.hasPendingUserInput ||
-      sidebarThread.hasActionableProposedPlan ||
       sidebarThread.hasLiveTailWork
     ) {
       return true;
@@ -165,7 +178,7 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
       hiddenSession?.orchestrationStatus === "starting" ||
       hiddenSession?.orchestrationStatus === "running" ||
       hiddenTurnState?.latestTurn?.state === "running" ||
-      hiddenTurnState?.pendingSourceProposedPlan !== undefined
+      isAwaitingPlanTurnStart(hiddenTurnState)
     );
   }
 
@@ -177,7 +190,7 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
       orchestrationStatus && orchestrationStatus !== "idle" && orchestrationStatus !== "stopped",
     ) ||
     turnState?.latestTurn?.state === "running" ||
-    turnState?.pendingSourceProposedPlan !== undefined
+    isAwaitingPlanTurnStart(turnState)
   );
 }
 

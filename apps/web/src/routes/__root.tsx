@@ -107,6 +107,7 @@ import {
   collectActiveTerminalThreadIds,
   removeOrphanedTerminalRuntimes,
 } from "../lib/terminalStateCleanup";
+import { forgettingRemovedThreads } from "../lib/deletedThreadPanelState";
 import { useProjectRunStore } from "../projectRunStore";
 import { dockTerminalThreadId } from "../lib/dockTerminalScope";
 import {
@@ -1311,20 +1312,15 @@ function EventRouter() {
     let shellSnapshotReceivedGeneration = -1;
     const subscribedThreadIds = new Set<ThreadId>();
     // The snapshot fence is shared with every remote host's pump (hosts/shellFence.ts).
-    const shellFence = createShellFence(
-      { syncServerShellSnapshot, applyShellEvents },
-      {
-        // A leased thread needs each session transition for its terminal fence, and a draft is
-        // promoted the moment its thread arrives.
-        canWait: ({ thread }) =>
-          !subscribedThreadIds.has(thread.id) &&
-          !isThreadDetailVisible(thread.id) &&
-          !(
-            scopeLocalThread(thread.id) in useComposerDraftStore.getState().draftThreadsByThreadId
-          ) &&
-          canBatchBackgroundShell(useStore.getState(), thread),
-      },
-    );
+    const shellFence = createShellFence(forgettingRemovedThreads(useStore), {
+      // A leased thread needs each session transition for its terminal fence, and a draft is
+      // promoted the moment its thread arrives.
+      canWait: ({ thread }) =>
+        !subscribedThreadIds.has(thread.id) &&
+        !isThreadDetailVisible(thread.id) &&
+        !(scopeLocalThread(thread.id) in useComposerDraftStore.getState().draftThreadsByThreadId) &&
+        canBatchBackgroundShell(useStore.getState(), thread),
+    });
     const threadSnapshotSequenceById = new Map<ThreadId, number>();
     const pendingThreadEventsById = new Map<
       ThreadId,

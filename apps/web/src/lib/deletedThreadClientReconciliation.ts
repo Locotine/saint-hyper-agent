@@ -11,7 +11,9 @@ import { useDiffRenderModeStore } from "../diffRenderModeStore";
 import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
 import { useOpenThreadTabsStore } from "../openThreadTabsStore";
 import { useRightDockStore } from "../rightDockStore";
+import { useStore } from "../store";
 import { getActiveComposerSendThreadIds } from "./composerSendOwnership";
+import { forgetMissingThreadPanels } from "./deletedThreadPanelState";
 
 interface DeletedThreadClientReconciliationInput {
   threadIds: ReadonlyArray<ThreadId>;
@@ -75,4 +77,5 @@ export async function reconcileDeletedThreadsFromClient(
 
     input.removeDeletedThreadFromClientState(threadId);
   }
+  forgetMissingThreadPanels(useStore, threadIds);
 }

@@ -505,7 +505,7 @@ impl Run<'_> {
                 "pr", "list", "--state", "all", "--limit", "10", "--json", "title",
             ];
             let (subjects, titles) = tokio::join!(
-                self.git.ask(&["log", "-10", "--format=%s"]),
+                self.git.ask(&["log", "--no-show-signature", "-10", "--format=%s"]),
                 pull_request::gh(&self.git, &args, EXAMPLES_LIMIT),
             );
             writing.commit_subjects = subjects
@@ -644,7 +644,7 @@ impl Run<'_> {
                 .branch
                 .clone()
                 .unwrap_or_else(|| commit.subject.clone()),
-            None => match self.git.ask(&["log", "-1", "--format=%s"]).await {
+            None => match self.git.ask(&["log", "--no-show-signature", "-1", "--format=%s"]).await {
                 Some(subject) => subject,
                 None => format!("{}-update", current.unwrap_or("feature")),
             },
