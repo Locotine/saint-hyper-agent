@@ -446,7 +446,7 @@
   },
   {
     "name": "computer_type_text",
-    "description": "Type text at the cursor of a window. To replace what a field holds use computer_set_value, which works on every system without the keyboard. On macOS and Windows the text goes to the window in the background, or into the field that ref names. On Linux it takes the user's own keyboard and reaches only the window that has the focus: use it only when the user asked for that; they are asked in every turn. Password fields are the user's.",
+    "description": "Type text at the cursor of a window. To replace what a field holds use computer_set_value, which needs no keyboard. On macOS and Windows the text goes to the window in the background. On Windows click into the field with computer_click first, also when you pass ref: without a cursor in it the text is lost. On Linux it takes the user's own keyboard and reaches only the window that has the focus: use it only when the user asked for that; they are asked in every turn. Password fields are the user's.",
     "inputSchema": {
       "type": "object",
       "properties": {

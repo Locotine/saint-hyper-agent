@@ -2163,8 +2163,15 @@ mod tests {
         };
         let field = read().await;
         eprintln!("field: {field}");
+        // As computer_help says: the text is lost until a click put the cursor into the field.
+        let mut press = target.clone();
+        press["element_token"] = field["element_token"].clone();
+        press["delivery_mode"] = json!("background");
+        let pressed = ask(&host, call("click", press)).await;
+        assert_eq!(pressed["ok"], true, "{pressed}");
+        assert_ne!(pressed["result"]["isError"], true, "{pressed}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
         let mut words = target.clone();
-        words["element_token"] = field["element_token"].clone();
         words["text"] = json!("hello from Saint");
         words["delivery_mode"] = json!("background");
         let typed = ask(&host, call("type_text", words.clone())).await;

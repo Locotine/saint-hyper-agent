@@ -95,6 +95,10 @@ Nothing is sent while Saint cannot hear Escape.
 | Shortcuts         | in the background                                             | the user's own keyboard, asked for in every turn      |
 | Password fields   | the driver refuses them                                       | typing into a window that shows one is refused        |
 
+On Windows typed text and keys arrive only in a field that was clicked before, by
+`ref` or by place. Typing by `ref` alone was lost in Notepad, and its text area
+refuses `computer_set_value`; the agent's instructions say so.
+
 Terminals and system prompts are refused. `cua-native-check.yml` tests both hosts,
 and Notepad with the published driver on Windows. The macOS permissions need a
 person and a real Mac; that path has not been run.

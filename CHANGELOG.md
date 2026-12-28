@@ -41,7 +41,7 @@
 ### Not verified
 
 - Messages during a running turn were tried with the real Claude, Codex and OpenCode 2 command-line apps on Linux against a simulated model, not with paid accounts.
-- Computer's new input was tried on Linux only, on virtual KDE Wayland and X11 desktops. GNOME, wlroots and several screens were not tried, nor Windows and macOS by hand.
+- Computer's new input was tried on virtual KDE Wayland and X11 desktops on Linux, and on Windows only by an automatic test that clicks and types in Notepad. GNOME, wlroots and several screens were not tried, nor Windows and macOS by hand.
 
 ## 2.1.0 — 2026-12-27
 
