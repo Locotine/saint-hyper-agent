@@ -18,7 +18,6 @@ use futures_util::future::join_all;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::sync::Mutex;
 
 use crate::{
