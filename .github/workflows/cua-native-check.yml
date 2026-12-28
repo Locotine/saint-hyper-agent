@@ -111,6 +111,15 @@ jobs:
         with:
           workspaces: "apps/desktop-rust -> target"
 
+      # Windows starts a program that uses dialogs only with this manifest. The app has it from
+      # tauri_build, which leaves test programs out (see apps/desktop-rust/build.rs).
+      - name: Give test programs the Common Controls manifest
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          dependency="type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+          printf 'CARGO_ENCODED_RUSTFLAGS=%s\x1f%s\n' "-Clink-arg=/MANIFEST:EMBED" "-Clink-arg=/MANIFESTDEPENDENCY:$dependency" >> "$GITHUB_ENV"
+
       - name: Test the Computer host
         shell: bash
         run: |
