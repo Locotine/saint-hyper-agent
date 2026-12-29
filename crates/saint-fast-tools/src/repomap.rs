@@ -102,6 +102,34 @@ fn render_top_k(files: &[FileEntry], items: &[(f64, usize, usize)]) -> (String, 
     (out, files_included)
 }
 
+/// The files of a workspace so small that reading all of it costs less than another round of
+/// calls: at most `max_files` text files with `max_bytes` together. Hidden files are left out.
+pub fn small_workspace_files(
+    cwd: &str,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Option<Vec<String>>, FastToolsError> {
+    let (_, walked) = walk_workspace_files(cwd, None)?;
+    let (mut files, mut total) = (Vec::new(), 0);
+    for file in walked {
+        if file.relative_path.split('/').any(|part| part.starts_with('.')) {
+            continue;
+        }
+        let Ok(bytes) = fs::metadata(&file.absolute_path).map(|meta| meta.len()) else {
+            continue;
+        };
+        total += bytes;
+        if files.len() == max_files || total > max_bytes {
+            return Ok(None);
+        }
+        let text = fs::read(&file.absolute_path);
+        if text.is_ok_and(|text| !is_likely_binary_bytes(&text)) {
+            files.push(file.relative_path);
+        }
+    }
+    Ok(Some(files))
+}
+
 pub fn execute_repo_map(
     request: &FastToolsRepoMapRequest,
 ) -> Result<FastToolsRepoMapResponse, FastToolsError> {

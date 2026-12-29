@@ -5802,6 +5802,32 @@ fn build_claude_stream_json_user_line(
 const THINKING_DISPLAY_FLAG: &str = "--thinking-display";
 /// Sends what a subagent writes and thinks, not only the tools it calls.
 const SUBAGENT_TEXT_FLAG: &str = "--forward-subagent-text";
+/// Keeps the folder and git state out of the system prompt, so that Claude's rules, tools and
+/// Saint's policy are read from the cache in every new chat instead of being paid for again.
+const STABLE_PROMPT_FLAG: &str = "--exclude-dynamic-system-prompt-sections";
+/// Tools Claude loads into every session that do nothing in Saint: it does not show reported
+/// findings (without the tool Claude writes them as text), and it has its own list of threads.
+const CLAUDE_UNUSED_TOOLS: &str = "ListAgents,ReportFindings";
+/// How many characters Claude spends on listing the user's skills in every new chat. By itself it
+/// takes 1% of the model's window, about 10,000 tokens with a million. This still leaves more
+/// than 140 skills a line each; a shorter list is not touched.
+const SKILL_LIST_BUDGET: (&str, &str) = ("SLASH_COMMAND_TOOL_CHAR_BUDGET", "20000");
+
+/// Sets `SKILL_LIST_BUDGET` unless the user chose a size in the environment or in `config_dir`.
+fn limit_skill_list(cmd: &mut Command, instance_env: &[(String, String)], config_dir: Option<PathBuf>) {
+    let (name, budget) = SKILL_LIST_BUDGET;
+    let chosen = std::env::var_os(name).is_some()
+        || instance_env.iter().any(|(key, _)| key == name)
+        || config_dir.is_some_and(|dir| {
+            std::fs::read_to_string(dir.join("settings.json")).is_ok_and(|settings| {
+                settings.contains("\"skillListingBudgetFraction\"") || settings.contains(name)
+            })
+        });
+    if !chosen {
+        cmd.env(name, budget);
+    }
+}
+
 /// The request that gives a running Claude its MCP servers. With `--mcp-config` instead, Claude
 /// starts only after every MCP server of the user has connected or timed out.
 const SET_MCP_SERVERS: &str = "mcp_set_servers";
@@ -5843,7 +5869,7 @@ fn unknown_claude_flag(stderr: &str) -> Option<&'static str> {
     if !lower.contains("unknown option") && !lower.contains("unrecognized") {
         return None;
     }
-    [THINKING_DISPLAY_FLAG, SUBAGENT_TEXT_FLAG]
+    [THINKING_DISPLAY_FLAG, SUBAGENT_TEXT_FLAG, STABLE_PROMPT_FLAG]
         .into_iter()
         .find(|flag| lower.contains(flag))
 }
@@ -5881,6 +5907,16 @@ fn build_provider_command(
     let instance_env = crate::provider_accounts::environment(config, settings, instance_id);
     for (name, value) in &instance_env {
         cmd.env(name, value);
+    }
+
+    if provider == "claudeAgent" {
+        let config_dir = instance_env
+            .iter()
+            .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+            .map(|(_, dir)| PathBuf::from(dir))
+            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+            .or_else(|| Some(config.home_dir.join(".claude")));
+        limit_skill_list(&mut cmd, &instance_env, config_dir);
     }
 
     // Native slash commands must start the payload; anything else gets its inline
@@ -5985,6 +6021,10 @@ fn build_provider_command(
             if !claude_rejects(bin_path, SUBAGENT_TEXT_FLAG) {
                 cmd.arg(SUBAGENT_TEXT_FLAG);
             }
+            if !claude_rejects(bin_path, STABLE_PROMPT_FLAG) {
+                cmd.arg(STABLE_PROMPT_FLAG);
+            }
+            cmd.args(["--disallowedTools", CLAUDE_UNUSED_TOOLS]);
             cmd.args(["--settings", &claude.spawn_settings().to_string()]);
             if claude.permission_mode == "bypassPermissions" {
                 cmd.arg("--dangerously-skip-permissions");
@@ -6294,7 +6334,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         let runtime = &req.state.turn_runtime;
         tasks_rx = runtime.accept_tasks(&req.thread_id, &req.turn_id).await;
     }
-    record_turn_start(&req).await;
+    // Git needs a second or so for this in a large repository. Claude starts meanwhile; it gets
+    // the prompt, and with it the chance to change files, only once the picture is taken.
+    let mut turn_start = Some(record_turn_start(&req));
+    if provider != "claudeAgent" {
+        picture_taken(&mut turn_start).await;
+    }
     let hub_baseline =
         crate::hub_outputs::Baseline::take(&req.state, &req.thread_id, &req.turn_id).await;
     if provider != "claudeAgent" {
@@ -6953,9 +6998,14 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     let mcp = claude_session.as_ref().and_then(|session| session.mcp.as_ref());
                     first = claude_hooks::register_line(mcp.is_some());
                 }
+                if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
+                    let _ = stdin_pipe.write_all(first.as_bytes()).await;
+                    let _ = stdin_pipe.flush().await;
+                }
+                picture_taken(&mut turn_start).await;
                 claude_unanswered.sent(&payload_str, None);
                 if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
-                    let _ = stdin_pipe.write_all((first + &payload_str).as_bytes()).await;
+                    let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
                     let _ = stdin_pipe.flush().await;
                 }
             } else if let Some(mut stdin_pipe) = child.stdin.take() {
@@ -8319,24 +8369,43 @@ impl Drop for OccupiedThread {
     }
 }
 
+/// Waits until the files before the turn are recorded, the first time it is called.
+async fn picture_taken(turn_start: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(recording) = turn_start.take() {
+        let _ = recording.await;
+    }
+}
+
 /// Remembers the files before the turn, so its changes can be told from the user's own.
-async fn record_turn_start(req: &LiveTurnRequest) {
+fn record_turn_start(req: &LiveTurnRequest) -> tokio::task::JoinHandle<()> {
+    let (state, cwd) = (req.state.clone(), req.cwd.as_deref().map(PathBuf::from));
+    let (thread_id, turn_id) = (req.thread_id.clone(), req.turn_id.clone());
+    tokio::spawn(async move {
+        if let Some(cwd) = cwd {
+            take_turn_start_picture(&state, cwd, &thread_id, &turn_id).await;
+        }
+    })
+}
+
+async fn take_turn_start_picture(
+    state: &Arc<AppState>,
+    cwd: PathBuf,
+    thread_id: &str,
+    turn_id: &str,
+) {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-    let Some(cwd) = req.cwd.as_deref().map(PathBuf::from) else {
-        return;
-    };
     // A revert that is under way still moves files.
-    drop(req.state.turn_checkouts.reverting.lock().await);
+    drop(state.turn_checkouts.reverting.lock().await);
     let count = {
-        let db = req.state.db.as_ref().and_then(|db| db.lock().ok());
-        db.and_then(|db| db.next_checkpoint_turn_count(&req.thread_id).ok())
+        let db = state.db.as_ref().and_then(|db| db.lock().ok());
+        db.and_then(|db| db.next_checkpoint_turn_count(thread_id).ok())
             .unwrap_or(1)
     };
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (stop, thread, turn) = (
         cancelled.clone(),
-        req.thread_id.clone(),
-        req.turn_id.clone(),
+        thread_id.to_string(),
+        turn_id.to_string(),
     );
     let captured = tokio::task::spawn_blocking(move || {
         if !crate::git_checkpoints::is_repository(&cwd) {
@@ -8353,9 +8422,9 @@ async fn record_turn_start(req: &LiveTurnRequest) {
     // The provider starts now; a later picture would hold its edits.
     cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
     emit_activity(
-        &req.state,
-        &req.thread_id,
-        &req.turn_id,
+        state,
+        thread_id,
+        turn_id,
         "info",
         "checkpoint.baseline.skipped",
         "Turn continued without checkpoint baseline",
@@ -8518,9 +8587,25 @@ mod claude_flag_tests {
     use super::*;
 
     #[test]
+    fn the_skill_list_is_limited_unless_the_user_chose_its_size() {
+        let (name, budget) = SKILL_LIST_BUDGET;
+        let set = |env: &[(String, String)], settings: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("settings.json"), settings).unwrap();
+            let mut cmd = Command::new("claude");
+            limit_skill_list(&mut cmd, env, Some(dir.path().to_path_buf()));
+            let mut set = cmd.as_std().get_envs();
+            set.any(|(key, value)| key == name && value == Some(budget.as_ref()))
+        };
+        assert!(set(&[], r#"{"theme":"dark"}"#));
+        assert!(!set(&[], r#"{"skillListingBudgetFraction":0.02}"#));
+        assert!(!set(&[(name.to_string(), "50000".to_string())], "{}"));
+    }
+
+    #[test]
     fn an_old_cli_loses_only_the_flags_it_names() {
         let bin = Path::new("C:/fake/old-claude.cmd");
-        for flag in [THINKING_DISPLAY_FLAG, SUBAGENT_TEXT_FLAG] {
+        for flag in [THINKING_DISPLAY_FLAG, SUBAGENT_TEXT_FLAG, STABLE_PROMPT_FLAG] {
             let stderr = format!("error: unknown option '{flag}'\n");
             assert!(!claude_rejects(bin, flag));
             assert!(remember_claude_rejected_flag(bin, &stderr));

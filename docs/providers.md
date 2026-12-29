@@ -351,6 +351,11 @@ provider picker. Enabling a provider does not install its CLI or sign it in.
 
 New selections default to **Auto** across chat, automation, flows, and agent tasks. When no effort is selected, Saint leaves it to the provider. Models with multiple reasoning levels offer Auto alongside their specific levels. OpenCode variants remain separate from effort.
 
+Auto reads the words of your message, not its length: a short plain request runs at low, a message
+that names hard work (such as a refactoring, a migration, a security audit or a race condition)
+at high, and everything else, including a long pasted log or list, at medium. A retry, or a turn after a
+failed one, runs one level higher. Auto never chooses max.
+
 Subagents also run on Auto: Saint picks the effort from the task text for threads created with
 `saint_create_thread(s)` and for Claude's own Agent tool. An effort named in the launch, a
 `worker-*` type, or a user-defined agent keeps its own setting. When the chat runs at a fixed

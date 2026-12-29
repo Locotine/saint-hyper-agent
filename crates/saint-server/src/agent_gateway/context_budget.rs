@@ -8,8 +8,8 @@ use crate::harness_policy::{
     claude_system_prompt_append, codex_harness_instructions, HarnessCapabilities,
 };
 
-const CLAUDE_INSTRUCTIONS: usize = 4_600;
-const CODEX_INSTRUCTIONS: usize = 5_400;
+const CLAUDE_INSTRUCTIONS: usize = 4_800;
+const CODEX_INSTRUCTIONS: usize = 5_450;
 const TOOL_LIST: usize = 39_000;
 
 #[test]

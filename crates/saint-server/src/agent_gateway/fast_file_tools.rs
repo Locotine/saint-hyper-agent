@@ -24,6 +24,9 @@ const DELTA_CONTEXT_LINES: usize = 2;
 const BATCH_MAX_CALLS: usize = 20;
 const BATCH_READ_CONCURRENCY: usize = 6;
 const MAX_NEW_DIAGNOSTICS: usize = 25;
+/// Up to this size `saint_repo_map` returns the files themselves.
+const SMALL_WORKSPACE_FILES: usize = 20;
+const SMALL_WORKSPACE_BYTES: u64 = 12 * 1024;
 /// The tools `saint_batch` runs, in TypeScript `baseTools` order.
 const BATCHABLE: [&str; 9] = [
     "saint_repo_map",
@@ -181,6 +184,19 @@ fn is_lsp_eligible(path: &str) -> bool {
     )
 }
 
+/// Whether the types of this file mean anything. Plain JavaScript without a project file has none:
+/// the language service would report every Node module and untyped object as an error.
+fn has_types(cwd: &str, path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let script = [".js", ".cjs", ".mjs", ".jsx"].iter().any(|ext| lower.ends_with(ext));
+    let mut folders = std::path::Path::new(path).ancestors().skip(1);
+    !script
+        || folders.any(|folder| {
+            let folder = std::path::Path::new(cwd).join(folder);
+            ["tsconfig.json", "jsconfig.json"].iter().any(|name| folder.join(name).is_file())
+        })
+}
+
 /// TypeScript `utf16OffsetToLineCharacter`: 1-based line and character.
 pub(super) fn utf16_line_character(contents: &str, offset: usize) -> (usize, usize) {
     let units: Vec<u16> = contents.encode_utf16().collect();
@@ -306,6 +322,8 @@ async fn ts_syntax(
 /// fallback and the new diagnostics after.
 struct Verification {
     lsp: bool,
+    /// Whether to report type errors as well as syntax errors.
+    types: bool,
     /// `None` when the language service was too busy to say.
     before: Option<Vec<Value>>,
 }
@@ -313,12 +331,13 @@ struct Verification {
 impl Verification {
     async fn start(state: &AppState, cwd: &str, path: &str, verify: bool) -> Self {
         let lsp = verify && is_lsp_eligible(path);
-        let before = if lsp {
+        let types = lsp && has_types(cwd, path);
+        let before = if types {
             snapshot_diagnostics(state, cwd, path).await
         } else {
             None
         };
-        Self { lsp, before }
+        Self { lsp, types, before }
     }
 
     async fn finish(
@@ -338,11 +357,11 @@ impl Verification {
                     .ok(),
             };
             if let Some(text) = text {
-                syntax = ts_syntax(state, self.before.is_none(), cwd, path, text, syntax).await;
+                syntax = ts_syntax(state, self.types && self.before.is_none(), cwd, path, text, syntax).await;
             }
         }
         result["syntax"] = syntax;
-        if self.lsp {
+        if self.types {
             let after = match self.before {
                 Some(_) => snapshot_diagnostics(state, cwd, path).await,
                 None => None,
@@ -641,11 +660,39 @@ async fn repo_map(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -
         Some(saint_fast_tools::FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS as i64),
     )?;
     let cwd = require_workspace_cwd(state, caller)?;
+    let everything = glob.is_none()
+        && focus_paths.is_none()
+        && budget.map_or(true, |tokens| tokens >= SMALL_WORKSPACE_BYTES as i64 / 4);
+    let root = cwd.clone();
     let mut req = json!({ "cwd": cwd });
     put(&mut req, "glob", glob);
     put(&mut req, "focusPaths", focus_paths);
     put(&mut req, "budgetTokens", budget);
-    engine(move || wire(saint_fast_tools::repomap::execute_repo_map(&request(req)?)?)).await
+    use saint_fast_tools::repomap::{execute_repo_map, small_workspace_files};
+    let (mut result, small) = engine(move || {
+        let small = if everything {
+            small_workspace_files(&root, SMALL_WORKSPACE_FILES, SMALL_WORKSPACE_BYTES)?
+        } else {
+            None
+        };
+        Ok((wire(execute_repo_map(&request(req)?)?)?, small))
+    })
+    .await?;
+    // The next step would be to read these files, which is one more round for the model.
+    let mut files = Vec::new();
+    for path in small.unwrap_or_default() {
+        // A file that cannot be read now is still named by the map or found by a search.
+        if let Ok(file) = code_read(state, caller, &json!({ "path": path })).await {
+            files.push(file);
+        }
+    }
+    if !files.is_empty() {
+        if let Some(map) = result.as_object_mut() {
+            map.remove("map");
+        }
+        result["files"] = json!(files);
+    }
+    Ok(result)
 }
 
 /// One engine read; a missing file suggests the closest workspace paths.
@@ -824,40 +871,45 @@ async fn code_search(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value
     let result =
         engine(move || wire(saint_fast_tools::search::execute_search(&request(req)?)?)).await?;
     let non_empty = |v: &Value| v.as_array().is_some_and(|a| !a.is_empty());
-    let matches: Vec<Value> = result["matches"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|m| {
-            let headline = format!(
-                "{}:{}#{}|{}",
-                m["path"].as_str().unwrap_or_default(),
-                m["line"],
-                m["hash"].as_str().unwrap_or_default(),
-                m["text"].as_str().unwrap_or_default()
-            );
-            if !non_empty(&m["before"]) && !non_empty(&m["after"]) {
-                return json!(headline);
+    // By file: a path in front of every line is most of what a broad search costs.
+    let mut files = Map::new();
+    for m in result["matches"].as_array().into_iter().flatten() {
+        let path = m["path"].as_str().unwrap_or_default();
+        let file = files.entry(path).or_insert_with(|| {
+            let symbols = &result["symbols"][path];
+            if symbols.is_null() {
+                json!({ "matches": [] })
+            } else {
+                json!({ "symbols": symbols, "matches": [] })
             }
-            let mut entry = json!({ "match": headline });
+        });
+        let line = format!(
+            "{}#{}|{}",
+            m["line"],
+            m["hash"].as_str().unwrap_or_default(),
+            m["text"].as_str().unwrap_or_default()
+        );
+        let entry = if !non_empty(&m["before"]) && !non_empty(&m["after"]) {
+            json!(line)
+        } else {
+            let mut entry = json!({ "match": line });
             for key in ["before", "after"] {
                 if non_empty(&m[key]) {
                     entry[key] = m[key].clone();
                 }
             }
             entry
-        })
-        .collect();
-    let mut out = json!({
+        };
+        if let Some(matches) = file["matches"].as_array_mut() {
+            matches.push(entry);
+        }
+    }
+    Ok(json!({
         "totalMatches": result["totalMatches"],
         "truncated": result["truncated"],
         "filesSearched": result["filesSearched"],
-        "matches": matches,
-    });
-    if result["symbols"].is_object() {
-        out["symbols"] = result["symbols"].clone();
-    }
-    Ok(out)
+        "files": files,
+    }))
 }
 
 /// TypeScript `parseLineEditsArg`.
@@ -1499,7 +1551,15 @@ async fn sub_call(
         }
     }
     match run_base(state, caller, tool, args).await {
-        Ok(body) => {
+        Ok(mut body) => {
+            // Many writes in one batch: a check that found nothing needs no words.
+            if let Some(body) = body.as_object_mut().filter(|_| needs_turn) {
+                body.retain(|key, value| match key.as_str() {
+                    "syntax" => value["ok"] != true,
+                    "newDiagnostics" => value.as_array().map_or(true, |found| !found.is_empty()),
+                    _ => true,
+                });
+            }
             let ok = body.get("ok") != Some(&Value::Bool(false));
             json!({ "index": index, "tool": tool, "ok": ok, "result": body })
         }
@@ -1517,18 +1577,57 @@ async fn sub_call(
     }
 }
 
+/// The files in the `newFiles` text of a batch: each starts with a line `==== path`. As text of
+/// its own, code costs a model about an eighth fewer tokens than escaped inside `calls`.
+fn new_files(text: &str) -> Result<Vec<(String, String)>, ToolFailure> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(path) = line.strip_prefix("==== ") {
+            let path = path.trim().trim_end_matches("====").trim_end();
+            files.push((path.to_string(), String::new()));
+        } else if let Some((_, content)) = files.last_mut() {
+            content.push_str(line);
+        } else if !line.trim().is_empty() {
+            return Err("Argument \"newFiles\" must start with a line `==== path/of/file`.".into());
+        }
+    }
+    for (_, content) in &mut files {
+        // The empty line that sets the next header apart is not part of the file.
+        let end = content.trim_end_matches(['\n', '\r']).len();
+        content.truncate(end);
+        content.push('\n');
+    }
+    Ok(files)
+}
+
 /// TypeScript `saint_batch`: contiguous reads run as one parallel wave, writes run in order.
 async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let files = new_files(&read_string(args, "newFiles", false)?.unwrap_or_default())?;
+    let none = Vec::new();
     let raw = match &args["calls"] {
-        Value::Array(items) if !items.is_empty() && items.len() <= BATCH_MAX_CALLS => items,
+        Value::Null if !files.is_empty() => &none,
+        Value::Array(items)
+            if items.len() + files.len() <= BATCH_MAX_CALLS
+                && (!items.is_empty() || !files.is_empty()) =>
+        {
+            items
+        }
         _ => {
             return Err(format!(
-                "Argument \"calls\" must be a non-empty array of at most {BATCH_MAX_CALLS} calls."
+                "Argument \"calls\" must be a non-empty array of at most {BATCH_MAX_CALLS} calls, new files included."
             )
             .into())
         }
     };
-    let mut calls: Vec<(usize, String, Value)> = Vec::new();
+    let mut calls: Vec<(usize, String, Value)> = files
+        .into_iter()
+        .enumerate()
+        .map(|(index, (path, content))| {
+            let arguments = json!({ "path": path, "content": content });
+            (index, "saint_write_file".to_string(), arguments)
+        })
+        .collect();
+    let written = calls.len();
     for (index, item) in raw.iter().enumerate() {
         if !item.is_object() {
             return Err(format!("Argument \"calls[{index}]\" must be an object.").into());
@@ -1544,7 +1643,7 @@ async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> T
         if !item["arguments"].is_object() {
             return Err(format!("Argument \"calls[{index}].arguments\" must be an object.").into());
         }
-        calls.push((index, tool.to_string(), item["arguments"].clone()));
+        calls.push((written + index, tool.to_string(), item["arguments"].clone()));
     }
     let has_write = calls
         .iter()
@@ -1670,6 +1769,69 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn the_map_of_a_small_workspace_brings_its_files() {
+        let (state, tmp, root) = setup();
+        std::fs::write(root.join("README.md"), "# Shop\n").unwrap();
+        std::fs::write(root.join(".env"), "KEY=secret\n").unwrap();
+        std::fs::write(root.join("src/a.js"), "export const a = 1;\n").unwrap();
+        let ask = |args: Value| call_with(&state, "t-1", true, "saint_repo_map", args);
+        let map = body_of(&ask(json!({})).await);
+        let files = map["files"].as_array().unwrap();
+        let paths: Vec<_> = files.iter().filter_map(|file| file["path"].as_str()).collect();
+        assert!(paths.contains(&"README.md") && paths.contains(&"src/a.js"), "{map}");
+        assert!(!map.to_string().contains("secret"), "{map}");
+        let content = files.iter().find(|file| file["path"] == "src/a.js").unwrap();
+        assert!(content["content"].as_str().unwrap().ends_with("|export const a = 1;"), "{map}");
+        // A part of it, and a workspace that is not small, get the map alone.
+        let part = body_of(&ask(json!({ "glob": "src/**" })).await);
+        assert!(part["files"].is_null() && part["map"].is_string(), "{part}");
+        let long = "// text\n".repeat(SMALL_WORKSPACE_BYTES as usize / 8 + 1);
+        std::fs::write(root.join("src/b.js"), long).unwrap();
+        let large = body_of(&ask(json!({})).await);
+        assert!(large["files"].is_null() && large["map"].is_string(), "{large}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_batch_writes_new_files_from_plain_text_before_its_calls() {
+        let (state, tmp, root) = setup();
+        let batch = |thread: &'static str, args: Value| {
+            let state = state.clone();
+            async move { call_with(&state, thread, thread == "t-1", "saint_batch", args).await }
+        };
+        let text = "==== src/a.js\nexport const a = \"\\n\";\n\n==== docs/b.md\n# B\n\nText\n";
+        let read = json!([{ "tool": "saint_code_read", "arguments": { "path": "src/a.js" } }]);
+        let done = body_of(&batch("t-1", json!({ "newFiles": text, "calls": read })).await);
+        assert_eq!((&done["ok"], &done["executed"]), (&json!(true), &json!(3)), "{done}");
+        let file = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        assert_eq!(file("src/a.js"), "export const a = \"\\n\";\n");
+        assert_eq!(file("docs/b.md"), "# B\n\nText\n");
+        assert_eq!(done["results"][2]["index"], 2);
+        assert!(done["results"][2].to_string().contains("export const a"), "{done}");
+        // An existing file, a path outside the workspace and a read-only session are refused.
+        for text in ["==== src/a.js\nx\n", "==== ../out.js\nx\n"] {
+            let refused = body_of(&batch("t-1", json!({ "newFiles": text })).await);
+            assert_eq!(refused["ok"], false, "{refused}");
+        }
+        let denied = batch("t-ro", json!({ "newFiles": "==== src/c.js\nx\n" })).await;
+        assert!(text_of(&denied).contains("capability_denied"));
+        assert!(!root.join("src/c.js").exists() && file("src/a.js").starts_with("export"));
+        assert!(text_of(&batch("t-1", json!({ "newFiles": "x\n" })).await).contains("must start"));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn plain_javascript_has_types_only_with_a_project_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        std::fs::create_dir_all(dir.path().join("app/src")).unwrap();
+        assert!(has_types(cwd, "app/src/a.ts"));
+        assert!(!has_types(cwd, "app/src/a.mjs"));
+        std::fs::write(dir.path().join("app/jsconfig.json"), "{}").unwrap();
+        assert!(has_types(cwd, "app/src/a.mjs") && !has_types(cwd, "b.js"));
+    }
+
+    #[tokio::test]
     async fn reads_repeat_as_unchanged_or_anchored_deltas_per_thread() {
         let (state, tmp, root) = setup();
         std::fs::write(root.join("notes.txt"), numbered(30, &[])).unwrap();
@@ -1783,17 +1945,17 @@ pub(super) mod tests {
             .await,
         );
         assert!(
-            found["matches"][0]
+            found["files"]["notes.txt"]["matches"][0]
                 .as_str()
                 .unwrap()
-                .starts_with("notes.txt:2#"),
+                .starts_with("2#"),
             "{found}"
         );
-        assert!(found.get("symbols").is_none(), "{found}");
+        assert!(found["files"]["notes.txt"].get("symbols").is_none(), "{found}");
         std::fs::write(root.join("a.rs"), "fn a() {\n    needle();\n}\n").unwrap();
         let query = json!({ "query": "needle" });
         let found = body_of(&call_with(&state, "t-1", true, "saint_code_search", query).await);
-        assert_eq!(found["symbols"], json!({ "a.rs": ["a 1-3"] }));
+        assert_eq!(found["files"]["a.rs"]["symbols"], json!(["a 1-3"]));
         let _ = std::fs::remove_dir_all(tmp);
     }
 

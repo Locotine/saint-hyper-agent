@@ -8,14 +8,14 @@
 
 use serde_json::{json, Map, Value};
 
-pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-27.1";
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-29.1";
 
-const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
+const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report. Choose the simplest solution that fully meets the request: reuse what exists and add no unrequested option, layer, or dependency, but never drop a required case, error check, or test.";
 
 /// Models with their own file tools (Claude above all) never call Saint's unless a rule names the
 /// built-in tool each one replaces. Only for a full-access session: elsewhere each Saint tool may
 /// ask the user first, while the provider's own reads do not.
-const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call and for small edits too, use Saint's tools, not your built-in ones or a shell command that prints or writes files. Search: saint_code_search, not Grep/Glob/rg. Read: saint_code_read, not Read/cat/sed/Get-Content; in a long file, only the symbol or lines the search named. Edit: saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed. New file: saint_write_file, not Write or heredoc. Tests, type checks, lint, builds: saint_run_check, not Bash. Several steps at once, such as an edit and its check: one saint_batch. saint_repo_map only to orient in an unfamiliar workspace. Use a built-in tool only for what Saint's cannot do (images, PDFs, notebooks, paths outside the workspace, git, other shell commands) or after a Saint tool returned an error you cannot correct.";
+const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call, use Saint's tools, not your built-in ones or a shell command that prints or writes files: saint_code_search, not Grep/Glob/rg; saint_code_read, not Read/cat/sed/Get-Content; saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed; saint_write_file or saint_batch's newFiles, not Write or heredoc; saint_run_check for tests, type checks, lint, and builds, not Bash. Take few rounds, each one saint_batch: first all you need to know (saint_repo_map if unfamiliar, the failing check, several searches at once), then all new files (newFiles), edits, tests, and docs, ending with the check that proves them. Use a built-in tool only for what Saint's cannot do (images, PDFs, notebooks, outside paths, git, other shell commands) or after a Saint tool returned an error you cannot correct.";
 
 /// What a provider session can reach (TypeScript `SaintHarnessCapabilities`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,7 +50,7 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
     lines.push("Hidden tool groups: read schemas with saint_tools {group}, then call saint_tool_call {name, arguments}.");
     lines.extend([
         "For multi-step queries, joins, or api.connectors.*, call saint_api_execute; saint_api_search only for what its index does not list.",
-        "Give a completion report: outcome, checks, limitations. Embed generated images, and an inspected browser_screenshot({kind:'proof'}) of a completed flow, as ![Result description](/absolute/path.png). No secrets or invented proof.",
+        "Report completion briefly: outcome, checks, limitations. Embed generated images, and an inspected browser_screenshot({kind:'proof'}) of a completed flow, as ![Result description](/absolute/path.png). No secrets or invented proof.",
         "Call saint_e2e_review only when explicitly asked for E2E tests.",
         "For Saint's integrated, embedded, or in-app browser, named in any language, use browser_* on your own; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",
         "Diagnose threads with saint_diagnose_thread and the saint_read_thread* tools before SQLite or process logs.",
@@ -70,7 +70,7 @@ pub fn render_saint_harness_policy(capabilities: HarnessCapabilities) -> String 
     let mut lines = vec![
         format!("[Saint harness policy {SAINT_HARNESS_POLICY_VERSION}]"),
         "You are running inside Saint, the host and harness of this session.".to_string(),
-        "Link known local files with a readable label and absolute file URL, such as [config.ts](file:///absolute/path/config.ts); relative links only for the working directory. Otherwise use plain text; never invent a path.".to_string(),
+        "Name workspace files by relative path in backticks, such as `src/config.ts:42`, which Saint makes a link; link other known files as [config.ts](file:///absolute/path/config.ts). Never invent a path.".to_string(),
         "Use a ```mermaid fence when a flow, sequence, state machine, or architecture is clearer as a diagram (at most 50,000 characters and 500 edges).".to_string(),
         "Saint collapses progress and tools under \"Worked for...\", so the final response must restate every needed scope, plan, decision, result, caveat, instruction, or question. Never request approval of \"this\" or \"the above\".".to_string(),
         "For a genuine decision, prefer a structured user-input tool when available, with all decision context in its question or card.".to_string(),
@@ -223,7 +223,7 @@ pub fn claude_subagents() -> Value {
         agents.insert(
             format!("worker-{tier}"),
             json!({
-                "description": format!("General-purpose worker at {tier} reasoning effort; only when the user asks for that effort"),
+                "description": format!("Worker at {tier} effort; only when the user asks for it"),
                 "prompt": CLAUDE_WORKER_PROMPT,
                 "effort": tier,
             }),
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn policy_is_truthful_about_gateway_control() {
         let none = render_saint_harness_policy(HarnessCapabilities::default());
-        assert!(none.starts_with("[Saint harness policy 2026-12-27.1]"));
+        assert!(none.starts_with("[Saint harness policy 2026-12-29.1]"));
         assert!(none.contains("Saint MCP control is unavailable"));
         assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));

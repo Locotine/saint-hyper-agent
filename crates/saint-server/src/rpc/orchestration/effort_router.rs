@@ -47,11 +47,9 @@ fn classify(text: &str) -> (usize, bool) {
     let retry = RETRY.is_match(text);
     let complex = COMPLEX.find_iter(text).count();
     let bullets = BULLET.find_iter(text).count();
-    if length >= 650
-        || bullets >= 4
-        || complex >= 2
-        || (complex == 1 && (length >= 220 || bullets >= 2))
-    {
+    // A long text or a long list alone is no hard task: it is mostly a pasted log or a clear
+    // spec, and a higher effort then costs time and tokens without a better result.
+    if complex >= 2 || (complex == 1 && (length >= 220 || bullets >= 2)) {
         return (2, retry);
     }
     let plain = complex == 0
@@ -123,6 +121,18 @@ mod tests {
             let level = route(provider, model, text, failed);
             assert_eq!(level, Some(expected), "{provider} {model} {text}");
         }
+        // A long text or list is no hard task by itself, and no small one either.
+        let log = "the worker wrote this line to its log\n".repeat(40);
+        let list = "- one\n- two\n- three\n- four\n- five";
+        for text in [log.as_str(), list] {
+            assert_eq!(route("claudeAgent", claude, text, false), Some("medium"));
+            assert_eq!(route("claudeAgent", claude, text, true), Some("high"));
+        }
+        let hard_list = format!("Refactor the worker:\n{list}");
+        assert_eq!(
+            route("claudeAgent", claude, &hard_list, false),
+            Some("high")
+        );
         assert_eq!(route("opencode", "any", TYPO, false), None);
         for (limit, expected) in [
             (Some("low"), "low"),

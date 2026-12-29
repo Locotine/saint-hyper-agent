@@ -1,7 +1,7 @@
 [
   {
     "name": "saint_repo_map",
-    "description": "Ranked map of the repository's files and main symbols with line numbers. Use it to orient in an unfamiliar workspace; skip it when you know the file, symbol, or text to look for.",
+    "description": "Ranked map of the repository's files and main symbols with line numbers. Use it to orient in an unfamiliar workspace; skip it when you know the file, symbol, or text to look for. A small workspace comes with the content of all its files. Batch it with the failing check.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -93,7 +93,7 @@
   },
   {
     "name": "saint_code_search",
-    "description": "Search text or a regex in workspace files, gitignore-aware. Returns anchored matches (path:42#a3|text) ready for saint_patch_lines, and symbols: the function or type around the matches of each file (name start-end). Read just that one with saint_code_read.",
+    "description": "Search text or a regex in workspace files, gitignore-aware. Returns, by file, anchored matches (42#a3|text) ready for saint_patch_lines, and symbols: the function or type around them (name start-end). Read just that one with saint_code_read.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -142,10 +142,14 @@
   },
   {
     "name": "saint_batch",
-    "description": "Run up to 20 Saint file tool calls in one turn, for example an edit and then its type check. Reads and searches run in parallel, writes in order.",
+    "description": "Run up to 20 Saint file tool calls in one turn, for example new files, edits and then their tests. Reads and searches run in parallel, writes in order.",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "newFiles": {
+          "type": "string",
+          "description": "New files as plain text, written before the calls run. Each file: a line `==== src/a.ts`, then its content as is."
+        },
         "calls": {
           "type": "array",
           "minItems": 1,
@@ -181,7 +185,6 @@
           "description": "Stop after the first failure (default: true if the batch writes)."
         }
       },
-      "required": ["calls"],
       "additionalProperties": false
     },
     "annotations": {
