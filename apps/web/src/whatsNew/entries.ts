@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.1.2",
+    date: "Dec 29",
+    features: [
+      {
+        id: "ways-to-work",
+        title: "Six Ways to Work",
+        description:
+          "Type / in any chat: /prove, /restate, /options, /deep, /garden and /swarm work with every provider. Turn any of them off in Settings → Skills.",
+      },
+      {
+        id: "open-any-file",
+        title: "Open Any File at Any Size",
+        description:
+          "Explorer opens heavy HTML pages, long logs and binary files, on this computer and on connected hosts.",
+      },
+      {
+        id: "effort-by-the-work",
+        title: "Auto Effort Follows the Work",
+        description:
+          "Auto reads what you ask for, not how long the message is, and runs higher when you ask for care.",
+      },
+    ],
+  },
+  {
     version: "2.1.1",
     date: "Dec 28",
     features: [

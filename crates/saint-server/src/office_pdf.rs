@@ -60,7 +60,7 @@ async fn convert(program: &Path, source: &Path, work: &Path) -> Result<PathBuf, 
     // Its own profile: LibreOffice hands the work to a window that is already open otherwise.
     let profile = reqwest::Url::from_directory_path(work.join("profile"))
         .map_err(|()| "Could not convert this document.")?;
-    let mut command = tokio::process::Command::new(program);
+    let mut command = crate::rpc::projects_and_git::no_window_cmd(program);
     command
         .arg(format!("-env:UserInstallation={profile}"))
         .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])

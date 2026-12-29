@@ -1,19 +1,28 @@
 # Changelog
 
-## Unreleased
+## 2.1.2 — 2026-12-29
+
+**Explorer opens files of any size and kind, and six ways to work come with Saint: call them with `/` in any chat. Agents finish in fewer rounds.**
 
 ### Added
 
-- **Ways to work, called from the chat**: `/prove`, `/restate`, `/options`, `/deep`, `/garden` and `/swarm` work with every provider, and cost nothing until you call one. `/deep` raises the effort for that message only.
-- **Explorer opens any file**: large HTML pages, logs, binary files, and Word, PowerPoint and Excel documents, on this computer and on connected hosts.
+- **Ways to work, called from the chat**: `/prove`, `/restate`, `/options`, `/deep`, `/garden` and `/swarm` work with every provider, and add nothing to a chat until you call one. `/deep` raises the effort for that message only, up to xhigh. A skill of your own with the same name replaces Saint's.
+- **Explorer opens every file at any size**, also on connected hosts: text over 1 MB in parts, binary files as hex, and HTML pages without a size limit. In the desktop app on Linux and macOS a heavy page runs apart from Saint, so it does not freeze the app.
+- Older Office files, OpenDocument and RTF open as pages when LibreOffice is installed on the computer that has the file.
 
 ### Changed
 
-- Agents take fewer rounds, prefer the simplest solution, and prove a fix or feature with a check that failed without it. Auto effort follows the work in your message instead of its length, and runs higher when you ask for care, such as "check this carefully".
+- Agents take fewer rounds, prefer the simplest solution, and are asked to prove a fix or feature with a check that failed without it.
+- Auto effort follows the work in your message instead of its length, and runs higher when you ask for care, such as "check this carefully".
 
 ### Fixed
 
-- Codex no longer says it cannot see your Git history: Saint's instructions now tell it to run Git in its own shell.
+- Codex with a small model no longer says that it cannot see your Git history: Saint's instructions now tell it to run Git in its own shell.
+
+### Not verified
+
+- The six ways to work were each tried with Claude, Antigravity, OpenCode and Codex on small sample projects. A small Codex model left `/garden` and `/prove` unfinished; their texts were improved afterwards and not tried with Codex again.
+- Heavy pages and large files were tried on Linux and against a simulated connected host, not on a real one, nor on macOS and Windows by hand.
 
 ## 2.1.1 — 2026-12-28
 
