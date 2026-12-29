@@ -6256,6 +6256,14 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             let model = model.as_deref().unwrap_or_default();
             effort_router::route(&provider, model, text, previous_failed).map(str::to_string)
         });
+    let effort = Some(req.prompt.as_str())
+        .filter(|prompt| effort_router::is_deep(prompt))
+        .and_then(|_| {
+            let model = model.as_deref().unwrap_or_default();
+            effort_router::deepest(&provider, model, effort.as_deref())
+        })
+        .map(str::to_string)
+        .or(effort);
     let context_window = req
         .model_selection
         .pointer("/options/contextWindow")

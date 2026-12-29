@@ -331,6 +331,33 @@ pub fn saint_skills_dir(saint_base_dir: &Path) -> PathBuf {
     saint_base_dir.join("skills")
 }
 
+/// Ways to work that come with Saint, each called by its name from the chat. No provider lists
+/// them to its model, so they cost nothing until the user calls one.
+const BUILTIN_SKILLS: [(&str, &str); 6] = [
+    ("deep", include_str!("builtin_skills/deep.md")),
+    ("garden", include_str!("builtin_skills/garden.md")),
+    ("options", include_str!("builtin_skills/options.md")),
+    ("prove", include_str!("builtin_skills/prove.md")),
+    ("restate", include_str!("builtin_skills/restate.md")),
+    ("swarm", include_str!("builtin_skills/swarm.md")),
+];
+
+/// Apart from the user's own folder: Saint keeps these files as they came with it.
+pub const BUILTIN_SKILLS_DIR: &str = "builtin-skills";
+
+fn write_builtin_skills(saint_base_dir: &Path) -> PathBuf {
+    let dir = saint_base_dir.join(BUILTIN_SKILLS_DIR);
+    for (name, text) in BUILTIN_SKILLS {
+        let path = dir.join(name).join("SKILL.md");
+        if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
+            continue;
+        }
+        // Without the files the chat only lacks these skills.
+        let _ = std::fs::create_dir_all(dir.join(name)).and_then(|()| std::fs::write(&path, text));
+    }
+    dir
+}
+
 /// Creates the portable skills folder on first use so users have a drop-in target.
 pub fn ensure_saint_skills_dir(saint_base_dir: &Path) -> PathBuf {
     let dir = saint_skills_dir(saint_base_dir);
@@ -617,6 +644,9 @@ pub fn discover_skills_catalog(input: &SkillsCatalogInput<'_>) -> Vec<Value> {
         input.home_dir,
         input.cwd,
     ));
+    // Last, so that a skill of the user with the same name is the one that runs.
+    let builtin = write_builtin_skills(input.saint_base_dir);
+    roots.push(SkillRoot::plain(builtin, "saint"));
     let skills = if input.include_duplicate_origins {
         collect_descriptors_from_roots(&roots)
     } else {
@@ -743,7 +773,9 @@ mod tests {
         let skills = inside(discover_skills_catalog(&input));
         assert!(saint_skills_dir(&base).is_dir());
         let names: Vec<&str> = skills.iter().filter_map(|s| s["name"].as_str()).collect();
-        assert_eq!(names, vec!["shared", "nested", "loose"]);
+        let (own, builtin) = names.split_at(3);
+        assert_eq!(own, ["shared", "nested", "loose"]);
+        assert_eq!(builtin, BUILTIN_SKILLS.map(|(name, _)| name));
         assert_eq!(skills[0]["scope"], "project");
         assert_eq!(skills[0]["description"], "project copy");
         assert_eq!(skills[1]["scope"], "codex");
@@ -756,10 +788,48 @@ mod tests {
             include_duplicate_origins: true,
             ..input
         }));
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 4 + BUILTIN_SKILLS.len());
 
         let filtered = filter_disabled_skills(skills, &["SHARED".to_string()]);
-        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered.len(), 2 + BUILTIN_SKILLS.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_skill_of_the_user_replaces_the_one_of_the_same_name_that_comes_with_saint() {
+        let root = temp_root("builtin");
+        let base = root.join("saint");
+        write(
+            &saint_skills_dir(&base).join("deep").join("SKILL.md"),
+            "---\nname: Deep\ndescription: mine\n---\n",
+        );
+        let changed = base.join(BUILTIN_SKILLS_DIR).join("garden").join("SKILL.md");
+        write(&changed, "old");
+        let skills = discover_skills_catalog(&SkillsCatalogInput {
+            cwd: None,
+            home_dir: &root,
+            host_home_dir: &root,
+            saint_base_dir: &base,
+            provider: Some("codex"),
+            include_duplicate_origins: false,
+            force_reload: true,
+        });
+        let named = |name: &str| -> Vec<&Value> {
+            let same = |skill: &&Value| skill_name_key(skill["name"].as_str().unwrap()) == name;
+            skills.iter().filter(same).collect()
+        };
+        assert_eq!(named("deep").len(), 1);
+        assert_eq!(named("deep")[0]["description"], "mine");
+        assert_eq!(named("garden").len(), 1);
+        for (name, text) in BUILTIN_SKILLS {
+            // The chat sends the first 16,000 characters of a skill; these stay far below.
+            assert!(text.len() < 2_600, "{name}: {} bytes", text.len());
+            assert!(named(name)[0]["description"].is_string(), "{name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&changed).unwrap(),
+            BUILTIN_SKILLS[1].1
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

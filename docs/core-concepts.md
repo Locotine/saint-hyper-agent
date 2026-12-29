@@ -115,6 +115,19 @@ decoration pauses while its chat is hidden.
   **Change model** opens the existing composer picker before sending. Earlier failure notices stay
   in the transcript after later turns. User cancellation keeps its interrupted meaning.
 - **Composer** — objectives, attachments, provider selection, model selection, and task controls
+- **Ways to work** — skills that come with Saint. Type `/` and the name in any chat, with any
+  provider, then say what it should work on. They cost nothing until you call one.
+  - `/prove` checks every state of a small, critical core up to a stated size.
+  - `/restate` says the request back, with scope and done criteria, and waits for your answer.
+  - `/options` compares three to five different approaches and recommends one.
+  - `/deep` runs that message at up to xhigh effort and checks every requirement.
+  - `/garden` tidies code in small steps without changing what it does. An automation can run it.
+  - `/swarm` splits a job among several agents when its parts are independent.
+
+  Turn any of them off in **Settings → Skills**. A skill of your own with the same name replaces
+  Saint's. The files are in `builtin-skills` in Saint's data folder and are restored when changed,
+  so copy one into your own skills to adapt it.
+
 - **Terminal** — a real shell opened in the task's working directory
 - **Browser** — a shared live page surface for previews, semantic automation, and page-declared
   WebMCP tools

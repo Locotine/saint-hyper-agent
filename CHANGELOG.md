@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Ways to work, called from the chat**: `/prove`, `/restate`, `/options`, `/deep`, `/garden` and `/swarm` work with every provider, and cost nothing until you call one. `/deep` raises the effort for that message only.
+- **Explorer opens any file**: large HTML pages, logs, binary files, and Word, PowerPoint and Excel documents, on this computer and on connected hosts.
+
+### Changed
+
+- Agents take fewer rounds, prefer the simplest solution, and prove a fix or feature with a check that failed without it. Auto effort follows the work in your message instead of its length, and runs higher when you ask for care, such as "check this carefully".
+
+### Fixed
+
+- Codex no longer says it cannot see your Git history: Saint's instructions now tell it to run Git in its own shell.
+
 ## 2.1.1 — 2026-12-28
 
 **Computer can click, type, scroll and drag on Linux, Windows and macOS, and Claude and Antigravity usage come only from their own apps. A message you send while an agent works goes straight into the chat, and the agent reads it at its next pause.**

@@ -8,14 +8,14 @@
 
 use serde_json::{json, Map, Value};
 
-pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-29.1";
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-29.2";
 
-const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report. Choose the simplest solution that fully meets the request: reuse what exists and add no unrequested option, layer, or dependency, but never drop a required case, error check, or test.";
+const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report. Choose the simplest solution that fully meets the request: reuse what exists and add no unrequested option, layer, or dependency, but never drop a required case, error check, or test. Before changing behavior, find what the code around it guarantees and keep it; prove a fix or feature with a check that failed without it.";
 
 /// Models with their own file tools (Claude above all) never call Saint's unless a rule names the
 /// built-in tool each one replaces. Only for a full-access session: elsewhere each Saint tool may
 /// ask the user first, while the provider's own reads do not.
-const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call, use Saint's tools, not your built-in ones or a shell command that prints or writes files: saint_code_search, not Grep/Glob/rg; saint_code_read, not Read/cat/sed/Get-Content; saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed; saint_write_file or saint_batch's newFiles, not Write or heredoc; saint_run_check for tests, type checks, lint, and builds, not Bash. Take few rounds, each one saint_batch: first all you need to know (saint_repo_map if unfamiliar, the failing check, several searches at once), then all new files (newFiles), edits, tests, and docs, ending with the check that proves them. Use a built-in tool only for what Saint's cannot do (images, PDFs, notebooks, outside paths, git, other shell commands) or after a Saint tool returned an error you cannot correct.";
+const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call, use Saint's tools, not your built-in ones or a shell command that prints or writes files: saint_code_search, not Grep/Glob/rg; saint_code_read, not Read/cat/sed/Get-Content; saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed; saint_write_file or saint_batch's newFiles, not Write or heredoc; saint_run_check for tests, type checks, lint, and builds, not Bash. Take few rounds, each one saint_batch: first all you need to know (saint_repo_map if unfamiliar, the failing check, several searches at once), then all new files (newFiles), edits, tests, and docs, ending with the check that proves them. Run git, and other commands Saint has no tool for, in your own shell. Use other built-in tools only for images, PDFs, notebooks, and outside paths, or after a Saint tool returned an error you cannot correct.";
 
 /// What a provider session can reach (TypeScript `SaintHarnessCapabilities`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn policy_is_truthful_about_gateway_control() {
         let none = render_saint_harness_policy(HarnessCapabilities::default());
-        assert!(none.starts_with("[Saint harness policy 2026-12-29.1]"));
+        assert!(none.starts_with("[Saint harness policy 2026-12-29.2]"));
         assert!(none.contains("Saint MCP control is unavailable"));
         assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));

@@ -23,6 +23,13 @@ static SIMPLE: LazyLock<Regex> = LazyLock::new(|| {
         r"typo|rename|comment|docstring|format|one[- ]line|single[- ]line|quick\s+question|what\s+is|explain|summarize|list\s+files|đơn\s*giản|sửa\s*1\s*dòng|đổi\s*tên|giải\s*thích\s*ngắn|tóm\s*tắt",
     )
 });
+/// Asks for care, in words or by Saint's `/prove`. Claude finds planted mistakes at a low level;
+/// a small Codex model finds none below "high".
+static CAREFUL: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)^/prove\b|\b(?:thorough(?:ly)?|careful(?:ly)?|kỹ|kĩ|cẩn\s*thận)\b",
+    )
+});
 static BULLET: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?m)^\s*(?:[-*•]|\d+[.)])\s+"));
 static STACK_TRACE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"\bat\s+\S+:\d+:\d+|\bError:|\bAssertionError|\bTS\d{4}:"));
@@ -83,7 +90,10 @@ pub(super) fn route_up_to(
     limit: Option<&str>,
 ) -> Option<&'static str> {
     let levels = auto_effort_levels(provider, model)?;
-    let (step, retry) = classify(text);
+    let (mut step, retry) = classify(text);
+    if CAREFUL.is_match(text) {
+        step = step.max(if provider == "claudeAgent" { 1 } else { 2 });
+    }
     let step = step + usize::from(retry || previous_failed);
     let limit = LADDER.iter().position(|level| Some(*level) == limit);
     let step = step.min(limit.unwrap_or(step));
@@ -92,6 +102,31 @@ pub(super) fn route_up_to(
         .rev()
         .find(|level| levels.contains(level));
     lower.or(levels.first()).copied()
+}
+
+/// The level for a message that calls Saint's `/deep`: the highest one of the ladder. A level
+/// outside it, such as "max", is the user's own choice and stays.
+pub(super) fn deepest(provider: &str, model: &str, chosen: Option<&str>) -> Option<&'static str> {
+    if chosen.is_some_and(|level| !LADDER.contains(&level)) {
+        return None;
+    }
+    let levels = auto_effort_levels(provider, model)?;
+    LADDER
+        .iter()
+        .rev()
+        .find(|level| levels.contains(level))
+        .copied()
+}
+
+/// Whether the prompt carries Saint's own `/deep` skill.
+pub(super) fn is_deep(prompt: &str) -> bool {
+    static DEEP: LazyLock<Regex> = LazyLock::new(|| {
+        let folder = saint_providers::skills_catalog::BUILTIN_SKILLS_DIR;
+        pattern(&format!(
+            r#"(?m)^<skill name="deep" path="[^"\n]*{folder}[/\\]"#
+        ))
+    });
+    DEEP.is_match(prompt)
 }
 
 #[cfg(test)]
@@ -111,6 +146,10 @@ mod tests {
             ("claudeAgent", claude, csv, false, "medium"),
             ("claudeAgent", claude, HARD, false, "high"),
             ("claudeAgent", claude, "", false, "medium"),
+            ("codex", "gpt-6-luna", "/prove src/lock.rs", false, "high"),
+            ("codex", "gpt-6-luna", "kiểm tra kỹ lại nhé", false, "high"),
+            ("claudeAgent", claude, "kiểm tra kỹ lại nhé", false, "medium"),
+            ("codex", "gpt-6-luna", "kiểm tra lại nhé", false, "low"),
             ("codex", "gpt-5.4", TYPO, true, "medium"),
             ("codex", "gpt-5.4", HARD, true, "xhigh"),
             ("antigravity", "Gemini 4 Carbon", HARD, true, "high"),
@@ -145,6 +184,16 @@ mod tests {
             let level = route_up_to("claudeAgent", claude, HARD, false, limit);
             assert_eq!(level, Some(expected), "{limit:?}");
         }
+        let deep = "<skill name=\"deep\" path=\"/home/a/.saint/builtin-skills/deep/SKILL.md\">\nx";
+        assert!(
+            is_deep(deep) && !is_deep("a deep look") && !is_deep(&deep.replace("builtin-", ""))
+        );
+        assert_eq!(
+            deepest("claudeAgent", "claude-opus-5-6", Some("low")),
+            Some("xhigh")
+        );
+        assert_eq!(deepest("claudeAgent", "claude-opus-5-6", Some("max")), None);
+        assert_eq!(deepest("opencode", "any", None), None);
         // A model Saint knows nothing about still gets the common levels.
         assert_eq!(route("codex", "new-model", HARD, true), Some("high"));
     }
