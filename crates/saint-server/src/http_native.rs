@@ -56,7 +56,9 @@ pub const WS_SERVER_CAPABILITIES: &[&str] = &[
     "transport.http-negotiate",
 ];
 
-const MAX_ATTACHMENT_THREAD_BYTES: i64 = 250 * 1024 * 1024;
+/// TypeScript `PROVIDER_SEND_TURN_MAX_FILE_BYTES`. A provider gets the path of the file, not its bytes.
+pub(crate) const MAX_ATTACHMENT_FILE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ATTACHMENT_THREAD_BYTES: i64 = 1024 * 1024 * 1024;
 const MAX_ATTACHMENT_GLOBAL_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 const MAX_CANCEL_BODY_BYTES: usize = 16 * 1024;
 
@@ -879,9 +881,12 @@ fn preview_kind(path: &Path) -> Option<PreviewKind> {
     }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
-        "m4v" | "mkv" | "mov" | "mp4" | "ogv" | "webm" => Some(PreviewKind::Video),
+        "m4v" | "mkv" | "mov" | "mp4" | "ogv" | "webm" | "aac" | "flac" | "m4a" | "mp3" | "oga"
+        | "ogg" | "opus" | "wav" => Some(PreviewKind::Video),
         "pdf" | "docx" | "docm" | "dotx" | "doc" | "xlsx" | "xlsm" | "xltx" | "xls" | "pptx"
-        | "pptm" | "ppsx" | "potx" | "ppt" => Some(PreviewKind::Document),
+        | "pptm" | "ppsx" | "potx" | "ppt" | "odt" | "ods" | "odp" | "rtf" => {
+            Some(PreviewKind::Document)
+        }
         _ => None,
     }
 }
@@ -934,6 +939,12 @@ pub fn lookup_local_file_preview_grant(state: &AppState, grant_id: &str) -> Opti
     let now = std::time::Instant::now();
     guard.retain(|_, (_, expires)| *expires > now);
     guard.get(grant_id).map(|(p, _)| p.clone())
+}
+
+fn open_file(path: &Path) -> Option<(std::fs::File, u64)> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+    Some((file, meta.len()))
 }
 
 pub async fn get_local_image(
@@ -1028,11 +1039,17 @@ pub async fn get_local_image(
         }
     }
 
-    let opened = std::fs::metadata(&target)
-        .ok()
-        .filter(|meta| meta.is_file())
-        .and_then(|meta| Some((std::fs::File::open(&target).ok()?, meta.len())));
-    let Some((file, size)) = opened else {
+    let as_pdf = params.get("as").is_some_and(|value| value == "pdf");
+    let target = if as_pdf && crate::office_pdf::can_convert(&target) {
+        match crate::office_pdf::pdf_of(&target, &state.config.state_dir).await {
+            Ok(pdf) => pdf,
+            Err(error) => return error_response(StatusCode::NOT_IMPLEMENTED, &error, &headers),
+        }
+    } else {
+        target
+    };
+
+    let Some((file, size)) = open_file(&target) else {
         return not_found();
     };
     let download = params
@@ -1180,7 +1197,7 @@ pub async fn post_attachment_upload(
     let max_bytes = if kind == "image" {
         10 * 1024 * 1024
     } else {
-        25 * 1024 * 1024
+        MAX_ATTACHMENT_FILE_BYTES
     };
     if body.len() > max_bytes {
         let mut resp = (
@@ -1591,7 +1608,7 @@ pub async fn get_lan_relay_session(headers: HeaderMap) -> Response {
 
 pub async fn get_html_preview(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
     let trimmed = rel.trim_start_matches('/');
@@ -1632,38 +1649,45 @@ pub async fn get_html_preview(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
         }
     };
-    match tokio::fs::read(&target).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&target).first_or_octet_stream();
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = StatusCode::OK;
-            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
-                resp.headers_mut().insert(CONTENT_TYPE, hv);
-            }
-            resp.headers_mut().insert(
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(
-                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
-                ),
-            );
-            resp.headers_mut().insert(
-                axum::http::header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            resp.headers_mut().insert(
-                axum::http::header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            resp.headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-            resp
-        }
-        Err(_) => (
+    let Some((file, size)) = open_file(&target) else {
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Preview file not found." })),
         )
-            .into_response(),
+            .into_response();
+    };
+    // Media in the page is asked for in parts.
+    let range = headers.get(RANGE).and_then(|range| range.to_str().ok());
+    let Ok(range) = crate::file_response::byte_range(range, size) else {
+        let whole = [(CONTENT_RANGE, format!("bytes */{size}"))];
+        return (StatusCode::RANGE_NOT_SATISFIABLE, whole).into_response();
+    };
+    let (first, last) = range.unwrap_or((0, size.saturating_sub(1)));
+    let length = if size == 0 { 0 } else { last - first + 1 };
+    let mime = mime_guess::from_path(&target).first_or_octet_stream();
+    let mut resp = (
+        [
+            NOSNIFF,
+            (ACCEPT_RANGES, "bytes"),
+            (CACHE_CONTROL, "private, no-store"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
+            ),
+        ],
+        [(CONTENT_TYPE, mime.as_ref())],
+        crate::file_response::file_body(file, first, length),
+    )
+        .into_response();
+    resp.headers_mut().insert(CONTENT_LENGTH, length.into());
+    if range.is_some() {
+        if let Ok(part) = HeaderValue::from_str(&format!("bytes {first}-{last}/{size}")) {
+            resp.headers_mut().insert(CONTENT_RANGE, part);
+        }
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
     }
+    resp
 }
 
 const SHARED: (axum::http::HeaderName, &str) = (

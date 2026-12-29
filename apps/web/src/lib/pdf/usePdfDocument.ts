@@ -115,7 +115,12 @@ async function loadPdfIntoState(
   try {
     const response = await fetch(url, { signal: abortController.signal });
     if (!response.ok) {
-      throw new Error(`Failed to load PDF (${response.status})`);
+      // The server says why it could not make a PDF of a document.
+      const body: unknown = await response.json().catch(() => null);
+      const reason = body && typeof body === "object" && "error" in body ? body.error : null;
+      throw new Error(
+        typeof reason === "string" ? reason : `Failed to load PDF (${response.status})`,
+      );
     }
     const bytes = await response.arrayBuffer();
     if (session.cancelled) {

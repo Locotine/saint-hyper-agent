@@ -625,7 +625,7 @@ async function boundWorkbook(archive: JSZip) {
     });
     parser.write(shared).close();
   }
-  const budget = { remaining: 1024 * 1024, cells: 0 };
+  const budget = { remaining: 32 * 1024 * 1024, cells: 0 };
   let truncated = false;
   for (const path of new Set(sheetPaths)) {
     const file = archive.file(path);

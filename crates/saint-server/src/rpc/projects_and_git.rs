@@ -185,6 +185,79 @@ fn read_text_file(target: &Path, max_bytes: u64) -> std::io::Result<Value> {
     }))
 }
 
+/// How much of a binary file one part shows as a hex dump: 16 bytes a line.
+const HEX_PART_BYTES: u64 = 64 * 1024;
+
+/// One part of a file of any size and kind, only to look at: text as it is, anything else as a
+/// hex dump. A character that crosses the border belongs to the part it starts in.
+fn read_file_part(target: &Path, index: u64) -> std::io::Result<Value> {
+    use std::io::{Error, ErrorKind::InvalidData, Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(target)?;
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(Error::new(InvalidData, "Path is not a file."));
+    }
+    let mut read = |start: u64, length: u64| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(start))?;
+        file.by_ref().take(length).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let head = read(0, 8 * 1024)?;
+    let utf16 = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]);
+    let binary = head.contains(&0) && !utf16;
+    let size = if binary { HEX_PART_BYTES } else { READ_FILE_MAX_BYTES };
+    let count = info.len().div_ceil(size).max(1);
+    let index = index.min(count - 1);
+    let start = index * size;
+    let contents = if binary {
+        hex_dump(start, &read(start, size)?)
+    } else if utf16 {
+        let little = head[0] == 0xFF;
+        let units = read(start, size)?;
+        let units = units.chunks_exact(2).map(|pair| {
+            let pair = [pair[0], pair[1]];
+            if little { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
+        });
+        String::from_utf16_lossy(&units.collect::<Vec<_>>())
+    } else {
+        let bytes = read(start, size + 3)?;
+        let continues = |at: &usize| bytes.get(*at).is_some_and(|byte| byte & 0xC0 == 0x80);
+        let first = if index == 0 { 0 } else { (0..3).take_while(continues).count() };
+        let end = bytes.len().min(size as usize);
+        let end = end + (end..end + 3).take_while(continues).count();
+        String::from_utf8_lossy(&bytes[first.min(end)..end]).into_owned()
+    };
+    Ok(json!({
+        "contents": contents.trim_start_matches('\u{feff}'),
+        "truncated": count > 1,
+        "version": null,
+        "encoding": null,
+        "lineEnding": null,
+        "part": { "index": index, "count": count, "size": info.len(), "binary": binary },
+    }))
+}
+
+fn hex_dump(start: u64, bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut dump = String::with_capacity(bytes.len() * 5);
+    for (row, line) in bytes.chunks(16).enumerate() {
+        let _ = write!(dump, "{:08x} ", start + row as u64 * 16);
+        for at in 0..16 {
+            let _ = match line.get(at) {
+                Some(byte) => write!(dump, " {byte:02x}"),
+                None => write!(dump, "   "),
+            };
+        }
+        let shown = line.iter().map(|byte| match byte {
+            0x20..=0x7e => *byte as char,
+            _ => '.',
+        });
+        let _ = writeln!(dump, "  {}", shown.collect::<String>());
+    }
+    dump
+}
+
 fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     payload
         .get(key)
@@ -854,7 +927,12 @@ pub async fn handle_with_scope(
             };
             let symlink = std::fs::symlink_metadata(&target)
                 .is_ok_and(|meta| meta.file_type().is_symlink());
-            let mut file = tokio::task::spawn_blocking(move || read_text_file(&target, max_bytes))
+            let part = payload.get("part").and_then(Value::as_u64);
+            let read = move || match part {
+                Some(index) => read_file_part(&target, index),
+                None => read_text_file(&target, max_bytes),
+            };
+            let mut file = tokio::task::spawn_blocking(read)
                 .await
                 .map_err(|e| RpcError::new(e.to_string()))?
                 .map_err(|e| {
@@ -3249,6 +3327,40 @@ mod github_inbox_scope_tests {
         let whole = read_scratch(b"one\ntwo\n", 8).unwrap();
         assert_eq!(whole["truncated"], json!(false));
         assert!(whole["version"].as_str().unwrap().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn a_file_of_any_size_and_kind_is_read_part_by_part() {
+        let parts = |bytes: &[u8]| {
+            let file = tempfile_with(bytes);
+            let first = read_file_part(&file, 0).unwrap();
+            let count = first["part"]["count"].as_u64().unwrap();
+            let rest = (1..count).map(|index| read_file_part(&file, index).unwrap());
+            let all: Vec<Value> = std::iter::once(first).chain(rest).collect();
+            // Past the end is the last part: the file may have become shorter.
+            assert_eq!(read_file_part(&file, count + 5).unwrap(), all[all.len() - 1]);
+            std::fs::remove_file(&file).unwrap();
+            all
+        };
+        let joined = |parts: &[Value]| {
+            parts.iter().map(|part| part["contents"].as_str().unwrap()).collect::<String>()
+        };
+        // Three-byte characters do not line up with the parts.
+        let long = "ế".repeat(700_000);
+        let text = parts(long.as_bytes());
+        assert_eq!(text.len(), 3);
+        assert_eq!(joined(&text), long);
+        assert_eq!(text[2]["part"], json!({ "index": 2, "count": 3, "size": 2_100_000, "binary": false }));
+        assert_eq!(text[0]["version"], Value::Null);
+        assert_eq!(joined(&parts(b"")), "");
+        assert_eq!(joined(&parts(b"caf\xe9 au lait")), "caf\u{fffd} au lait");
+        assert_eq!(joined(&parts(b"\xff\xfeh\0i\0")), "hi");
+        let binary = parts(&[b"PK\x03\0".as_slice(), &vec![b'a'; 70_000]].concat());
+        assert_eq!(binary.len(), 2);
+        assert_eq!(binary[0]["part"]["binary"], json!(true));
+        let line = "00000000  50 4b 03 00 61 61 61 61 61 61 61 61 61 61 61 61  PK..aaaaaaaaaaaa\n";
+        assert!(binary[0]["contents"].as_str().unwrap().starts_with(line));
+        assert!(binary[1]["contents"].as_str().unwrap().starts_with("00010000  61"));
     }
 
     #[test]

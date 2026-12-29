@@ -22,6 +22,7 @@ mod electron_storage;
 pub mod fast_tools;
 pub mod fast_tools_host;
 mod lan_relay;
+mod page_frame;
 mod pty_host;
 mod remote_ssh;
 mod remote_ssh_askpass;
@@ -2627,6 +2628,26 @@ async fn desktop_browser_set_bounds(
 }
 
 #[tauri::command]
+async fn desktop_page_frame_place(
+    app: tauri::AppHandle,
+    input: page_frame::PageFramePlaceInput,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || page_frame::place(&app, &input))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn desktop_page_frame_close(
+    app: tauri::AppHandle,
+    input: page_frame::PageFrameInput,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || page_frame::close(&app, Some(&input.id)))
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 fn desktop_browser_attach_webview(
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserAttachWebviewInput,
@@ -3201,6 +3222,15 @@ pub fn run() {
                     .focused(true)
                     // A drop WebKit still handles must not open the file in place of the app.
                     .on_navigation(|url| url.scheme() != "file")
+                    // The frames of the page before a reload have nobody left to close them.
+                    .on_page_load(|window, payload| {
+                        if payload.event() == tauri::webview::PageLoadEvent::Started {
+                            let app = window.app_handle().clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                page_frame::close(&app, None)
+                            });
+                        }
+                    })
                     .on_download(|_webview, event| match event {
                         tauri::webview::DownloadEvent::Requested { destination, .. } => {
                             sanitize_webview_download_destination(destination)
@@ -3473,6 +3503,8 @@ pub fn run() {
             desktop_browser_hide,
             desktop_browser_get_state,
             desktop_browser_set_bounds,
+            desktop_page_frame_place,
+            desktop_page_frame_close,
             desktop_browser_attach_webview,
             desktop_browser_detach_webview,
             desktop_browser_request_copy_link,
@@ -3866,6 +3898,8 @@ mod event_bridge_tests {
             "desktop_browser_new_tab",
             "desktop_browser_close_tab",
             "desktop_browser_select_tab",
+            "desktop_page_frame_place",
+            "desktop_page_frame_close",
         ] {
             let async_sig = format!("async fn {cmd}(");
             let sync_sig = format!("\nfn {cmd}(");

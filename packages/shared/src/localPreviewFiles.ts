@@ -52,12 +52,11 @@ export function isSupportedLocalPdfPath(filePath: string): boolean {
 
 export type OfficePreviewKind = "docx" | "xlsx" | "pptx";
 
-// The formats before Office 2007 are listed so the viewer can explain why it cannot show them;
-// read as text they are only binary noise. Keep in sync with `preview_kind` in http_native.rs.
+// Keep in sync with `preview_kind` in http_native.rs.
 const OFFICE_KIND_BY_EXTENSION: ReadonlyMap<string, OfficePreviewKind> = new Map([
-  ...[".docx", ".docm", ".dotx", ".doc"].map((extension) => [extension, "docx"] as const),
-  ...[".xlsx", ".xlsm", ".xltx", ".xls"].map((extension) => [extension, "xlsx"] as const),
-  ...[".pptx", ".pptm", ".ppsx", ".potx", ".ppt"].map((extension) => [extension, "pptx"] as const),
+  ...[".docx", ".docm", ".dotx"].map((extension) => [extension, "docx"] as const),
+  ...[".xlsx", ".xlsm", ".xltx"].map((extension) => [extension, "xlsx"] as const),
+  ...[".pptx", ".pptm", ".ppsx", ".potx"].map((extension) => [extension, "pptx"] as const),
 ]);
 
 /** Which Office viewer shows a file, or null when it is not a Word, Excel or PowerPoint file. */
@@ -65,7 +64,33 @@ export function officePreviewKindOf(filePath: string): OfficePreviewKind | null 
   return OFFICE_KIND_BY_EXTENSION.get(lowerCaseExtensionOf(filePath) ?? "") ?? null;
 }
 
+// What the Office viewers cannot draw: the server turns it into PDF. Keep in sync with
+// `can_convert` in office_pdf.rs.
+const PDF_CONVERTED_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".doc",
+  ".odp",
+  ".ods",
+  ".odt",
+  ".ppt",
+  ".rtf",
+  ".xls",
+]);
+
+/** Whether a document is shown as the PDF its host makes of it. */
+export function isPdfConvertedDocumentPath(filePath: string): boolean {
+  return PDF_CONVERTED_EXTENSIONS.has(lowerCaseExtensionOf(filePath) ?? "");
+}
+
+// The player shows sound files too.
 export const SUPPORTED_LOCAL_VIDEO_EXTENSIONS = [
+  ".aac",
+  ".flac",
+  ".m4a",
+  ".mp3",
+  ".oga",
+  ".ogg",
+  ".opus",
+  ".wav",
   ".m4v",
   ".mkv",
   ".mov",
@@ -91,7 +116,8 @@ export function isSupportedLocalPreviewFilePath(filePath: string): boolean {
     isSupportedLocalImagePath(filePath) ||
     isSupportedLocalVideoPath(filePath) ||
     isSupportedLocalPdfPath(filePath) ||
-    officePreviewKindOf(filePath) !== null
+    officePreviewKindOf(filePath) !== null ||
+    isPdfConvertedDocumentPath(filePath)
   );
 }
 

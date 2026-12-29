@@ -3387,7 +3387,7 @@ mod tests {
 /// webview into the window's vertical `gtk::Box`, so without this a tab renders stacked
 /// under the app (full width, below it) instead of inside its panel.
 #[cfg(all(target_os = "linux", not(test)))]
-mod linux_overlay {
+pub(crate) mod linux_overlay {
     use gtk::prelude::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -3490,6 +3490,6 @@ mod linux_overlay {
 }
 
 #[cfg(all(not(target_os = "linux"), not(test)))]
-mod linux_overlay {
+pub(crate) mod linux_overlay {
     pub fn remove(_label: &str) {}
 }

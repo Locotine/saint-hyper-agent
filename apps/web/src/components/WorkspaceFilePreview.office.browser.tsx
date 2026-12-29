@@ -130,16 +130,30 @@ it("draws the sheets of a workbook without reading it as text", async () => {
   expect(readFile).not.toHaveBeenCalled();
 });
 
-it("says why a damaged or older document cannot be shown", async () => {
+it("says why a damaged document cannot be shown", async () => {
   await openPreview("hong.docx", new TextEncoder().encode("not a document").buffer);
   await expect
     .element(page.getByRole("alert"), SLOW)
     .toHaveTextContent("This file is damaged or is not a valid Office document.");
-  document.body.innerHTML = "";
-  await openPreview(
-    "cu.doc",
-    new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, ...Array(504).fill(0)]).buffer,
+  expect(readFile).not.toHaveBeenCalled();
+});
+
+it("shows an older document as the PDF its host makes, or why it cannot", async () => {
+  const requested: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!url.includes("/api/local-image")) return originalFetch(input, init);
+    requested.push(url);
+    return Response.json({ error: "Install LibreOffice on this computer." }, { status: 501 });
+  };
+  await render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <WorkspaceFilePreview workspaceRoot="/repo" filePath="cu.doc" />
+    </QueryClientProvider>,
   );
-  await expect.element(page.getByRole("alert"), SLOW).toHaveTextContent("older Office format");
+  await expect.element(page.getByText("Install LibreOffice on this computer.")).toBeVisible();
+  expect(requested[0]).toContain("as=pdf");
   expect(readFile).not.toHaveBeenCalled();
 });

@@ -628,6 +628,10 @@ export function createTauriDesktopBridge(
     server: {
       transcribeVoice: (input) => adapter.invoke("desktop_server_transcribe_voice", { input }),
     },
+    pageFrames: {
+      place: (input) => adapter.invoke("desktop_page_frame_place", { input }),
+      close: (input) => adapter.invoke("desktop_page_frame_close", { input }),
+    },
     browser: {
       open: (input) => adapter.invoke("desktop_browser_open", { input }),
       close: (input) => adapter.invoke("desktop_browser_close", { input }),

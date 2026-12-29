@@ -13,6 +13,8 @@
 
 import { useEffect, useState } from "react";
 
+import { isPdfConvertedDocumentPath } from "@saint/shared/localPreviewFiles";
+
 import { useHostId } from "~/hosts/hostScope";
 
 import { basenameOfPath } from "~/file-icons";
@@ -49,6 +51,7 @@ export function PdfFilePreview(props: {
   const hostId = useHostId();
   const hostExplicitUrl = useHostExplicitUrl(hostId);
   void hostExplicitUrl;
+  const converted = isPdfConvertedDocumentPath(props.filePath);
   const previewUrl =
     props.previewUrl ??
     buildLocalImageUrlOrNull({
@@ -56,6 +59,7 @@ export function PdfFilePreview(props: {
       cwd: props.cwd ?? undefined,
       grant: props.previewGrant,
       cacheKey: props.cacheKey,
+      asPdf: converted,
       hostId,
     });
   const fileName = basenameOfPath(props.filePath);

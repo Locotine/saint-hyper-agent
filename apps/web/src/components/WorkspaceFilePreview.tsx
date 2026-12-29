@@ -8,6 +8,7 @@
 import type { ProjectFileChangeEvent, ProjectReadFileResult } from "@saint/contracts";
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import {
+  isPdfConvertedDocumentPath,
   isSupportedLocalImagePath,
   isSupportedLocalPdfPath,
   isSupportedLocalVideoPath,
@@ -62,6 +63,7 @@ import { isRpcCapacityExceededError } from "~/lib/expensiveReadRetry";
 import {
   isLocalPreviewGrantUsable,
   projectLocalPreviewGrantQueryOptions,
+  projectReadFilePartQueryOptions,
   projectReadFileQueryOptions,
   refetchFreshProjectFileQuery,
   projectResolveOutOfRootFileReferenceQueryOptions,
@@ -99,6 +101,7 @@ import { useCodeSelectionAction } from "./chat/useCodeSelectionAction";
 import { LocalImagePreview } from "./LocalImagePreview";
 import { LocalVideoPreview } from "./LocalVideoPreview";
 import { HtmlFilePreview } from "./HtmlFilePreview";
+import { FilePartBar } from "./FilePartBar";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { OfficeFilePreview } from "./office/OfficeFilePreview";
 import { PdfFilePreview } from "./PdfFilePreview";
@@ -153,48 +156,27 @@ class FilePreviewHighlightErrorBoundary extends Component<
   }
 }
 
-// Above this the plain fallback skips per-line spans (and therefore line
-// numbers) to keep the DOM small for huge files.
 const MAX_PLAIN_NUMBERED_LINES = 20_000;
 
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+// The numbers of a whole file are one text. With an element for each line, a long log took
+// WebKit many seconds for each layout, and the app stood still.
+function lineNumbersOf(contents: string): string | null {
+  const count = contents.split("\n").length;
+  return count > MAX_PLAIN_NUMBERED_LINES
+    ? null
+    : Array.from({ length: count }, (_, index) => index + 1).join("\n");
 }
 
-function PlainFileContents(props: { contents: string }) {
-  // Wrap each line in a .line span (mirroring Shiki output) so the CSS
-  // counter gutter applies. Built as an HTML string to avoid per-line React
-  // nodes; the trailing \n stays inside each span so selection math and
-  // clipboard copies keep working.
-  const lines = props.contents.split("\n");
-  const numberedHtml =
-    props.contents.length === 0 || lines.length > MAX_PLAIN_NUMBERED_LINES
-      ? null
-      : `<code>${lines
-          .map((line, index) =>
-            index === lines.length - 1
-              ? `<span class="line">${escapeHtml(line)}</span>`
-              : `<span class="line">${escapeHtml(line)}\n</span>`,
-          )
-          .join("")}</code>`;
-
-  if (numberedHtml !== null) {
-    return (
-      <pre
-        className="editor-file-viewer__plain"
-        aria-readonly="true"
-        dangerouslySetInnerHTML={{ __html: numberedHtml }}
-      />
-    );
-  }
-
+function PlainFileContents(props: { contents: string; numbered?: boolean }) {
+  const numbers =
+    props.numbered === false || props.contents.length === 0 ? null : lineNumbersOf(props.contents);
   return (
     <pre className="editor-file-viewer__plain" aria-readonly="true">
-      {props.contents}
+      {numbers === null ? (
+        props.contents
+      ) : (
+        <code data-line-numbers={numbers}>{props.contents}</code>
+      )}
     </pre>
   );
 }
@@ -260,9 +242,18 @@ function UncachedSyntaxHighlightedFileContents(props: {
 // The highlighted body (and its cache lookup) is skipped across selection and
 // diff-warming re-renders because its inputs (path, contents, themeName) are
 // stable unless the file changes — the React Compiler handles the memoization.
-function FileContentsView(props: { path: string; contents: string; themeName: DiffThemeName }) {
-  const plain = <PlainFileContents contents={props.contents} />;
-  if (props.contents.length === 0 || props.contents.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS) {
+function FileContentsView(props: {
+  path: string;
+  contents: string;
+  themeName: DiffThemeName;
+  numbered: boolean;
+}) {
+  const plain = <PlainFileContents contents={props.contents} numbered={props.numbered} />;
+  if (
+    !props.numbered ||
+    props.contents.length === 0 ||
+    props.contents.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS
+  ) {
     return plain;
   }
 
@@ -332,18 +323,7 @@ function NumberedPlainEditableFileContents(props: EditableFileContentsProps) {
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const saveKeyDown = useCodeEditorSaveKeyDownHandler(props.onSave);
-  const lineCount = props.contents.split("\n").length;
-  const numbers = useMemo(
-    () =>
-      lineCount <= MAX_PLAIN_NUMBERED_LINES
-        ? Array.from({ length: lineCount }, (_, index) => (
-            <span key={index} className="editor-file-editor__gutter-line">
-              {index + 1}
-            </span>
-          ))
-        : null,
-    [lineCount],
-  );
+  const numbers = useMemo(() => lineNumbersOf(props.contents), [props.contents]);
   const syncGutter = useCallback(() => {
     if (editorRef.current && gutterRef.current)
       gutterRef.current.style.transform = `translateY(${-editorRef.current.scrollTop}px)`;
@@ -527,7 +507,9 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const markdownPreviewDefault = props.markdownPreviewDefault ?? false;
   const fileIsImage = filePath !== null && isSupportedLocalImagePath(filePath);
   const fileIsVideo = filePath !== null && isSupportedLocalVideoPath(filePath);
-  const fileIsPdf = filePath !== null && isSupportedLocalPdfPath(filePath);
+  const fileIsPdf =
+    filePath !== null &&
+    (isSupportedLocalPdfPath(filePath) || isPdfConvertedDocumentPath(filePath));
   const officeKind = filePath === null ? null : officePreviewKindOf(filePath);
   const fileIsBinaryPreview = fileIsImage || fileIsVideo || fileIsPdf || officeKind !== null;
   const fileIsLocalAbsolute = filePath !== null && isLocalAbsolutePath(filePath);
@@ -659,7 +641,36 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     setBinaryPreviewErrorKey(relocationRequestKey);
   }, [relocationRequestKey]);
 
-  const fileContents = fileQuery.data?.contents ?? "";
+  // A file that is too large or not text is shown part by part.
+  const partKey = `${hostId}\0${workspaceRoot ?? ""}\0${filePath ?? ""}`;
+  const [selectedPart, setSelectedPart] = useState({ key: partKey, index: 0 });
+  const partIndex = selectedPart.key === partKey ? selectedPart.index : 0;
+  const readAsPartsAfterError =
+    fileReadFailedWithoutContents &&
+    !locatingOutOfRootFile &&
+    !isWorkspaceFileNotFoundError(fileQuery.error);
+  // While another file's text still stands in for this one, its size says nothing.
+  const partsEnabled =
+    liveRevalidationEnabled &&
+    (readAsPartsAfterError || (fileQuery.data?.truncated === true && !fileQuery.isPlaceholderData));
+  const partQuery = useQuery(
+    projectReadFilePartQueryOptions({
+      hostId,
+      cwd: workspaceRoot,
+      relativePath: filePath,
+      previewGrant: localPreviewGrant,
+      part: partIndex,
+      revision: Math.max(fileQuery.dataUpdatedAt, fileQuery.errorUpdatedAt),
+      enabled: partsEnabled,
+    }),
+  );
+  // An older remote server answers with the start of the file and names no part.
+  const partData =
+    readAsPartsAfterError || fileQuery.data?.truncated === true ? partQuery.data : undefined;
+  const filePart = partData?.part;
+  // Line numbers count from the start of the file only in its first part.
+  const linesMatchFile = !filePart || (filePart.index === 0 && !filePart.binary);
+  const fileContents = partData?.contents ?? fileQuery.data?.contents ?? "";
   const showMarkdownPreview = fileIsMarkdown && markdownPreviewEnabled;
   const editor = useWorkspaceFileEditorBuffer({
     cwd: workspaceRoot,
@@ -898,6 +909,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     props.workspaceRoot !== null &&
     resolvedWorkspaceRelativePath !== null &&
     fileQuery.data !== undefined &&
+    linesMatchFile &&
     !fileIsBinaryPreview &&
     !showMarkdownPreview &&
     !showMermaidPreview &&
@@ -923,7 +935,9 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   // line range; it references the selected text verbatim instead, the same
   // snippet shape the diff view uses.
   const readPreviewSelection = (container: HTMLElement): Omit<ChatFileReference, "path"> | null =>
-    showMarkdownPreview ? getSelectionSnippetWithin(container) : getSelectionWithin(container);
+    showMarkdownPreview || !linesMatchFile
+      ? getSelectionSnippetWithin(container)
+      : getSelectionWithin(container);
   const commitPreviewSelection = (selection: Omit<ChatFileReference, "path">) => {
     if (filePath) {
       onReferenceInChat?.({ path: filePath, ...selection });
@@ -943,6 +957,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   // restructures the source and cannot map a row back to a file line).
   const lineCommentingEnabled =
     Boolean(onCommentInChat && filePath) &&
+    linesMatchFile &&
     !showMarkdownPreview &&
     !showMermaidPreview &&
     !editableDocument;
@@ -1160,8 +1175,9 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
 
   const hoveredCommentLine = lineCommenting.hoveredLine;
   const activeCommentLine = lineCommenting.activeLine;
-  const hasFileContents = fileQuery.data !== undefined;
-  const fileReadError = fileQuery.error;
+  const hasFileContents = fileQuery.data !== undefined || partData !== undefined;
+  // Read as parts, the file has no error left to show unless that failed too.
+  const fileReadError = readAsPartsAfterError ? partQuery.error : fileQuery.error;
   const fileReadCapacityError = isRpcCapacityExceededError(fileReadError);
   const showFileReadErrorIndicator =
     hasFileContents && fileReadError !== null && !activeEditBuffer?.error && !deletedOnRefresh;
@@ -1176,10 +1192,8 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
         onMarkdownPreviewChange={handleMarkdownPreviewChange}
         onReferenceInChat={onReferenceInChat}
         onAskWhyInChat={onAskWhyInChat}
-        contentsForCopy={
-          fileIsBinaryPreview || fileQuery.data === undefined ? null : displayedFileContents
-        }
-        truncated={fileQuery.data?.truncated ?? false}
+        contentsForCopy={fileIsBinaryPreview || !hasFileContents ? null : displayedFileContents}
+        truncated={filePart ? filePart.count > 1 : (fileQuery.data?.truncated ?? false)}
         onEditFile={editFile}
         dirty={editBufferDirty}
         saveState={
@@ -1246,6 +1260,13 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
               ? fileReadError.message
               : "Could not refresh file."}
         </div>
+      ) : null}
+      {filePart && !showHtmlPreview ? (
+        <FilePartBar
+          part={filePart}
+          loading={partQuery.isPlaceholderData}
+          onSelect={(index) => setSelectedPart({ key: partKey, index })}
+        />
       ) : null}
       {changeGutterEnabled && workingTreeDiffQuery.data?.truncated === true ? (
         <DiffTruncationWarning className="rounded-none border-x-0 border-t-0">
@@ -1352,6 +1373,8 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
             </div>
           ) : !activeEditBuffer || !editableDocument || showMarkdownPreview ? (
             <div
+              // Each part starts at its top.
+              key={filePart?.index ?? 0}
               ref={contentsRef}
               className={cn(
                 "editor-file-viewer min-h-0 flex-1 overflow-auto",
@@ -1379,6 +1402,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
                   path={filePath}
                   contents={fileContents}
                   themeName={diffThemeName}
+                  numbered={linesMatchFile}
                 />
               )}
               {!showMarkdownPreview && changeRanges.length > 0 ? (

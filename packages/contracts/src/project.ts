@@ -251,6 +251,8 @@ export const ProjectReadFileInput = Schema.Struct({
   maxBytes: Schema.optional(
     PositiveInt.check(Schema.isLessThanOrEqualTo(PROJECT_READ_FILE_MAX_BYTES)),
   ),
+  /** Reads only this part (from 0) of a file of any size and kind, to look at. */
+  part: Schema.optional(NonNegativeInt),
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
@@ -263,6 +265,15 @@ export const ProjectReadFileResult = Schema.Struct({
   lineEnding: Schema.NullOr(ProjectFileLineEnding),
   /** True when the requested path itself is a symbolic link; reads follow it, writes must not edit through it. */
   symlink: Schema.optional(Schema.Boolean),
+  /** Answers `part`: which one this is, of how many. A binary file comes as a hex dump. */
+  part: Schema.optional(
+    Schema.Struct({
+      index: NonNegativeInt,
+      count: PositiveInt,
+      size: NonNegativeInt,
+      binary: Schema.Boolean,
+    }),
+  ),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 

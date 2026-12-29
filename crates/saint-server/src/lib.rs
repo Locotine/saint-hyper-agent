@@ -37,6 +37,7 @@ pub mod idle_exit;
 mod keep_awake;
 mod file_library;
 mod learning;
+mod office_pdf;
 pub mod orchestration_routes;
 pub mod path_env;
 pub mod pr_auto_fix;
@@ -621,7 +622,9 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/attachments/upload",
                 post(http_native::post_attachment_upload)
                     .options(http_native::options_cors_preflight)
-                    .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+                    .layer(axum::extract::DefaultBodyLimit::max(
+                        http_native::MAX_ATTACHMENT_FILE_BYTES,
+                    )),
             )
             .route(
                 "/api/attachments/cancel",

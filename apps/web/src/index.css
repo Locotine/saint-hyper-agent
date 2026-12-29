@@ -1415,8 +1415,7 @@ label:has(> select#reasoning-effort) select {
   user-select: none;
 }
 
-.editor-file-editor__gutter-line {
-  display: block;
+.editor-file-editor__gutter > div {
   white-space: pre;
 }
 
@@ -1425,12 +1424,30 @@ label:has(> select#reasoning-effort) select {
 }
 
 /* Line-number gutter for the read-only file preview. Rendered via CSS counters
-   on the per-line spans (Shiki and the plain fallback both emit .line), so the
+   on Shiki's per-line spans, or as one text beside plain contents, so the
    numbers stay out of text selection, clipboard copies, and the selection
    line-range math used by "Reference lines in chat". */
-.editor-file-viewer__plain code,
 .editor-file-viewer__highlight .shiki code {
   counter-reset: editor-file-line;
+}
+
+.editor-file-viewer__plain code {
+  display: block;
+  position: relative;
+  padding-left: 6.25ch;
+  font-family: inherit;
+}
+
+.editor-file-viewer__plain code::before {
+  content: attr(data-line-numbers);
+  position: absolute;
+  left: 0;
+  width: 4ch;
+  text-align: right;
+  color: color-mix(in srgb, var(--foreground) 30%, transparent);
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* The line itself owns the gutter inset; the number is painted into that inset
@@ -1438,13 +1455,11 @@ label:has(> select#reasoning-effort) select {
    The previous in-flow `position: sticky` inline-block sat at the start of each
    line's inline box, which made the browser snap a single-character drag to the
    whole line. */
-.editor-file-viewer__plain .line,
 .editor-file-viewer__highlight .shiki .line {
   position: relative;
   padding-left: 6.25ch;
 }
 
-.editor-file-viewer__plain .line::before,
 .editor-file-viewer__highlight .shiki .line::before {
   counter-increment: editor-file-line;
   content: counter(editor-file-line);

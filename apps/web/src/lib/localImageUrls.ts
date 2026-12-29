@@ -68,6 +68,8 @@ export interface LocalImageUrlInput {
   readonly src: string;
   readonly cwd: string | undefined;
   readonly download?: boolean;
+  /** Asks for the PDF the server makes of a document the app cannot draw. */
+  readonly asPdf?: boolean;
   // Accept an explicit `undefined` (not just absent) so callers can forward an
   // optional `previewGrant: string | null | undefined` straight through under
   // exactOptionalPropertyTypes. Internally falsy grants are simply omitted below.
@@ -88,6 +90,9 @@ function buildLocalImagePath(input: LocalImageUrlInput): string {
   }
   if (input.cacheKey !== undefined) {
     params.set("v", String(input.cacheKey));
+  }
+  if (input.asPdf) {
+    params.set("as", "pdf");
   }
   if (input.download) {
     params.set("download", "1");

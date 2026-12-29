@@ -603,12 +603,12 @@ it("toggles a checkbox against the file as it is after someone else changed it",
 });
 
 it("keeps oversized and mixed-line-ending files read-only", async () => {
-  const readFile = vi
-    .fn()
-    .mockResolvedValueOnce(
-      loadedFile({ truncated: true, version: null, encoding: null, lineEnding: null }),
-    )
-    .mockResolvedValueOnce(loadedFile({ lineEnding: "mixed" }));
+  // The answers of an older remote server, which knows no parts.
+  const readFile = vi.fn(async (input: { relativePath: string }) =>
+    input.relativePath === FILE_PATH
+      ? loadedFile({ truncated: true, version: null, encoding: null, lineEnding: null })
+      : loadedFile({ lineEnding: "mixed" }),
+  );
   const restoreNativeApi = installNativeApi({
     projects: { readFile },
   } as unknown as NativeApi);
@@ -629,8 +629,10 @@ it("keeps oversized and mixed-line-ending files read-only", async () => {
         <WorkspaceFilePreview workspaceRoot={WORKSPACE_ROOT} filePath="src/mixed.ts" editable />
       </QueryClientProvider>,
     );
-    await vi.waitFor(() => expect(readFile).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(document.body.textContent).toContain("Read-only"));
+    expect(readFile.mock.calls.filter(([input]) => input.relativePath !== FILE_PATH)).toHaveLength(
+      1,
+    );
     expect(document.querySelector("textarea")).toBeNull();
     expect(monaco.editor.getEditors()).toHaveLength(0);
   } finally {
@@ -916,8 +918,11 @@ it("keeps the large-file fallback gutter rows aligned at the bottom of horizonta
     area.dispatchEvent(new Event("scroll"));
 
     await vi.waitFor(() => {
-      const lastNumber = document.querySelector(".editor-file-editor__gutter-line:last-child");
-      if (!lastNumber) throw new Error("editor line-number gutter not found");
+      const gutter = document.querySelector(".editor-file-editor__gutter > div");
+      if (!gutter) throw new Error("editor line-number gutter not found");
+      expect(gutter.textContent?.endsWith(`\n${lines.length}`)).toBe(true);
+      const numbers = gutter.getBoundingClientRect();
+      const lastNumberTop = numbers.bottom - numbers.height / lines.length;
       const metrics = getComputedStyle(area);
       // CSS exposes unrounded line-height; measure native layout to avoid
       // accumulating subpixel rounding across thousands of rows.
@@ -941,7 +946,7 @@ it("keeps the large-file fallback gutter rows aligned at the bottom of horizonta
         Number.parseFloat(metrics.paddingTop) +
         (lines.length - 1) * renderedLineHeight -
         area.scrollTop;
-      expect(Math.abs(lastNumber.getBoundingClientRect().top - lastTextLineTop)).toBeLessThan(1);
+      expect(Math.abs(lastNumberTop - lastTextLineTop)).toBeLessThan(1);
     });
   } finally {
     restoreNativeApi();

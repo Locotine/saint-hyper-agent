@@ -16,7 +16,7 @@ const MAX_ATTACHMENTS: usize = 8;
 /// TypeScript `PROVIDER_SEND_TURN_MAX_IMAGE_BYTES`.
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// TypeScript `PROVIDER_SEND_TURN_MAX_FILE_BYTES`.
-const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = crate::http_native::MAX_ATTACHMENT_FILE_BYTES as u64;
 /// TypeScript `LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL`.
 const OWNER: &str = "local-loopback";
 

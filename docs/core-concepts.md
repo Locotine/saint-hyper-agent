@@ -636,9 +636,15 @@ split layout; closing the last maximized panel returns to the chat. Closing the
 last panel in the ordinary split layout keeps the panel launcher open.
 
 Word (`.docx`), Excel (`.xlsx`, `.xlsm`), PowerPoint (`.pptx`), and PDF files open as pages, sheets,
-and slides, read-only, on this computer and on a connected host. Older `.doc`, `.xls`, and `.ppt`
-files and damaged ones show why they cannot open. Saint asks before it loads a document over
-50 MB, and shows only part of a very large workbook.
+and slides, read-only, on this computer and on a connected host. Saint asks before it loads a
+document over 50 MB, and shows only part of a very large workbook. Older and OpenDocument files
+(`.doc`, `.xls`, `.ppt`, `.odt`, `.ods`, `.odp`, `.rtf`) open as pages too, when LibreOffice is
+installed on the computer that has the file.
+
+Every other file opens at any size. Text over 1 MB is shown in parts, and a binary file as hex; both
+are read-only. An HTML page has no size limit. In the desktop app on Linux and macOS it runs apart
+from Saint, so a heavy page does not freeze the app, but it still takes the memory it needs until
+you close it or open another file.
 
 Editable workspace files autosave after a 400 ms pause in typing. Save or
 Cmd/Ctrl+S saves immediately. The file editor, diff editor, and explorer share

@@ -3,7 +3,7 @@
 //          file name + "PDF" label on the left, centered page navigation, and
 //          zoom controls + the shared "Open in editor" split button on the right.
 // Layer: Web PDF viewer chrome
-// Exports: PdfViewerToolbar
+// Exports: PdfViewerToolbar, PdfPageIndicator
 
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useState } from "react";
@@ -182,7 +182,7 @@ export const PdfViewerToolbar = function PdfViewerToolbar(props: PdfViewerToolba
   );
 };
 
-function PdfPageIndicator({
+export function PdfPageIndicator({
   currentPage,
   numPages,
   onJumpToPage,

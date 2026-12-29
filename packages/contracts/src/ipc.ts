@@ -1061,7 +1061,21 @@ export interface DesktopLanRelayState {
   readonly error: string | null;
 }
 
+export interface DesktopPageFramePlaceInput {
+  id: string;
+  /** An HTML preview address of a Saint server. */
+  url: string;
+  /** Position in the window; null hides the page, which keeps its state. */
+  bounds: BrowserPanelBounds | null;
+  zoom: number;
+}
+
 export interface DesktopBridge {
+  /** Shows HTML previews in web views of their own, so that a heavy page cannot freeze the app. */
+  pageFrames?: {
+    place: (input: DesktopPageFramePlaceInput) => Promise<void>;
+    close: (input: { id: string }) => Promise<void>;
+  };
   safariAccess?: {
     getInfo: () => Promise<DesktopSafariAccessInfo>;
     openSettings: () => Promise<boolean>;

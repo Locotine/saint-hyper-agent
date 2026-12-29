@@ -1,6 +1,7 @@
 // FILE: HtmlFilePreview.tsx
-// Purpose: Renders an HTML file in a sandboxed iframe served by the server's
-//          folder-scoped HTML preview route. The server streams the file, so
+// Purpose: Renders an HTML file served by the server's folder-scoped HTML preview
+//          route: in a sandboxed iframe, or in the desktop app in a web view of its
+//          own, so that a heavy page cannot freeze the app. The server streams the file, so
 //          previews have no size limit, and they work in remote SSH windows
 //          because the host's server reads its own files.
 // Layer: Web chat/editor file-preview component
@@ -15,7 +16,9 @@ import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { apiFor, useHostId } from "~/hosts/hostScope";
 import { readLocalNativeApi } from "~/nativeApi";
 import { resolveHostHttpUrlOrNull } from "~/lib/wsHttpUrl";
+import { isWindowsPlatform } from "~/lib/utils";
 import { useHostExplicitUrl } from "./LocalImagePreview";
+import { NativePageFrame } from "./NativePageFrame";
 import { PanelStateMessage } from "./chat/PanelStateMessage";
 
 // Same capabilities as the response's CSP sandbox; never allow-same-origin, so
@@ -74,6 +77,11 @@ export function HtmlFilePreview(props: {
   // reach the page, whose scripts can read their own URL.
   srcUrl.searchParams.delete("token");
   const src = srcUrl.toString();
+  // Chromium already gives a sandboxed iframe its own process; WebKit does not.
+  const pageFrames = window.desktopBridge?.pageFrames;
+  if (pageFrames && !isWindowsPlatform(navigator.platform)) {
+    return <NativePageFrame src={src} title={grantQuery.data.entryName} pageFrames={pageFrames} />;
+  }
   return (
     <iframe
       key={src}

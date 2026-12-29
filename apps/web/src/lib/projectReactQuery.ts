@@ -11,7 +11,7 @@ import type {
 } from "@saint/contracts";
 import { PROJECT_SEARCH_CONTENT_MIN_QUERY_LENGTH } from "@saint/contracts";
 import { isLocalAbsolutePath } from "@saint/shared/path";
-import { queryOptions, type QueryClient } from "@tanstack/react-query";
+import { keepPreviousData, queryOptions, type QueryClient } from "@tanstack/react-query";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { ensureLocalNativeApi } from "~/nativeApi";
 import { apiFor } from "../hosts/hostApi";
@@ -32,6 +32,8 @@ export const projectQueryKeys = {
   ) => ["projects", "list-directories", cwd, relativePath, includeFiles, includeHidden] as const,
   readFile: (cwd: string | null, relativePath: string | null) =>
     ["projects", "read-file", cwd, relativePath] as const,
+  readFilePart: (cwd: string | null, relativePath: string | null, part: number, revision: number) =>
+    ["projects", "read-file-part", cwd, relativePath, part, revision] as const,
   localPreviewGrant: (path: string | null) => ["projects", "local-preview-grant", path] as const,
   resolveOutOfRootFileReference: (cwd: string | null, relativePath: string | null) =>
     ["projects", "resolve-out-of-root-file-reference", cwd, relativePath] as const,
@@ -406,6 +408,43 @@ export function projectResolveOutOfRootFileReferenceQueryOptions(input: {
       input.relativePath !== null &&
       typeof window !== "undefined",
     staleTime: 30_000,
+  });
+}
+
+/** One part of a file that is too large or not text: to look at, never to save. */
+export function projectReadFilePartQueryOptions(input: {
+  cwd: string | null;
+  relativePath: string | null;
+  previewGrant: string | null;
+  part: number;
+  /** Changes when the file was read again, so that its parts are too. */
+  revision: number;
+  enabled: boolean;
+  hostId: HostId;
+}) {
+  const { cwd, relativePath, previewGrant, part, revision, hostId } = input;
+  return queryOptions<ProjectReadFileResult>({
+    // The grant is left out: it is renewed all the time.
+    queryKey: withHostKey(projectQueryKeys.readFilePart(cwd, relativePath, part, revision), hostId),
+    queryFn: () => {
+      if (!relativePath) throw new Error("Workspace file read is unavailable.");
+      return projectApiFor(hostId).projects.readFile({
+        cwd: cwd ?? ABSOLUTE_LOCAL_READ_CWD,
+        relativePath,
+        ...(previewGrant ? { previewGrant } : {}),
+        part,
+      });
+    },
+    enabled: input.enabled,
+    // The part before stays until the next one is there, but never that of another file.
+    placeholderData: (previous, query) => {
+      const [, , ofCwd, ofPath, , , ofHost = LOCAL_HOST_ID] = query?.queryKey ?? [];
+      return ofCwd === cwd && ofPath === relativePath && ofHost === hostId ? previous : undefined;
+    },
+    staleTime: Infinity,
+    // A part is a megabyte: only a few stay in memory.
+    gcTime: 15_000,
+    ...EXPENSIVE_READ_RETRY_OPTIONS,
   });
 }
 
