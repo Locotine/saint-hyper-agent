@@ -291,10 +291,16 @@ impl Fixture {
         self.payloads("checkpoint.captured").len()
     }
 
+    /// A turn gives the thread back a moment after its last event.
+    fn is_free(&self) -> bool {
+        !self.state.turn_runtime.is_occupied(THREAD)
+    }
+
     pub async fn run(&self, text: &str, extra: Value) {
         let done = self.turns_completed();
         self.send(text, extra).await;
-        self.wait(text, |f| f.turns_completed() > done).await;
+        self.wait(text, |f| f.turns_completed() > done && f.is_free())
+            .await;
     }
 
     async fn interrupt(&self) {
@@ -1544,13 +1550,15 @@ async fn a_message_to_a_cold_conversation_waits_for_an_answer() {
         "message": { "messageId": "m", "role": "user", "text": "x", "attachments": [] } });
     assert!(dispatch_command(f.state.clone(), other).await.is_err());
     answer(review, "continue").await;
-    f.wait("two", |f| f.turns_completed() == 2).await;
+    f.wait("two", |f| f.turns_completed() == 2 && f.is_free())
+        .await;
     assert!(shell(&f)["claudeCacheReview"].is_null());
 
     rest(&f);
     f.send("three", json!({})).await;
     answer(shell(&f)["claudeCacheReview"].clone(), "compact").await;
-    f.wait("three", |f| f.turns_completed() == 4).await;
+    f.wait("three", |f| f.turns_completed() == 4 && f.is_free())
+        .await;
     assert!(shell(&f)["claudeCacheReview"].is_null());
     let sent: Vec<Value> = f.log("prompt").into_iter().map(|(_, text)| text).collect();
     assert_eq!(sent, ["one", "two", "/compact", "three"]);
@@ -1658,6 +1666,7 @@ async fn messages_that_waited_for_a_restart_wait_behind_a_review() {
     assert!(review(&f).is_null());
 
     // Its plan is gone, so this one is refused at the start.
+    f.wait("a free thread", Fixture::is_free).await;
     assert!(f.state.turn_runtime.occupy(THREAD, "busy"));
     f.send("five", json!({ "dispatchMode": "queue" })).await;
     {
