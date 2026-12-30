@@ -2,7 +2,11 @@
 
 ## 2.1.3 — 2026-12-30
 
-**No more lost files when a chat moves or its worktree goes, and every tool that Saint gives to agents was tried and repaired where it failed.**
+**No more lost files when a chat moves or its worktree goes, and every tool that Saint gives to agents was tried and repaired where it failed. Pictures can go into the terminal, on this computer and on connected hosts.**
+
+### Added
+
+- **Pictures in the terminal.** Paste a picture or drop it on a terminal: Saint saves it on the computer that the terminal runs on and types its quoted path at the prompt, without pressing Enter, so agents such as Claude Code can open it there too. PNG, JPEG, GIF, WebP and BMP up to 10 MB; they stay outside your project and are deleted after a week. In the desktop app Ctrl+V does this only when the clipboard holds a picture and otherwise goes to the program as before.
 
 ### Fixed
 
@@ -31,6 +35,7 @@
 ### Not verified
 
 - The six-minute limit was measured with Claude, Codex and OpenCode, not with Antigravity, which has no such setting.
+- Pictures in the terminal were tested with a real terminal in Chromium and with simulated clipboards and hosts, not in the installed app nor against a real remote host. In a web browser on Linux and Windows, drop the picture instead: Ctrl+V stays a key of the terminal there.
 - The fixes were tested on Linux; the installed app, macOS, Windows and several screens were not tried by hand.
 
 ## 2.1.2 — 2026-12-29

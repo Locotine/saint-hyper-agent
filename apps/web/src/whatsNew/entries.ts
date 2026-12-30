@@ -26,6 +26,12 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
     date: "Dec 30",
     features: [
       {
+        id: "terminal-pictures",
+        title: "Pictures in the Terminal",
+        description:
+          "Paste or drop a picture on a terminal, on this computer or a connected host. Saint saves it there and types its path for you.",
+      },
+      {
         id: "no-lost-files",
         title: "No Lost Files",
         description:

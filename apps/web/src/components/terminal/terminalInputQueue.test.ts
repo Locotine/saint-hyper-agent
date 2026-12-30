@@ -42,6 +42,24 @@ describe("createTerminalInputQueue", () => {
     expect(writes.map((write) => write.data)).toEqual(["a", "\u007fá"]);
   });
 
+  it("holds what is typed behind a reserved place until that is known", async () => {
+    const writes: string[] = [];
+    const queue = createTerminalInputQueue({
+      write: async (data) => void writes.push(data),
+      onError: () => undefined,
+    });
+    const fill = queue.reserve("write failed");
+    const leaveEmpty = queue.reserve("write failed");
+    queue.enqueue("j", "write failed");
+    await settle();
+    expect(writes).toEqual([]);
+    leaveEmpty("");
+    fill("\u0016");
+    await settle();
+    await settle();
+    expect(writes.join("")).toBe("\u0016j");
+  });
+
   it("reports a failed write and keeps sending the rest in order", async () => {
     const writes: Array<{ data: string; done: ReturnType<typeof deferred> }> = [];
     const errors: string[] = [];

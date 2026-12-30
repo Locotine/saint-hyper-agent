@@ -73,6 +73,7 @@ pub mod provider_usage;
 pub mod rpc;
 pub mod rpc_ws;
 pub mod runtime_monitor;
+pub mod terminal_images;
 pub mod thread_diagnostics;
 pub(crate) mod sap_bus;
 pub(crate) mod todo_service;
@@ -612,6 +613,14 @@ pub fn build_router(state: AppState) -> Router {
                 post(http_native::post_workspace_upload)
                     .options(http_native::options_cors_preflight)
                     .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+            )
+            .route(
+                "/api/terminal/image",
+                post(http_native::post_terminal_image)
+                    .options(http_native::options_cors_preflight)
+                    .layer(axum::extract::DefaultBodyLimit::max(
+                        http_native::MAX_TERMINAL_IMAGE_BYTES,
+                    )),
             )
             .route(
                 "/api/workspace/download",

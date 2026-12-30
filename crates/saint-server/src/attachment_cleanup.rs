@@ -25,7 +25,11 @@ pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
             let state = state.clone();
-            let _ = tokio::task::spawn_blocking(move || sweep(&state)).await;
+            let work = move || {
+                sweep(&state);
+                crate::terminal_images::sweep(&state.config.terminal_images_dir());
+            };
+            let _ = tokio::task::spawn_blocking(work).await;
             tokio::time::sleep(INTERVAL).await;
         }
     });

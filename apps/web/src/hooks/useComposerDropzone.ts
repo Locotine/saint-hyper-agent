@@ -77,7 +77,7 @@ function isClipboardImageFileUriList(rawUriList: string): boolean {
   return uris.length > 0 && uris.every((uri) => CLIPBOARD_IMAGE_FILE_URI_PATTERN.test(uri));
 }
 
-function isPlainTextEmptyOrSingleLink(plainText: string): boolean {
+export function isPlainTextEmptyOrSingleLink(plainText: string): boolean {
   const trimmed = plainText.trim();
   if (trimmed.length === 0) return true;
   if (parseBareComposerLink(trimmed) !== null) return true;

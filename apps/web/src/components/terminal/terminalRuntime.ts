@@ -72,6 +72,7 @@ import type {
   TerminalRuntimeViewState,
 } from "./terminalRuntimeTypes";
 import { waitForTerminalFontReady } from "./terminalFontSettle";
+import { attachTerminalImageInput } from "./terminalImageInput";
 import { attachTerminalImeGuard } from "./terminalImeGuard";
 import { createTerminalInputQueue } from "./terminalInputQueue";
 import { observeTerminalWriteParsed } from "./terminalPerformance";
@@ -1060,7 +1061,23 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     imeGuard.dispose();
   });
 
+  const imageInput = attachTerminalImageInput({
+    wrapper,
+    terminal,
+    hostId: entry.hostId,
+    threadId: entry.threadId,
+    reserveInput: () => inputQueue.reserve("Terminal write failed"),
+    onError: (message) => {
+      if (!entry.disposed) writeSystemMessage(terminal, message);
+    },
+  });
+  entry.persistentDisposables.push(() => {
+    imageInput.dispose();
+  });
+
   terminal.attachCustomKeyEventHandler((event) => {
+    if (imageInput.handleKey(event)) return false;
+
     // Yield all keys to the active IME composition so custom terminal shortcuts never hijack
     // preedit keys (e.g. fcitx5-lotus Preedit mode on Linux WebKitGTK).
     if (event.isComposing || imeGuard.isComposing()) {
@@ -1207,6 +1224,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
 
   entry.terminalDisposables.push(
     terminal.onData((rawData) => {
+      if (imageInput.takeReplayedKey(rawData)) return;
       const data = imeGuard.filterOnData(rawData);
       if (data === null) return;
       submitTerminalData(data);

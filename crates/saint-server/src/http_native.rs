@@ -501,6 +501,45 @@ pub async fn post_workspace_upload(
     }
 }
 
+pub const MAX_TERMINAL_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Keeps a picture that was pasted or dropped into a terminal, and answers with its path here.
+pub async fn post_terminal_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(denied) = upload_denied(&state, &headers, uri.query(), true) {
+        return denied;
+    }
+    let thread = params.get("threadId").cloned().unwrap_or_default();
+    let denied = crate::client_access::http_access_denied(&state, &params, move |access| {
+        access.may_use_thread(&thread)
+    });
+    if let Some(resp) = denied.await {
+        return with_cors(resp, &headers);
+    }
+    let folder = state.config.terminal_images_dir();
+    let saved =
+        tokio::task::spawn_blocking(move || crate::terminal_images::save(&folder, &body)).await;
+    match saved.map_err(std::io::Error::other).and_then(|saved| saved) {
+        Ok(Some(path)) => {
+            let resp = (StatusCode::CREATED, Json(json!({ "path": path }))).into_response();
+            with_cors(resp, &headers)
+        }
+        Ok(None) => {
+            let message = "Only PNG, JPEG, GIF, WebP and BMP pictures can go into a terminal.";
+            error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, message, &headers)
+        }
+        Err(error) => {
+            let message = format!("The picture could not be saved: {error}");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, &message, &headers)
+        }
+    }
+}
+
 const NOSNIFF: (axum::http::HeaderName, &str) =
     (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff");
 /// Files of a project and of other sites stay inert when they are opened by themselves.
@@ -2347,6 +2386,37 @@ mod upload_tests {
         let state = State(state.clone());
         let resp = post_workspace_upload(state, headers, uri, query, body).await;
         resp.status()
+    }
+
+    #[tokio::test]
+    async fn a_terminal_picture_needs_this_app_and_gets_a_path() {
+        let home = std::env::temp_dir().join(format!("saint-ti-{}", uuid::Uuid::new_v4()));
+        let mut state = AppState::with_db(None, None);
+        Arc::make_mut(&mut state.config).state_dir = home.clone();
+        let state = Arc::new(state);
+        let send = |origin: &'static str, body: &'static [u8]| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, HeaderValue::from_static(origin));
+            let query = Query(HashMap::from([("threadId".to_string(), "t".to_string())]));
+            let uri = axum::http::Uri::from_static("/api/terminal/image");
+            let body = axum::body::Bytes::from_static(body);
+            post_terminal_image(State(state.clone()), headers, uri, query, body)
+        };
+        let png = b"\x89PNG\r\n\x1a\nx";
+        let app = "http://localhost:3773";
+        let refused = send("https://evil.example", png).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let script = send(app, b"rm -rf /").await;
+        assert_eq!(script.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!home.exists());
+        let saved = send(app, png).await;
+        assert_eq!(saved.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(saved.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let path = Path::new(body["path"].as_str().unwrap());
+        assert!(path.is_absolute() && path.starts_with(&home));
+        assert_eq!(std::fs::read(path).unwrap(), png);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]

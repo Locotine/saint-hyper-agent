@@ -272,6 +272,11 @@ impl ServerConfig {
         is_loopback_host(&self.host)
     }
 
+    /// Pictures that were pasted or dropped into a terminal.
+    pub fn terminal_images_dir(&self) -> PathBuf {
+        self.state_dir.join("terminal-images")
+    }
+
     pub fn requires_auth(&self) -> bool {
         self.auth_token.is_some() || self.public_url.is_some() || !self.is_loopback()
     }

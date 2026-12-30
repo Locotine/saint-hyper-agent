@@ -9,6 +9,8 @@
 export interface TerminalInputQueue {
   /** Queues `data`; `fallbackError` labels the failure message if its write fails. */
   readonly enqueue: (data: string, fallbackError: string) => void;
+  /** Keeps the next place in the order for input that is not known yet; call it once with that. */
+  readonly reserve: (fallbackError: string) => (data: string) => void;
   /** Drops queued input that has not been sent yet. */
   readonly dispose: () => void;
 }
@@ -21,6 +23,8 @@ export interface TerminalInputQueueOptions {
 interface PendingChunk {
   data: string;
   readonly fallbackError: string;
+  /** Still to be filled in: nothing behind it is sent and nothing is added to it. */
+  reserved?: boolean;
 }
 
 export function createTerminalInputQueue(options: TerminalInputQueueOptions): TerminalInputQueue {
@@ -29,9 +33,13 @@ export function createTerminalInputQueue(options: TerminalInputQueueOptions): Te
   let disposed = false;
 
   const pump = () => {
-    if (inFlight || disposed) return;
+    if (inFlight || disposed || pending[0]?.reserved) return;
     const next = pending.shift();
     if (!next) return;
+    if (next.data.length === 0) {
+      pump();
+      return;
+    }
     inFlight = true;
     let request: Promise<unknown>;
     try {
@@ -53,12 +61,21 @@ export function createTerminalInputQueue(options: TerminalInputQueueOptions): Te
     enqueue: (data, fallbackError) => {
       if (disposed || data.length === 0) return;
       const last = pending.at(-1);
-      if (last && last.fallbackError === fallbackError) {
+      if (last && !last.reserved && last.fallbackError === fallbackError) {
         last.data += data;
       } else {
         pending.push({ data, fallbackError });
       }
       pump();
+    },
+    reserve: (fallbackError) => {
+      const place: PendingChunk = { data: "", fallbackError, reserved: true };
+      if (!disposed) pending.push(place);
+      return (data) => {
+        place.data = data;
+        place.reserved = false;
+        pump();
+      };
     },
     dispose: () => {
       disposed = true;
