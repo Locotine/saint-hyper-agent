@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.1.3",
+    date: "Dec 30",
+    features: [
+      {
+        id: "no-lost-files",
+        title: "No Lost Files",
+        description:
+          "Moving a chat to Local or deleting its worktree no longer deletes files that Git ignores. Saint stops and names them.",
+      },
+      {
+        id: "long-tools",
+        title: "Long Checks Finish",
+        description:
+          "Claude waits up to six minutes for a test run or another long tool, instead of giving up after one.",
+      },
+      {
+        id: "tools-in-chats",
+        title: "File Tools in Chats",
+        description:
+          "Agents in Chats can use Saint's file, search and debug tools, and Computer's separate browser clicks and types while you watch.",
+      },
+    ],
+  },
+  {
     version: "2.1.2",
     date: "Dec 29",
     features: [

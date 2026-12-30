@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.1.3 — 2026-12-30
+
+**No more lost files when a chat moves or its worktree goes, and every tool that Saint gives to agents was tried and repaired where it failed.**
+
+### Fixed
+
+- Claude no longer drops a Saint or connector tool that takes over a minute, such as a long test run: it gets six minutes with Claude and Codex. Before, the check went on while Claude read "The operation timed out".
+- Agents no longer call tools such as `saint_show_visual` by a name they do not have; Saint's instructions now say which ones go through `saint_tool_call`.
+- Quitting Saint closes the hidden browsers that Computer opened; they kept running.
+- Computer's separate browser can be searched without naming a snapshot format. When a page shows a dialog that cannot be answered, the reply says how to go on.
+- In the in-app browser, `human.scroll(0, 800)` scrolls, a distance it cannot read is refused instead of ignored, and Saint's own messages stay out of the page's log.
+- Agents in **Chats** can use Saint's file, search, language and debug tools: these said that the chat has no workspace folder.
+- Computer's separate browser can click and type while the chat shows its preview. The preview read the page every second, which took away the controls the agent had just found.
+- A skill that an agent or automation calls with `/name` at the start of a message, such as `/options`, now runs; before, only the ones called in the composer did.
+- **Files that were lost.** Handing a chat off to Local, or deleting a worktree on archive, no longer deletes files that Git ignores; Saint stops and names them. "Stash & switch" keeps a file that the other branch tracks. A new worktree of a project in a subfolder gets the untracked files in the right place.
+- A handoff that was cut off, such as by a crash, is put back at the next start, and the chat says so.
+- `saint_patch_symbol` replaces exactly the symbol you named, and refuses a name that the file has more than once. Changing one line keeps the line endings of the others.
+- Messages that waited behind Claude's cache review go on after a restart, and "Implement plan" keeps its plan.
+- Claude's background agents keep their write tools and connectors until the last one ends.
+- A Codex that dies in the middle of its answer fails the turn; it was recorded as completed.
+- Computer on Linux: typing stops when the keyboard goes to another field or window, and is refused when the app does not say which field has it. Terminals are refused.
+- Computer under Wayland: the stop key is given back after the turn, places are refused with several screens because the picture may show another one, and the desktop's question in one chat no longer blocks Computer in the others.
+- Editing a queued message puts it in front of what you are writing, which was lost before.
+- A chat of a connected host stays live after "Open path in terminal".
+- Files over 250,000 characters have the "+" for a comment on a line.
+- The data of a deleted chat goes after a week, even when a message to its provider was never confirmed.
+- Sockets that a crashed Saint left behind are deleted, and a worktree whose project is gone is reported once instead of again and again.
+
+### Not verified
+
+- The six-minute limit was measured with Claude, Codex and OpenCode, not with Antigravity, which has no such setting.
+- The fixes were tested on Linux; the installed app, macOS, Windows and several screens were not tried by hand.
+
 ## 2.1.2 — 2026-12-29
 
 **Explorer opens files of any size and kind, and six ways to work come with Saint: call them with `/` in any chat. Agents finish in fewer rounds.**
