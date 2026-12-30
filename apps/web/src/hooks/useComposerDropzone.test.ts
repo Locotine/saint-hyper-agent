@@ -9,10 +9,12 @@ import { CHAT_FILE_REFERENCE_DRAG_TYPE } from "~/lib/chatReferences";
 import {
   collectComposerClipboardFiles,
   hasExplicitClipboardImageSignal,
+  shouldProbeDesktopClipboardImage,
+} from "~/lib/clipboardImages";
+import {
   isComposerDropzoneInternalDragTransition,
   shouldBlockDisabledComposerDropzoneTransfer,
   shouldPreventDefaultForUnhandledFileDrop,
-  shouldProbeDesktopClipboardImage,
   shouldHandleComposerDropzoneFiles,
   splitComposerDropzoneFiles,
 } from "./useComposerDropzone";

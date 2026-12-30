@@ -66,7 +66,7 @@ import {
   splitPromptIntoComposerSegments,
 } from "~/composer-editor-mentions";
 import { parseBareComposerLink, splitTrailingComposerLink } from "~/lib/linkChips";
-import { hasExplicitClipboardImageSignal } from "~/hooks/useComposerDropzone";
+import { hasExplicitClipboardImageSignal } from "~/lib/clipboardImages";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
 import type { ProviderMentionReference } from "@saint/contracts";

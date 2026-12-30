@@ -12,7 +12,7 @@ import {
   collectComposerClipboardFiles,
   isPlainTextEmptyOrSingleLink,
   shouldProbeDesktopClipboardImage,
-} from "~/hooks/useComposerDropzone";
+} from "~/lib/clipboardImages";
 import { readDesktopClipboardImageFile } from "~/lib/desktopClipboard";
 import { resolveHostHttpUrl } from "~/lib/wsHttpUrl";
 
