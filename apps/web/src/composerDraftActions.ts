@@ -2306,4 +2306,17 @@ export const createComposerDraftStoreState =
       flushPersistStorage();
       return true;
     },
+    prependComposerContent: (threadId, content) => {
+      const current = get().draftsByThreadId[threadId] ?? createEmptyThreadDraft();
+      // While prompt history is open the user's own text is the saved draft, not `prompt`.
+      const own = current.promptHistorySavedDraft ?? current;
+      const merged = mergeComposerContent(threadId, content, own);
+      set((state) => ({
+        draftsByThreadId: {
+          ...state.draftsByThreadId,
+          [threadId]: { ...current, ...merged, promptHistorySavedDraft: null },
+        },
+      }));
+      return merged;
+    },
   });

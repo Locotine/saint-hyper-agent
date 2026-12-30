@@ -25,7 +25,7 @@ import { useThreadHandoff } from "~/hooks/useThreadHandoff";
 import { apiFor, hostHandle } from "~/hosts/hostScope";
 import { hostStores } from "~/hosts/hostStores";
 import { updateHostThreadMeta } from "~/hosts/hostThreadCreate";
-import { followHostThread } from "~/hosts/hostThreadDetail";
+import { followHostThread, isRemoteHostThreadFollowed } from "~/hosts/hostThreadDetail";
 import { deleteActiveThreadFromClient } from "~/lib/activeThreadDelete";
 import { releaseOrphanedWorktreeAfterArchive } from "~/lib/archiveThreadWorktreeCleanup";
 import { getActiveComposerSendThreadIds } from "~/lib/composerSendOwnership";
@@ -118,7 +118,13 @@ async function loadThreadDetail(hostId: HostId, summary: SidebarThreadSummary) {
   const loaded = () => (read()?.messages.length ?? 0) > 0;
   const api = apiFor(hostId);
   if (loaded() || summary.latestTurn === null || !api) return { thread: read(), stop: () => {} };
-  const stop = followHostThread({ api: api.orchestration, store, threadId: summary.id });
+  const stop = followHostThread({
+    api: api.orchestration,
+    store,
+    threadId: summary.id,
+    // "Open path in terminal" opens the thread while the menu still follows it.
+    streamIsShared: () => isRemoteHostThreadFollowed(hostId, summary.id),
+  });
   await new Promise<void>((resolve) => {
     const timer = window.setTimeout(done, 1_500);
     const unsubscribe = store.subscribe(() => {

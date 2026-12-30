@@ -4,11 +4,13 @@
 //! Uncommitted work travels in a stash, never as copied files: a change that does not fit is
 //! reported and everything goes back to where it was, so neither side is overwritten.
 use saint_git::GitError;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::{managed_worktrees, rpc::projects_and_git::default_worktree_path};
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(in crate::rpc) struct Request {
     pub cwd: String,
     pub to_local: bool,
@@ -20,6 +22,34 @@ pub(in crate::rpc) struct Request {
     pub preferred_local_branch: Option<String>,
     pub preferred_base: Option<String>,
     pub preferred_name: Option<String>,
+}
+
+/// What a handoff is about to do, written down before its first step. The next server can then
+/// make good a handoff that this one did not live to finish.
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::rpc) struct Journal {
+    request: Request,
+    /// Where Local was.
+    local_branch: Option<String>,
+    local_head: Option<String>,
+    /// The worktree that is left or entered, and where it was.
+    path: String,
+    branch: Option<String>,
+    head: Option<String>,
+    /// What Local shows after a handoff to it.
+    target: Option<String>,
+    /// The worktree was there before a handoff into it.
+    existed: bool,
+    /// Git had finished making the worktree.
+    made: bool,
+    local_stash: String,
+    thread_stash: String,
+}
+
+type Note<'a> = &'a dyn Fn(&Journal) -> Result<(), String>;
+
+fn stash_name(label: &str) -> String {
+    format!("saint {label} {}", uuid::Uuid::new_v4())
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -39,16 +69,15 @@ fn branch(cwd: &Path) -> Result<Option<String>, String> {
     saint_git::git_current_branch(cwd).map_err(|error| error.to_string())
 }
 
-/// Puts the uncommitted work of `cwd` away. `None` when there is none.
-fn stash(cwd: &Path, label: &str) -> Result<Option<String>, String> {
+/// Puts the uncommitted work of `cwd` away as `name`. `None` when there is none.
+fn stash(cwd: &Path, name: &str) -> Result<Option<String>, String> {
     let status = saint_git::git_status(cwd).map_err(|error| error.to_string())?;
     if status.entries.is_empty() {
         return Ok(None);
     }
     let latest = || git(cwd, &["rev-parse", "--verify", "--quiet", "refs/stash"]).ok();
     let before = latest();
-    let label = format!("saint {label} {}", uuid::Uuid::new_v4());
-    git(cwd, &["stash", "push", "--include-untracked", "-m", &label])?;
+    git(cwd, &["stash", "push", "--include-untracked", "-m", name])?;
     match latest() {
         after if after == before => {
             Err("Git did not create a stash entry while preparing the thread handoff.".into())
@@ -181,16 +210,20 @@ impl Left<'_> {
 }
 
 /// Moves the thread. Runs git, so call it on a blocking thread.
-pub(in crate::rpc) fn run(request: &Request, worktrees_dir: &Path) -> Result<Value, String> {
+pub(in crate::rpc) fn run(
+    request: &Request,
+    worktrees_dir: &Path,
+    note: Note,
+) -> Result<Value, String> {
     let done = if request.to_local {
-        to_local(request)
+        to_local(request, note)
     } else {
-        to_worktree(request, worktrees_dir)
+        to_worktree(request, worktrees_dir, note)
     };
     done.map_err(|detail| format!("Git manager failed in handoffThread: {detail}"))
 }
 
-fn to_local(request: &Request) -> Result<Value, String> {
+fn to_local(request: &Request, note: Note) -> Result<Value, String> {
     let cwd = Path::new(&request.cwd);
     let path = request.worktree_path.as_deref().ok_or(
         "Cannot hand off to Local because this thread does not have a materialized worktree.",
@@ -235,12 +268,35 @@ fn to_local(request: &Request) -> Result<Value, String> {
         head: head(cwd),
     };
 
-    let kept = stash(cwd, "preserve local handoff")?;
+    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let ignored = managed_worktrees::ignored_files_only_here(worktree, Path::new(&top))?;
+    if !ignored.is_empty() {
+        return Err(format!(
+            "The worktree has files that Git ignores and Local does not have the same, and they would be deleted with it: {}. Copy or delete them first. Nothing was moved.",
+            ignored.join(", ")
+        ));
+    }
+    let journal = Journal {
+        request: request.clone(),
+        local_branch: local.branch.clone(),
+        local_head: local.head.clone(),
+        path: path.to_string(),
+        branch: on.clone(),
+        head: commit.clone(),
+        target: target.clone(),
+        existed: true,
+        made: true,
+        local_stash: stash_name("preserve local handoff"),
+        thread_stash: stash_name("handoff to local"),
+    };
+    note(&journal)?;
+
+    let kept = stash(cwd, &journal.local_stash)?;
     let give_back = |error: String| match unstash(cwd, kept.as_deref()) {
         Ok(()) => error,
         Err(problem) => format!("{error} Your local changes remain in the Git stash: {problem}"),
     };
-    let moved = stash(worktree, "handoff to local").map_err(give_back)?;
+    let moved = stash(worktree, &journal.thread_stash).map_err(give_back)?;
     let left = Left {
         path,
         branch: on,
@@ -296,16 +352,49 @@ fn to_local(request: &Request) -> Result<Value, String> {
         }
         (None, false, false) => format!("Moved the thread back to the {place}."),
     };
+    let transferred = moved.is_some() || kept.is_some();
+    Ok(now_local(
+        &journal,
+        transferred,
+        conflict.is_some(),
+        &message,
+    ))
+}
+
+fn now_local(journal: &Journal, transferred: bool, conflict: bool, message: &str) -> Value {
+    let Journal {
+        request,
+        target,
+        head,
+        path,
+        ..
+    } = journal;
     let associated_branch = request.associated_branch.as_ref().or(target.as_ref());
-    Ok(json!({
+    json!({
         "targetMode": "local",
         "branch": target,
         "worktreePath": null,
-        "associatedWorktreePath": request.associated_path.as_deref().unwrap_or(path),
+        "associatedWorktreePath": request.associated_path.as_ref().unwrap_or(path),
         "associatedWorktreeBranch": associated_branch,
-        "associatedWorktreeRef": request.associated_ref.as_ref().or(commit.as_ref()).or(associated_branch),
-        "changesTransferred": moved.is_some() || kept.is_some(),
-        "conflictsDetected": conflict.is_some(),
+        "associatedWorktreeRef": request.associated_ref.as_ref().or(head.as_ref()).or(associated_branch),
+        "changesTransferred": transferred,
+        "conflictsDetected": conflict,
+        "message": message,
+    })
+}
+
+fn now_in_worktree(path: &str, transferred: bool, message: &str) -> Result<Value, String> {
+    let folder = Path::new(path);
+    let on = branch(folder)?;
+    Ok(json!({
+        "targetMode": "worktree",
+        "branch": on,
+        "worktreePath": path,
+        "associatedWorktreePath": path,
+        "associatedWorktreeBranch": on,
+        "associatedWorktreeRef": head(folder),
+        "changesTransferred": transferred,
+        "conflictsDetected": false,
         "message": message,
     }))
 }
@@ -318,12 +407,23 @@ fn free_branch(cwd: &Path, taken: &str) -> Option<String> {
     (default < free.len()).then(|| free.swap_remove(default).name)
 }
 
-/// Makes the worktree and returns its path and whether it is new.
-fn worktree(
-    request: &Request,
-    worktrees_dir: &Path,
-    base: Option<&str>,
-) -> Result<(String, bool), String> {
+/// The folder the thread moves into, and whether a worktree is there already.
+fn place(request: &Request, worktrees_dir: &Path) -> (String, bool) {
+    let named = |name: &str| default_worktree_path(worktrees_dir, Path::new(&request.cwd), name);
+    if let Some(name) = request.preferred_name.as_deref() {
+        return (named(name), false);
+    }
+    match &request.associated_path {
+        Some(path) => (path.clone(), Path::new(path).is_dir()),
+        None => (
+            named(request.associated_branch.as_deref().unwrap_or("thread")),
+            false,
+        ),
+    }
+}
+
+/// Makes the worktree at `path`.
+fn worktree(request: &Request, path: &str, base: Option<&str>) -> Result<(), String> {
     let cwd = Path::new(&request.cwd);
     let failed = |error: GitError| error.to_string();
     let folder = |path: &str| -> Result<(), String> {
@@ -335,20 +435,12 @@ fn worktree(
     };
     if let Some(name) = request.preferred_name.as_deref() {
         let base = base.ok_or("Select a base branch before creating a new worktree.")?;
-        let path = default_worktree_path(worktrees_dir, cwd, name);
-        folder(&path)?;
-        saint_git::git_create_worktree(cwd, &path, name, true, Some(base)).map_err(failed)?;
-        return Ok((path, true));
-    }
-    let associated = request.associated_path.clone();
-    if let Some(path) = associated.as_ref().filter(|path| Path::new(path).is_dir()) {
-        return Ok((path.clone(), false));
+        folder(path)?;
+        saint_git::git_create_worktree(cwd, path, name, true, Some(base)).map_err(failed)?;
+        return Ok(());
     }
     let wanted = request.associated_branch.as_deref();
-    let path = associated.unwrap_or_else(|| {
-        default_worktree_path(worktrees_dir, cwd, wanted.unwrap_or("thread"))
-    });
-    folder(&path)?;
+    folder(path)?;
     // A worktree whose folder was deleted by hand still holds its branch.
     git(cwd, &["worktree", "prune"])?;
     let exists = |name: &str| {
@@ -357,27 +449,25 @@ fn worktree(
     };
     let made = match (wanted, base) {
         (Some(branch), _) if exists(branch) => {
-            saint_git::git_create_worktree(cwd, &path, branch, false, None)
+            saint_git::git_create_worktree(cwd, path, branch, false, None)
         }
         (Some(branch), Some(base)) => {
             let start = request.associated_ref.as_deref().filter(|commit| {
                 git(cwd, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
             });
-            saint_git::git_create_worktree(cwd, &path, branch, true, Some(start.unwrap_or(base)))
+            saint_git::git_create_worktree(cwd, path, branch, true, Some(start.unwrap_or(base)))
         }
         (branch, base) => {
             let start = request.associated_ref.as_deref().or(branch).or(base);
-            let start = start.ok_or(
-                "Select a base branch before handing off this thread to a worktree.",
-            )?;
-            saint_git::git_create_detached_worktree(cwd, &path, start, None, None)
+            let start = start
+                .ok_or("Select a base branch before handing off this thread to a worktree.")?;
+            saint_git::git_create_detached_worktree(cwd, path, start, None, None)
         }
     };
-    made.map_err(failed)?;
-    Ok((path, true))
+    made.map(drop).map_err(failed)
 }
 
-fn to_worktree(request: &Request, worktrees_dir: &Path) -> Result<Value, String> {
+fn to_worktree(request: &Request, worktrees_dir: &Path, note: Note) -> Result<Value, String> {
     let cwd = Path::new(&request.cwd);
     let associated = request.associated_path.is_some()
         || request.associated_branch.is_some()
@@ -396,7 +486,22 @@ fn to_worktree(request: &Request, worktrees_dir: &Path) -> Result<Value, String>
         .or_else(|| local.branch.clone())
         .or_else(|| request.current_branch.clone());
 
-    let moved = stash(cwd, "handoff to worktree")?;
+    let (path, existed) = place(request, worktrees_dir);
+    let mut journal = Journal {
+        request: request.clone(),
+        local_branch: local.branch.clone(),
+        local_head: local.head.clone(),
+        path: path.clone(),
+        branch: None,
+        head: None,
+        target: None,
+        existed,
+        made: existed,
+        local_stash: String::new(),
+        thread_stash: stash_name("handoff to worktree"),
+    };
+    note(&journal)?;
+    let moved = stash(cwd, &journal.thread_stash)?;
     let undo = |error: &str| {
         let mut recovery = Recovery::default();
         local.restore(moved.as_deref(), &mut recovery);
@@ -415,13 +520,18 @@ fn to_worktree(request: &Request, worktrees_dir: &Path) -> Result<Value, String>
         };
         stepped.map_err(|error| undo(&error))?;
     }
-    let (path, new) =
-        worktree(request, worktrees_dir, base.as_deref()).map_err(|error| undo(&error))?;
+    if !existed {
+        worktree(request, &path, base.as_deref()).map_err(|error| undo(&error))?;
+        journal.made = true;
+        if let Err(error) = note(&journal) {
+            tracing::warn!(%error, "Could not record the worktree of a handoff");
+        }
+    }
     let folder = Path::new(&path);
     if let Err(error) = unstash(folder, moved.as_deref()) {
         let mut recovery = Recovery::default();
         // A worktree that was there before keeps what it holds.
-        if new {
+        if !existed {
             let removed = managed_worktrees::remove_worktree(cwd, &path, true, false);
             recovery.say(
                 removed.is_ok(),
@@ -433,7 +543,6 @@ fn to_worktree(request: &Request, worktrees_dir: &Path) -> Result<Value, String>
         return Err(recovery.after(&error));
     }
 
-    let on = branch(folder)?;
     let summary = match (&shown, taken) {
         (Some(free), Some(_)) => {
             format!("The thread moved into its worktree and Local returned to '{free}'.")
@@ -448,17 +557,133 @@ fn to_worktree(request: &Request, worktrees_dir: &Path) -> Result<Value, String>
     } else {
         summary
     };
-    Ok(json!({
-        "targetMode": "worktree",
-        "branch": on,
-        "worktreePath": path,
-        "associatedWorktreePath": path,
-        "associatedWorktreeBranch": on,
-        "associatedWorktreeRef": head(folder),
-        "changesTransferred": moved.is_some(),
-        "conflictsDetected": false,
-        "message": message,
-    }))
+    now_in_worktree(&path, moved.is_some(), &message)
+}
+
+/// How a handoff that a server did not live to finish was made good.
+pub(in crate::rpc) enum Recovered {
+    /// It had not begun.
+    Untouched,
+    /// It is complete now, with this result.
+    Moved(Value),
+    /// The thread stays where it was; the text says where its work is.
+    Back(String),
+}
+
+fn stash_named(cwd: &Path, name: &str) -> Option<String> {
+    let entries = git(cwd, &["stash", "list", "--format=%H %gs"]).ok()?;
+    let mut entries = entries.lines().filter(|_| !name.is_empty());
+    let entry = entries.find(|entry| entry.ends_with(name))?;
+    entry.split_once(' ').map(|(commit, _)| commit.to_string())
+}
+
+/// Finishes the handoff of `journal` or takes it back. Files that changed since are left alone:
+/// what then does not fit stays in the Git stash, and the text says so.
+pub(in crate::rpc) fn recover(journal: &Journal) -> Recovered {
+    const CLOSED: &str = "Saint closed while this thread was moving.";
+    let cwd = Path::new(&journal.request.cwd);
+    let path = Path::new(&journal.path);
+    let local = Local {
+        cwd,
+        branch: journal.local_branch.clone(),
+        head: journal.local_head.clone(),
+    };
+    let moved = stash_named(cwd, &journal.thread_stash);
+    let kept = stash_named(cwd, &journal.local_stash);
+    let is_clean = saint_git::git_status(cwd).is_ok_and(|status| status.entries.is_empty());
+    let there = path.join(".git").exists() && head(path).is_some();
+    let mut recovery = Recovery::default();
+    let in_stash = |name: &str| {
+        format!("{CLOSED} Its uncommitted changes are in the Git stash as \"{name}\". Run `git stash list` in the project to recover them.")
+    };
+
+    if !journal.request.to_local {
+        if there {
+            if !journal.made {
+                // Git may have been stopped while it filled the folder, which holds nothing else.
+                let _ = git(path, &["reset", "--hard"]);
+            }
+            if moved.is_none() && journal.existed && !is_clean {
+                return Recovered::Untouched;
+            }
+            if unstash(path, moved.as_deref()).is_err() {
+                return Recovered::Back(in_stash(&journal.thread_stash));
+            }
+            return match now_in_worktree(&journal.path, moved.is_some(), CLOSED) {
+                Ok(result) => Recovered::Moved(result),
+                Err(error) => Recovered::Back(format!("{CLOSED} {error}")),
+            };
+        }
+        let on = branch(cwd).ok().flatten();
+        if moved.is_none() && (on == local.branch || !is_clean) {
+            return Recovered::Untouched;
+        }
+        if !is_clean {
+            return Recovered::Back(in_stash(&journal.thread_stash));
+        }
+        let _ = git(cwd, &["worktree", "prune"]);
+        local.restore(moved.as_deref(), &mut recovery);
+        return Recovered::Back(recovery.after(CLOSED));
+    }
+
+    if there {
+        if moved.is_none() && kept.is_none() {
+            return Recovered::Untouched;
+        }
+        if moved.is_some() {
+            // Brings back what a removal had deleted already, and overwrites nothing.
+            let _ = git(path, &["checkout-index", "--all", "--quiet"]);
+        }
+        for (place, stash, done, not) in [
+            (
+                path,
+                &moved,
+                "The thread changes were restored to its worktree.",
+                "The thread changes remain in the Git stash.",
+            ),
+            (
+                cwd,
+                &kept,
+                "Previous local changes were restored.",
+                "Previous local changes remain in the Git stash. Run `git stash list` in Local to recover them.",
+            ),
+        ] {
+            if stash.is_some() {
+                let back = recovery.note(unstash(place, stash.as_deref()), "");
+                recovery.say(back, done, not);
+            }
+        }
+        return Recovered::Back(recovery.after(CLOSED));
+    }
+    let on = branch(cwd).ok().flatten();
+    let at_target = match &journal.target {
+        Some(target) => on.as_ref() == Some(target),
+        None => on.is_none() && head(cwd) == journal.head,
+    };
+    if moved.is_none() && at_target {
+        // The thread's work had arrived; only the user's own is still to come back.
+        let conflict = unstash(cwd, kept.as_deref()).is_err();
+        return Recovered::Moved(now_local(journal, true, conflict, CLOSED));
+    }
+    if !is_clean {
+        let names = [
+            (&moved, &journal.thread_stash),
+            (&kept, &journal.local_stash),
+        ];
+        let names = names.iter().filter(|(stash, _)| stash.is_some());
+        let names: Vec<&str> = names.map(|(_, name)| name.as_str()).collect();
+        return Recovered::Back(in_stash(&names.join("\" and \"")));
+    }
+    let _ = git(cwd, &["worktree", "prune"]);
+    let left = Left {
+        path: &journal.path,
+        branch: journal.branch.clone(),
+        head: journal.head.clone(),
+        stash: moved,
+    };
+    local.restore(kept.as_deref(), &mut recovery);
+    left.restore(cwd, &mut recovery);
+    Recovered::Back(recovery.after(CLOSED))
 }
 
 #[cfg(test)]
@@ -525,7 +750,25 @@ mod tests {
         }
 
         fn run(&self, request: &Request) -> Result<Value, String> {
-            run(request, &self.root.0.join("worktrees"))
+            run(request, &self.root.0.join("worktrees"), &|_| Ok(()))
+        }
+
+        /// Runs the handoff and returns what it wrote down first and last.
+        fn journal(&self, request: &Request) -> (Journal, Journal, Value) {
+            let notes = std::cell::RefCell::new(Vec::new());
+            let done = run(request, &self.root.0.join("worktrees"), &|journal| {
+                let text = serde_json::to_string(journal).unwrap();
+                notes
+                    .borrow_mut()
+                    .push(serde_json::from_str::<Journal>(&text).unwrap());
+                Ok(())
+            });
+            let notes = notes.into_inner();
+            (
+                notes[0].clone(),
+                notes.last().unwrap().clone(),
+                done.unwrap(),
+            )
         }
 
         /// A thread in a new worktree on `saint/work`, and the request that takes it back.
@@ -652,6 +895,149 @@ mod tests {
         assert_eq!(repo.read(&worktree, "c.txt"), "thread\n");
         assert_eq!(repo.read(&repo.cwd(), "mine.txt"), "mine\n");
         assert_eq!(repo.stashes(), "");
+    }
+
+    #[test]
+    fn ignored_files_are_never_deleted_with_the_worktree() {
+        let repo = Repo::new();
+        repo.write(
+            &repo.cwd(),
+            ".gitignore",
+            ".env\n*.db\nnode_modules/\ndata/\n",
+        );
+        repo.commit(&repo.cwd(), "ignore");
+        let (worktree, back) = repo.in_worktree();
+        for folder in ["node_modules", "data"] {
+            std::fs::create_dir(worktree.join(folder)).unwrap();
+            repo.write(&worktree.join(folder), "file", "text");
+        }
+        repo.write(&worktree, "rows.db", "rows");
+        for dir in [&worktree, &repo.cwd()] {
+            repo.write(dir, ".env", "KEY=1\n");
+        }
+        repo.write(&worktree, "c.txt", "draft\n");
+        let error = repo.run(&back).unwrap_err();
+        assert!(
+            error.contains("data/, rows.db.") && !error.contains(".env"),
+            "{error}"
+        );
+        assert_eq!(repo.read(&worktree, "rows.db"), "rows");
+        assert_eq!(repo.read(&worktree, "c.txt"), "draft\n");
+        std::fs::remove_file(worktree.join("rows.db")).unwrap();
+        std::fs::remove_dir_all(worktree.join("data")).unwrap();
+        repo.run(&back).unwrap();
+        assert_eq!(repo.read(&repo.cwd(), "c.txt"), "draft\n");
+    }
+
+    /// Repeats the steps of `to_local` one by one and lets the server die after each.
+    #[test]
+    fn a_handoff_to_local_that_was_cut_off_is_made_good() {
+        for steps in 0..=5 {
+            let repo = Repo::new();
+            let (worktree, back) = repo.in_worktree();
+            let cwd = repo.cwd();
+            // What a whole handoff writes down, taken from one that finds nothing to move.
+            let (journal, ..) = repo.journal(&back);
+            git(&cwd, &["checkout", "-q", "main"]).unwrap();
+            git(
+                &cwd,
+                &["worktree", "add", "-q", &journal.path, "saint/work"],
+            )
+            .unwrap();
+            repo.write(&worktree, "c.txt", "thread\n");
+            repo.write(&cwd, "mine.txt", "mine\n");
+            let step = |number: usize, run: &dyn Fn()| {
+                if number <= steps {
+                    run();
+                }
+            };
+            step(1, &|| drop(stash(&cwd, &journal.local_stash).unwrap()));
+            step(2, &|| {
+                drop(stash(&worktree, &journal.thread_stash).unwrap())
+            });
+            step(3, &|| {
+                managed_worktrees::remove_worktree(&cwd, &journal.path, false, false).unwrap()
+            });
+            step(4, &|| {
+                drop(git(&cwd, &["checkout", "-q", "saint/work"]).unwrap())
+            });
+            step(5, &|| {
+                let stash = stash_named(&cwd, &journal.thread_stash);
+                unstash(&cwd, stash.as_deref()).unwrap();
+            });
+            let recovered = recover(&journal);
+            let moved = match recovered {
+                Recovered::Moved(result) => {
+                    assert_eq!(result["branch"], "saint/work");
+                    true
+                }
+                Recovered::Back(_) => false,
+                Recovered::Untouched => {
+                    assert_eq!(steps, 0);
+                    false
+                }
+            };
+            assert_eq!(moved, steps == 5, "{steps}");
+            let work = if moved { &cwd } else { &worktree };
+            assert_eq!(repo.read(work, "c.txt"), "thread\n", "{steps}");
+            assert_eq!(repo.read(&cwd, "mine.txt"), "mine\n", "{steps}");
+            let on = branch(&cwd).unwrap();
+            assert_eq!(
+                on.as_deref(),
+                Some(if moved { "saint/work" } else { "main" })
+            );
+            assert_eq!(repo.stashes(), "", "{steps}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_into_a_worktree_that_was_cut_off_is_made_good() {
+        for steps in 0..=3 {
+            let repo = Repo::new();
+            let cwd = repo.cwd();
+            let mut request = repo.request(false);
+            request.preferred_name = Some("saint/work".into());
+            let (first, last, _) = repo.journal(&request);
+            git(&cwd, &["worktree", "remove", &first.path]).unwrap();
+            git(&cwd, &["branch", "-qD", "saint/work"]).unwrap();
+            repo.write(&cwd, "draft.txt", "draft\n");
+            if steps >= 1 {
+                stash(&cwd, &first.thread_stash).unwrap();
+            }
+            if steps >= 2 {
+                worktree(&request, &first.path, Some("main")).unwrap();
+            }
+            if steps >= 3 {
+                let stash = stash_named(&cwd, &first.thread_stash);
+                unstash(Path::new(&first.path), stash.as_deref()).unwrap();
+            }
+            let moved = match recover(if steps >= 3 { &last } else { &first }) {
+                Recovered::Moved(result) => result["branch"] == "saint/work",
+                _ => false,
+            };
+            assert_eq!(moved, steps >= 2, "{steps}");
+            let work = if moved { Path::new(&first.path) } else { &cwd };
+            assert_eq!(repo.read(work, "draft.txt"), "draft\n", "{steps}");
+            assert_eq!(repo.stashes(), "", "{steps}");
+        }
+    }
+
+    /// Edits made after the server died are the user's: the stash waits instead.
+    #[test]
+    fn recovery_leaves_newer_edits_alone_and_says_where_the_work_is() {
+        let repo = Repo::new();
+        let (worktree, back) = repo.in_worktree();
+        let (journal, ..) = repo.journal(&back);
+        let cwd = repo.cwd();
+        repo.write(&cwd, "c.txt", "thread\n");
+        stash(&cwd, &journal.thread_stash).unwrap();
+        repo.write(&cwd, "a.txt", "newer\n");
+        let Recovered::Back(text) = recover(&journal) else {
+            panic!("the work did not arrive")
+        };
+        assert!(text.contains(&journal.thread_stash), "{text}");
+        assert_eq!(repo.read(&cwd, "a.txt"), "newer\n");
+        assert!(repo.stashes().contains(&journal.thread_stash) && !worktree.exists());
     }
 
     #[test]

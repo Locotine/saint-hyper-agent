@@ -330,7 +330,7 @@ fn cleanup_all_managed_resources(state: &DesktopSharedState) {
     state.fast_tools_host.stop_sync();
     state.lan_relay.stop_sync();
     state.remote_ssh.kill_all_tunnels();
-    state.cua_host.kill_sync();
+    state.cua_host.stop_sync();
     state.browser.stop_rpc_pipe_server();
 }
 

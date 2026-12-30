@@ -34,6 +34,8 @@
   for (const level of ["debug", "info", "log", "warn", "error"]) {
     const original = console[level];
     console[level] = function (...parts) {
+      // A page's own rules can make the app's bridge change its way; the page did not say this.
+      if (typeof parts[0] === "string" && parts[0].startsWith("IPC custom protocol failed")) return;
       try {
         push({ kind: "console", level, text: cut(parts.map(describe).join(" "), 1000) });
       } catch {}
@@ -63,7 +65,8 @@
   addEventListener("unhandledrejection", (event) => {
     // The app's own notification script runs in every web view and is refused in a tab. That is
     // not the page's error.
-    if (typeof event.reason === "string" && event.reason.startsWith("notification.is_perm")) {
+    const refused = /notification[.|]is_perm/u;
+    if (typeof event.reason === "string" && refused.test(event.reason)) {
       event.preventDefault();
       return;
     }

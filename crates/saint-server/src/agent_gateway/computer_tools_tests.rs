@@ -138,6 +138,7 @@ async fn run(state: Arc<AppState>, thread: &str, name: &str, args: Value) -> Val
         thread_id: thread.into(),
         turn_id: Some(turn(thread)),
         workspace_write: thread == FULL,
+        background_turn: None,
     };
     let result = crate::agent_gateway::call(&state, Some(&caller), name, args).await;
     result.expect("a gateway tool")
@@ -181,6 +182,7 @@ fn listed(state: &AppState, thread: &str) -> usize {
         thread_id: thread.into(),
         turn_id: Some(turn(thread)),
         workspace_write: false,
+        background_turn: None,
     };
     let tools = crate::agent_gateway::definitions(state, Some(&caller));
     let names = tools.iter().filter_map(|tool| tool["name"].as_str());
@@ -602,6 +604,10 @@ async fn the_browser_needs_a_bound_tab_and_keeps_files_in_the_workspace() {
     let host = host(|request| {
         let args = &request["args"];
         match request["name"].as_str().unwrap_or_default() {
+            "get_cursor_position" => done(json!({ "available": false, "source": "synthetic" })),
+            "browser_dialog" => done(json!({ "status": "refused", "refusal": {
+                "code": "browser_input_trust_unavailable",
+                "message": "retry with delivery_mode=\"foreground\"" } })),
             "browser_prepare" => done(json!({ "status": "ok", "prepared_pid": 55 })),
             "get_browser_state" => done(json!({ "status": "ok", "target_id": "bt-1", "tabs": [
                 { "tab_id": "tab-1", "active": true, "url": "about:blank" },
@@ -631,6 +637,24 @@ async fn the_browser_needs_a_bound_tab_and_keeps_files_in_the_workspace() {
         .call(FULL, "computer_browser_state", json!({ "pid": 55 }))
         .await;
     assert!(bound.to_string().contains("tab_id=tab-1 (active)"));
+    // A page's dialog cannot be answered here, so the reply names the way out.
+    let dialog = json!({ "target_id": "bt-1", "tab_id": "tab-1", "action": "accept" });
+    let stays = host.call(FULL, "computer_browser_dialog", dialog).await;
+    assert!(
+        text(&stays).contains("computer_browser_navigate"),
+        "{stays}"
+    );
+    assert!(!stays.to_string().contains("delivery_mode"), "{stays}");
+    let cursor = host
+        .call(FULL, "computer_get_cursor_position", json!({}))
+        .await;
+    assert_eq!(body(&cursor)["error"], "cursor_position_unavailable");
+    // Only the semantic snapshot can be searched.
+    let search = json!({ "pid": 55, "query": "Send" });
+    host.call(FULL, "computer_browser_state", search).await;
+    let reads = host.sent("get_browser_state");
+    assert_eq!(reads[0]["args"].get("snapshot_format"), None);
+    assert_eq!(reads[1]["args"]["snapshot_format"], "semantic_v2");
     // Asking for an open profile again returns its browser and launches nothing.
     let named =
         json!({ "allow_launch": true, "profile": { "mode": "isolated_named", "name": "shop" } });
@@ -678,6 +702,7 @@ async fn the_browser_needs_a_bound_tab_and_keeps_files_in_the_workspace() {
             "refused",
             "not-dispatched",
             "dispatched-unknown",
+            "refused",
             "dispatched-unknown",
             "dispatched-unknown",
             "verified",
@@ -685,6 +710,23 @@ async fn the_browser_needs_a_bound_tab_and_keeps_files_in_the_workspace() {
             "error",
             "dispatched-unknown"
         ]
+    );
+}
+
+/// The driver's own summary of a refusal names no cause; its text does.
+#[test]
+fn a_refused_browser_action_says_why() {
+    let result = json!({
+        "content": [{ "type": "text", "text": "refused (browser_ref_stale): ref p2:1 is stale" }],
+        "structuredContent": {
+            "effect": "refused",
+            "escalation": { "reason": "route_unavailable", "target": "page" },
+        },
+    });
+    let shown = explain("computer_browser_click", &json!({ "ref": "p2:1" }), result);
+    assert_eq!(
+        shown["structuredContent"]["message"],
+        "refused (browser_ref_stale): ref p2:1 is stale"
     );
 }
 
@@ -765,6 +807,7 @@ async fn the_chat_watches_the_window_its_agent_works_in() {
     let asked = host.sent("get_window_state");
     // The preview is not the model looking, so it unlocks no input.
     assert_ne!(asked.last().unwrap()["modelObservation"], true);
+    assert_eq!(asked.last().unwrap()["preview"], true);
     // The same picture is not sent twice.
     let again = tokio::time::timeout(Duration::from_millis(1300), viewer.next()).await;
     assert!(again.is_err());

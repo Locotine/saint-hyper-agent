@@ -154,6 +154,7 @@ mod tests {
             thread_id: thread_id.into(),
             turn_id: None,
             workspace_write: false,
+            background_turn: None,
         }
     }
 

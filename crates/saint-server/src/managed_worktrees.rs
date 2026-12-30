@@ -677,6 +677,22 @@ fn check_archive_worktree(
     if archived_at.as_deref() != Some(cleanup.archived_at.as_str()) {
         return Err("The task was restored during archive cleanup.".into());
     }
+    // The files `.worktreeinclude` names come back from the snapshot; nothing else ignored would.
+    let path = worktree_path.to_string_lossy();
+    let snapshots = snapshots_dir(&state.config.base_dir);
+    std::fs::create_dir_all(&snapshots)
+        .map_err(|error| format!("Could not create {}: {error}", snapshots.display()))?;
+    snapshot_worktree(
+        worktree_path,
+        &snapshot_output_path(&snapshots, &cleanup.thread_id, &path),
+    )?;
+    let files = unsaved_files(worktree_path)?;
+    if !files.is_empty() {
+        let files = files.join(", ");
+        return Err(format!(
+            "Archive cleanup kept a worktree with files it would lose: {files}"
+        ));
+    }
     Ok(())
 }
 
@@ -744,6 +760,69 @@ const REBUILT_FOLDERS: &[&str] = &[
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
 ];
 
+fn is_rebuilt_folder(name: &str) -> bool {
+    let folder = name
+        .strip_suffix('/')
+        .and_then(|name| name.rsplit('/').next());
+    folder.is_some_and(|folder| REBUILT_FOLDERS.contains(&folder))
+}
+
+/// The ignored files of `worktree` that `local` does not have the same: `git stash` leaves them
+/// behind and `git worktree remove` deletes them without a word.
+pub(crate) fn ignored_files_only_here(
+    worktree: &Path,
+    local: &Path,
+) -> Result<Vec<String>, String> {
+    let same = |name: &str| {
+        let (here, there) = (worktree.join(name), local.join(name));
+        let (Ok(a), Ok(b)) = (here.symlink_metadata(), there.symlink_metadata()) else {
+            return false;
+        };
+        if a.is_symlink() || b.is_symlink() {
+            return std::fs::read_link(&here)
+                .ok()
+                .is_some_and(|to| std::fs::read_link(&there).ok() == Some(to));
+        }
+        a.is_file()
+            && b.is_file()
+            && a.len() == b.len()
+            && std::fs::read(&here)
+                .ok()
+                .is_some_and(|text| std::fs::read(&there).ok() == Some(text))
+    };
+    let status = git(worktree, &["status", "--porcelain=v1", "--ignored", "-z"])?;
+    let mut only_here = Vec::new();
+    for name in status
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("!! "))
+    {
+        if is_rebuilt_folder(name) {
+            continue;
+        }
+        let kept = if name.ends_with('/') {
+            let args = [
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+                name,
+            ];
+            git(worktree, &args)?
+                .split('\0')
+                .filter(|file| !file.is_empty())
+                .all(same)
+        } else {
+            same(name)
+        };
+        if !kept {
+            only_here.push(name.to_string());
+        }
+    }
+    Ok(only_here)
+}
+
 /// What would be lost with the worktree: changes, and ignored files such as a local database,
 /// which `git worktree remove` deletes without a word. Files `.worktreeinclude` names are in the
 /// snapshot and come back with the chat.
@@ -760,13 +839,15 @@ fn unsaved_files(path: &Path) -> Result<Vec<String>, String> {
         }
         None => saved.iter().any(|file| file == name),
     };
-    let kept = status.split('\0').filter(|entry| !entry.is_empty()).filter(|entry| {
-        let Some(name) = entry.strip_prefix("!! ") else {
-            return true;
-        };
-        let folder = name.strip_suffix('/').and_then(|name| name.rsplit('/').next());
-        !folder.is_some_and(|folder| REBUILT_FOLDERS.contains(&folder)) && !is_saved(name)
-    });
+    let kept = status
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let Some(name) = entry.strip_prefix("!! ") else {
+                return true;
+            };
+            !is_rebuilt_folder(name) && !is_saved(name)
+        });
     Ok(kept.map(ToString::to_string).collect())
 }
 
@@ -1427,6 +1508,13 @@ mod tests {
             remove(wt_b.clone(), cleanup("b", seq_b)).await,
             Err("Another task still refers to this worktree.".to_string())
         );
+        // Git would delete an ignored file without a word.
+        std::fs::write(repo.join(".git/info/exclude"), "local.db\n").unwrap();
+        let database = Path::new(&wt_a).join("local.db");
+        std::fs::write(&database, "rows").unwrap();
+        let kept = remove(wt_a.clone(), cleanup("a", seq_a)).await.unwrap_err();
+        assert!(kept.contains("local.db"), "{kept}");
+        std::fs::remove_file(&database).unwrap();
         remove(wt_a.clone(), cleanup("a", seq_a)).await.unwrap();
         assert!(!Path::new(&wt_a).exists());
         // Asking again is no failure, but only for a worktree that can have been one of ours.

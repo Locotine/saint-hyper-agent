@@ -56,6 +56,9 @@ pub enum FastToolsReadResponse {
         lines: Vec<String>,
         #[serde(rename = "matchedSymbol", skip_serializing_if = "Option::is_none")]
         matched_symbol: Option<FastToolsOutlineSymbol>,
+        /// Others that the asked name fits as well.
+        #[serde(rename = "otherSymbols", skip_serializing_if = "Vec::is_empty")]
+        other_symbols: Vec<String>,
         /// The symbols after `end_line`, when the caller did not say where to stop.
         #[serde(rename = "moreSymbols", skip_serializing_if = "Vec::is_empty")]
         more_symbols: Vec<String>,
@@ -126,6 +129,141 @@ fn line_brace_delta(line: &str) -> (i32, bool) {
     (delta, saw_open)
 }
 
+/// For each line whether it starts inside a string or template that an earlier line opened: what
+/// looks like code there is text. All false when a quote never ends, since then nothing is known.
+fn lines_in_text(lines: &[String], rust: bool) -> Vec<bool> {
+    enum In {
+        Code,
+        Comment(usize),
+        /// Up to this quote and so many `#`; `None` when backslashes escape.
+        Text(u8, Option<usize>),
+    }
+    let mut state = In::Code;
+    let mut flags = Vec::with_capacity(lines.len());
+    // Open braces inside each `${` of a template around the place.
+    let mut templates: Vec<usize> = Vec::new();
+    for line in lines {
+        flags.push(matches!(state, In::Text(..)));
+        let bytes = line.as_bytes();
+        let mut before = b' ';
+        let mut i = 0;
+        while i < bytes.len() {
+            let (b, next) = (bytes[i], bytes.get(i + 1).copied().unwrap_or(0));
+            match state {
+                In::Comment(depth) => {
+                    if b == b'*' && next == b'/' {
+                        state = if depth > 1 {
+                            In::Comment(depth - 1)
+                        } else {
+                            In::Code
+                        };
+                        i += 1;
+                    } else if rust && b == b'/' && next == b'*' {
+                        state = In::Comment(depth + 1);
+                        i += 1;
+                    }
+                }
+                In::Text(quote, hashes) => {
+                    if hashes.is_none() && b == b'\\' {
+                        i += 1;
+                    } else if quote == b'`' && b == b'$' && next == b'{' {
+                        templates.push(0);
+                        state = In::Code;
+                        before = b'{';
+                        i += 1;
+                    } else if b == quote {
+                        let wanted = hashes.unwrap_or(0);
+                        if bytes[i + 1..]
+                            .iter()
+                            .take_while(|b| **b == b'#')
+                            .take(wanted)
+                            .count()
+                            == wanted
+                        {
+                            state = In::Code;
+                            before = quote;
+                            i += wanted;
+                        }
+                    }
+                }
+                In::Code => {
+                    if b == b'/' && next == b'/' {
+                        break;
+                    }
+                    if b == b'/' && next == b'*' {
+                        state = In::Comment(1);
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' || (!rust && (b == b'`' || b == b'\'')) {
+                        let hashes = bytes[..i].iter().rev().take_while(|b| **b == b'#').count();
+                        let start = i - hashes;
+                        let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+                        let prefix = bytes[..start].iter().rev().take_while(|b| word(b)).count();
+                        let prefix = &bytes[start - prefix..start];
+                        let raw = rust && matches!(prefix, b"r" | b"br" | b"cr");
+                        state = In::Text(b, raw.then_some(hashes));
+                    } else if rust && b == b'\'' {
+                        // A character, or else a lifetime.
+                        let rest = &line[i + 1..];
+                        let mut chars = rest.chars();
+                        let first = chars.next();
+                        if first == Some('\\') {
+                            i += rest[1..]
+                                .char_indices()
+                                .skip(1)
+                                .find(|(_, c)| *c == '\'')
+                                .map_or(0, |(at, _)| at + 2);
+                        } else if chars.next() == Some('\'') {
+                            i += first.map_or(0, char::len_utf8) + 1;
+                        }
+                    } else if !rust && b == b'/' && b"(,=:[!&|?{};+> \t".contains(&before) {
+                        // A regular expression; one that does not end here was a division.
+                        let (mut at, mut class) = (i + 1, false);
+                        while at < bytes.len() && (class || bytes[at] != b'/') {
+                            match bytes[at] {
+                                b'\\' => at += 1,
+                                b'[' => class = true,
+                                b']' => class = false,
+                                _ => {}
+                            }
+                            at += 1;
+                        }
+                        if at < bytes.len() {
+                            i = at;
+                        }
+                    } else if b == b'{' {
+                        if let Some(open) = templates.last_mut() {
+                            *open += 1;
+                        }
+                    } else if b == b'}' {
+                        match templates.last_mut() {
+                            Some(0) => {
+                                templates.pop();
+                                state = In::Text(b'`', None);
+                            }
+                            Some(open) => *open -= 1,
+                            None => {}
+                        }
+                    }
+                    if !b.is_ascii_whitespace() {
+                        before = b;
+                    }
+                }
+            }
+            i += 1;
+        }
+        // Only templates and Rust strings go on after the line; an apostrophe in JSX text does not.
+        if !rust && matches!(state, In::Text(b'"' | b'\'', _)) && !line.ends_with('\\') {
+            state = In::Code;
+        }
+    }
+    if matches!(state, In::Text(..)) || !templates.is_empty() {
+        flags.fill(false);
+    }
+    flags
+}
+
 fn find_brace_block_end_line(lines: &[String], start_idx: usize) -> usize {
     let mut depth = 0i32;
     let mut seen_open = false;
@@ -191,7 +329,7 @@ fn ts_regexes() -> &'static TsOutlineRegexes {
 
 /// The last line of a TypeScript or JavaScript item, found by its indentation: the first closed
 /// brace may only end a destructured parameter.
-fn find_ts_item_end_line(lines: &[String], start_idx: usize) -> usize {
+fn find_ts_item_end_line(lines: &[String], start_idx: usize, in_text: &[bool]) -> usize {
     let opens = |line: &str| line.ends_with(['{', '(', '[', '<']);
     let head = lines[start_idx].trim_end();
     if head.ends_with([';', '}']) {
@@ -199,10 +337,18 @@ fn find_ts_item_end_line(lines: &[String], start_idx: usize) -> usize {
     }
     let indent = indent_of(head);
     let mut open = opens(head);
+    // The body of `const a = 1` never follows on a line of its own.
+    let may_open_below = !head.contains('=') || head.ends_with("=>");
     let mut last = start_idx;
     for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
         let trimmed = line.trim();
-        let comment = ["//", "/*", "*"].iter().any(|mark| trimmed.starts_with(mark));
+        if in_text[idx] {
+            last = idx;
+            continue;
+        }
+        let comment = ["//", "/*", "*"]
+            .iter()
+            .any(|mark| trimmed.starts_with(mark));
         if trimmed.is_empty() || comment {
             continue;
         }
@@ -214,10 +360,18 @@ fn find_ts_item_end_line(lines: &[String], start_idx: usize) -> usize {
                     return idx + 1;
                 }
                 open = true;
+            } else if !open
+                && may_open_below
+                && indent_of(line) == indent
+                && trimmed.starts_with('{')
+            {
+                if trimmed.ends_with('}') {
+                    return idx + 1;
+                }
+                open = true;
             } else if closes || !open {
                 break;
             }
-            // Else it is text of a template literal.
         }
         last = idx;
     }
@@ -226,6 +380,7 @@ fn find_ts_item_end_line(lines: &[String], start_idx: usize) -> usize {
 
 fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineSymbol>) {
     let re = ts_regexes();
+    let in_text = lines_in_text(lines, false);
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
 
@@ -260,7 +415,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 }
             } else if let Some(caps) = re.func.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_ts_item_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "function".to_string(),
                     name,
@@ -271,7 +426,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 });
             } else if let Some(caps) = re.class.captures(trimmed) {
                 let class_name = caps[1].to_string();
-                let end_line = find_ts_item_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "class".to_string(),
                     name: class_name.clone(),
@@ -283,7 +438,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 active_class = Some((class_name, 1));
             } else if let Some(caps) = re.iface.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_ts_item_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "interface".to_string(),
                     name,
@@ -294,7 +449,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 });
             } else if let Some(caps) = re.type_alias.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_ts_item_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "type".to_string(),
                     name,
@@ -305,7 +460,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 });
             } else if let Some(caps) = re.enum_decl.captures(trimmed) {
                 let name = caps[1].to_string();
-                let end_line = find_ts_item_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 symbols.push(FastToolsOutlineSymbol {
                     kind: "enum".to_string(),
                     name,
@@ -318,7 +473,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                 let is_exported = caps.get(1).is_some();
                 let name = caps[2].to_string();
                 let rest = &caps[3];
-                let end_line = find_ts_item_end_line(lines, idx);
+                let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 // The arrow may come after parameters on lines of their own.
                 let is_fn = rest.contains("=>")
                     || rest.contains("function")
@@ -344,7 +499,7 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                         mname,
                         "constructor" | "if" | "for" | "while" | "switch" | "catch" | "return"
                     ) {
-                        let end_line = find_ts_item_end_line(lines, idx);
+                        let end_line = find_ts_item_end_line(lines, idx, &in_text);
                         symbols.push(FastToolsOutlineSymbol {
                             kind: "method".to_string(),
                             name: format!("{class_name}.{mname}"),
@@ -374,7 +529,7 @@ fn indent_of(line: &str) -> usize {
 
 /// The last line of a Rust item, found by its indentation: counting braces goes wrong at
 /// lifetimes and raw strings.
-fn find_rust_item_end_line(lines: &[String], start_idx: usize) -> usize {
+fn find_rust_item_end_line(lines: &[String], start_idx: usize, in_text: &[bool]) -> usize {
     let ends = |line: &str| line.ends_with(';') || line.ends_with('}');
     if ends(lines[start_idx].trim_end()) {
         return start_idx + 1;
@@ -382,7 +537,7 @@ fn find_rust_item_end_line(lines: &[String], start_idx: usize) -> usize {
     let indent = indent_of(&lines[start_idx]);
     for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
         let trimmed = line.trim();
-        if trimmed.is_empty() || indent_of(line) > indent {
+        if in_text[idx] || trimmed.is_empty() || indent_of(line) > indent {
             continue;
         }
         if indent_of(line) < indent {
@@ -455,7 +610,11 @@ fn extract_rust_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineS
     let mut symbols = Vec::new();
     // The type or trait whose methods follow, its last line and how far they are indented.
     let mut container: Option<(String, usize, Option<usize>)> = None;
+    let in_text = lines_in_text(lines, true);
     for (idx, raw) in lines.iter().enumerate() {
+        if in_text[idx] {
+            continue;
+        }
         let trimmed = raw.trim();
         if use_re.is_match(trimmed) {
             if imports.len() < 80 {
@@ -480,13 +639,17 @@ fn extract_rust_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineS
         } else if let Some(name) = function() {
             ("function", name)
         } else if let Some((name, target)) = rust_impl_name(trimmed) {
-            container = Some((target, find_rust_item_end_line(lines, idx), None));
+            container = Some((target, find_rust_item_end_line(lines, idx, &in_text), None));
             ("impl", name)
         } else if let Some(caps) = decl_re.captures(trimmed) {
             let kind = caps.get(1).map_or("", |kind| kind.as_str());
             let name = caps[2].to_string();
             if kind == "trait" {
-                container = Some((name.clone(), find_rust_item_end_line(lines, idx), None));
+                container = Some((
+                    name.clone(),
+                    find_rust_item_end_line(lines, idx, &in_text),
+                    None,
+                ));
             }
             (kind, name)
         } else {
@@ -498,11 +661,28 @@ fn extract_rust_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineS
             name,
             signature: summarize_signature(raw),
             start_line,
-            end_line: find_rust_item_end_line(lines, idx),
+            end_line: find_rust_item_end_line(lines, idx, &in_text),
             anchor: format_anchor(start_line, raw),
         });
     }
     (imports, symbols)
+}
+
+/// The symbols a name may mean, the likeliest first. A Rust type goes before its `impl` blocks,
+/// which carry its name too.
+fn symbols_named<'a>(
+    symbols: &'a [FastToolsOutlineSymbol],
+    name: &str,
+) -> Vec<&'a FastToolsOutlineSymbol> {
+    let mut found: Vec<_> = symbols.iter().filter(|s| s.name == name).collect();
+    if found.iter().any(|s| s.kind != "impl") {
+        found.retain(|s| s.kind != "impl");
+    }
+    if found.is_empty() {
+        let suffix = format!(".{name}");
+        found.extend(symbols.iter().filter(|s| s.name.ends_with(&suffix)));
+    }
+    found
 }
 
 /// `name 12-40`, as `mode: "symbol"` and a line range take it.
@@ -644,14 +824,13 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                 })?;
             let (_, _, symbols) =
                 extract_outline(&loaded.file.relative_path, &loaded.text, &split.lines);
-            let target = symbols
+            let same_name = symbols_named(&symbols, symbol_name);
+            let target = same_name.first().map(|symbol| (*symbol).clone());
+            let other_symbols = same_name
                 .iter()
-                .find(|s| s.name == symbol_name)
-                .or_else(|| {
-                    let suffix = format!(".{symbol_name}");
-                    symbols.iter().find(|s| s.name.ends_with(&suffix))
-                })
-                .cloned();
+                .skip(1)
+                .map(|symbol| place(symbol))
+                .collect();
             let Some(target) = target else {
                 let available: Vec<&str> = symbols.iter().take(20).map(|s| s.name.as_str()).collect();
                 let hint = if available.is_empty() {
@@ -686,6 +865,7 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                 truncated: capped_end < target.end_line,
                 lines: out_lines,
                 matched_symbol: Some(target),
+                other_symbols,
                 more_symbols: Vec::new(),
             })
         }
@@ -702,6 +882,7 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                     truncated: false,
                     lines: Vec::new(),
                     matched_symbol: None,
+                    other_symbols: Vec::new(),
                     more_symbols: Vec::new(),
                 });
             }
@@ -739,6 +920,7 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
                 truncated: capped_end < total_lines,
                 lines: out_lines,
                 matched_symbol: None,
+                other_symbols: Vec::new(),
                 more_symbols,
             })
         }
@@ -808,6 +990,80 @@ where
         let found = enclosing_symbols("a.rs", text, &[1, 3, 10, 12, 19]);
         assert_eq!(found, ["one 2-4", "Holder.get 9-13", "Holder.fmt 18-20"]);
         assert!(enclosing_symbols("a.txt", text, &[3]).is_empty());
+    }
+
+    #[test]
+    fn text_that_looks_like_code_does_not_end_a_symbol() {
+        let rust = r##"fn sql() -> &'static str {
+    let quote = '"';
+    let _: char = '\'';
+    "SELECT 1
+;
+fn hidden() {}
+"
+}
+fn raw<'a>(x: &'a str) {
+    r#"
+}
+"#;
+}
+fn last() {}
+"##;
+        assert_eq!(outline("a.rs", rust), ["sql 1-8", "raw 9-13", "last 14-14"]);
+        let script = r##"function below()
+{
+  return 1;
+}
+class Braces
+  extends Base
+{
+  a = 1;
+}
+export function page() {
+  const quote = /[`'"/]/g;
+  // don't
+  return `
+${[1].map((x) => { return `${x}`; })}
+}
+`;
+}
+export const text = `
+one
+`;
+const one = 1
+{
+}
+function last() {}
+"##;
+        let expected = [
+            "below 1-4",
+            "Braces 5-9",
+            "page 10-17",
+            "text 18-20",
+            "last 24-24",
+        ];
+        assert_eq!(outline("a.ts", script), expected);
+        // A quote that never ends proves nothing.
+        assert_eq!(
+            outline("a.ts", "function a() {\n  `\n}\nfunction b() {}\n"),
+            ["a 1-3", "b 4-4"]
+        );
+    }
+
+    #[test]
+    fn a_name_that_several_symbols_have_is_told_apart() {
+        let text = "struct A;\nimpl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}\n";
+        let lines = split_file_text(text).lines;
+        let (_, _, symbols) = extract_outline("a.rs", text, &lines);
+        let named = |name: &str| {
+            symbols_named(&symbols, name)
+                .into_iter()
+                .map(place)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named("A"), ["A 1-1"]);
+        assert_eq!(named("A.new"), ["A.new 3-3"]);
+        assert_eq!(named("new"), ["A.new 3-3", "B.new 6-6"]);
     }
 
     #[test]

@@ -382,9 +382,11 @@
       const [where, by] =
         first instanceof Locator || typeof first === "string"
           ? [target(first), second]
-          : [null, first];
-      const { x = 0, y = 0 } = typeof by === "number" ? { y: by } : (by ?? { y: 600 });
-      return input("scroll", { ...(where ? { steps: where.steps } : {}), dx: x, dy: y });
+          : [null, typeof second === "number" ? { x: first, y: second } : first];
+      const { dx, dy, x = dx, y = dy } = typeof by === "number" ? { y: by } : (by ?? { y: 600 });
+      if (x === undefined && y === undefined)
+        throw new TypeError("human.scroll needs a distance, such as 600 or { y: 600 }");
+      return input("scroll", { ...(where ? { steps: where.steps } : {}), dx: x ?? 0, dy: y ?? 0 });
     },
   });
 

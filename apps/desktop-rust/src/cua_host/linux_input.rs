@@ -8,6 +8,8 @@
 // ends, fails or is stopped.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +55,16 @@ enum Step {
     /// Notches of the wheel, to the right and down.
     Wheel(i32, i32),
     Pause(Duration),
+    /// The keyboard may have moved elsewhere, so look again before going on.
+    Look,
 }
+
+/// How many characters are typed before the next look at where the keyboard is.
+const LOOK_AFTER: usize = 10;
+
+/// Looks whether the keyboard is still where the text belongs.
+pub(super) type Look<'a> = &'a (dyn Fn() -> LookResult<'a> + Sync);
+pub(super) type LookResult<'a> = Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + 'a>>;
 
 pub(super) struct Plan(Vec<Step>);
 
@@ -183,7 +194,16 @@ impl Plan {
                 if text.is_empty() || text.chars().count() > MAX_TEXT {
                     return Err(invalid("The text is empty or too long to type."));
                 }
-                for letter in text.chars() {
+                if text.contains('\t') {
+                    return Err(invalid("Tab moves the keyboard to another field. Type the text of one field at a time and press Tab with computer_press_key."));
+                }
+                let mut before = ' ';
+                for (count, letter) in text.chars().enumerate() {
+                    // Enter can send a form or open a window.
+                    if count > 0 && (before == '\n' || count % LOOK_AFTER == 0) {
+                        steps.push(Step::Look);
+                    }
+                    before = letter;
                     let Some(key) = keysym_of(letter) else {
                         return Err(Refusal::new(
                             "character_not_on_keyboard",
@@ -235,6 +255,8 @@ pub(super) enum End {
     Done,
     /// `true` when a part of it was sent.
     Stopped(bool),
+    /// The keyboard went elsewhere while the text was typed.
+    Moved(String),
     Failed(String),
 }
 
@@ -355,7 +377,7 @@ impl XTest {
                 self.fake(xproto::BUTTON_PRESS_EVENT, number, 0, 0)?;
                 self.fake(xproto::BUTTON_RELEASE_EVENT, number, 0, 0)
             }
-            Step::Pause(_) => Ok(()),
+            Step::Pause(_) | Step::Look => Ok(()),
         }
     }
 }
@@ -385,6 +407,9 @@ struct Portal {
     stop_key: String,
     wheel_steps: i32,
     alive: Arc<AtomicBool>,
+    /// The session of the stop key, which the desktop keeps apart from the one of the input.
+    shortcuts: OwnedObjectPath,
+    listener: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 fn token() -> String {
@@ -512,13 +537,26 @@ impl Portal {
             )
             .await;
 
-        let stop_key = Self::bind_stop_key(&bus).await?;
-        let session = open_session(&bus, REMOTE).await?;
+        let shortcuts = open_session(&bus, SHORTCUTS)
+            .await
+            .map_err(|_| no_stop_key())?;
+        let asked = async {
+            let stop_key = Self::bind_stop_key(&bus, &shortcuts).await?;
+            Ok((stop_key, open_session(&bus, REMOTE).await?))
+        };
+        let (stop_key, session) = match asked.await {
+            Ok(asked) => asked,
+            Err(refusal) => {
+                close_session(&bus, &shortcuts).await;
+                return Err(refusal);
+            }
+        };
         let opened = Self::start(&bus, &session, restore).await;
         let (stream, size) = match opened {
             Ok(opened) => opened,
             Err(refusal) => {
                 close_session(&bus, &session).await;
+                close_session(&bus, &shortcuts).await;
                 return Err(refusal);
             }
         };
@@ -532,14 +570,35 @@ impl Portal {
             stop_key,
             wheel_steps: wheel_steps(&desktop),
             alive,
+            shortcuts,
+            listener: std::sync::Mutex::default(),
         };
-        portal.listen(on_stop).await.map_err(no_portal)?;
+        if let Err(error) = portal.listen(on_stop).await {
+            portal.close().await;
+            return Err(no_portal(error));
+        }
         Ok(portal)
     }
 
-    async fn bind_stop_key(bus: &Connection) -> Result<String, Refusal> {
+    /// Gives everything back. The key would otherwise stay taken until Saint quits: the desktop
+    /// does not tell the listener about a session that Saint closed itself.
+    async fn close(&self) {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(listener) = listener {
+            listener.abort();
+        }
+        if self.alive.swap(false, Ordering::SeqCst) {
+            close_session(&self.bus, &self.session).await;
+        }
+        close_session(&self.bus, &self.shortcuts).await;
+    }
+
+    async fn bind_stop_key(bus: &Connection, session: &OwnedObjectPath) -> Result<String, Refusal> {
         let bound = async {
-            let session = open_session(bus, SHORTCUTS).await?;
             let request = token();
             let shortcut: Options = HashMap::from([
                 (
@@ -636,7 +695,7 @@ impl Portal {
         let mut pressed = MessageStream::for_match_rule(pressed, &self.bus, Some(8)).await?;
         let mut closed = MessageStream::for_match_rule(closed, &self.bus, Some(2)).await?;
         let alive = Arc::clone(&self.alive);
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     key = pressed.next() => {
@@ -654,6 +713,7 @@ impl Portal {
                 break;
             }
         });
+        *self.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener.abort_handle());
         Ok(())
     }
 
@@ -686,7 +746,7 @@ impl Portal {
                 let body = (session, options, axis, notches * self.wheel_steps);
                 return self.notify("NotifyPointerAxisDiscrete", &body).await;
             }
-            Step::Pause(_) => return Ok(()),
+            Step::Pause(_) | Step::Look => return Ok(()),
             Step::Down(held) => press(true, held),
             Step::Up(held) => press(false, held),
         };
@@ -761,7 +821,9 @@ impl RealInput {
     ) -> Result<Option<String>, Refusal> {
         let mut slot = self.slot.lock().await;
         if !slot.route.as_ref().is_some_and(Route::works) {
-            slot.route = None;
+            if let Some(Route::Portal(portal)) = slot.route.take() {
+                portal.close().await;
+            }
             slot.route = Some(if is_wayland() {
                 let mut restore = slot.restore.take();
                 let opened = Portal::open(&mut restore, on_stop).await;
@@ -783,25 +845,30 @@ impl RealInput {
         })
     }
 
-    /// Sends the steps one after another until `epoch` moves away from `current`.
+    /// Sends the steps one after another until `epoch` moves away from `current`. `look` says
+    /// whether the keyboard is still where the text belongs, and `screens` how many there are.
     pub async fn run(
         &self,
         plan: Plan,
         picture: Option<(f64, f64)>,
         mut epoch: watch::Receiver<u64>,
         current: u64,
+        screens: usize,
+        look: Look<'_>,
     ) -> Result<End, Refusal> {
         let slot = self.slot.lock().await;
         let route = slot.route.as_ref().filter(|route| route.works());
         let route = route.ok_or_else(|| no_portal("it took them back"))?;
         let moves = plan.0.iter().any(|step| matches!(step, Step::Move(..)));
         if let Some((width, height)) = picture.filter(|_| moves) {
-            // With several screens the picture may show another one than the input goes to.
+            // With several screens the picture may show another one than the input goes to, and
+            // nothing tells two screens of one shape apart.
             let (own_width, own_height) = route.size();
-            if (width / height - own_width / own_height).abs() > 0.02 {
+            let unsure = screens > 1 && matches!(route, Route::Portal(_));
+            if unsure || (width / height - own_width / own_height).abs() > 0.02 {
                 return Err(Refusal::new(
                     "screen_mismatch",
-                    "The picture shows another screen than the one the pointer may use, so places cannot be told. Use controls with a ref. Nothing was sent.",
+                    "The picture may show another screen than the one the pointer may use, so places cannot be told. Use controls with a ref. Nothing was sent.",
                 ));
             }
         }
@@ -815,6 +882,13 @@ impl RealInput {
             if let Step::Pause(time) = step {
                 let stopped = epoch.wait_for(|now| *now != current);
                 let _ = tokio::time::timeout(time, stopped).await;
+                continue;
+            }
+            if step == Step::Look {
+                if let Err(refusal) = look().await {
+                    end = End::Moved(refusal.message.replace(" Nothing was sent.", ""));
+                    break;
+                }
                 continue;
             }
             // Written down first: a press whose answer is lost may still have arrived.
@@ -844,9 +918,7 @@ impl RealInput {
     pub async fn close(&self) {
         let route = self.slot.lock().await.route.take();
         if let Some(Route::Portal(portal)) = route {
-            if portal.alive.swap(false, Ordering::SeqCst) {
-                close_session(&portal.bus, &portal.session).await;
-            }
+            portal.close().await;
         }
     }
 }
@@ -933,6 +1005,24 @@ mod tests {
         let steps = plan("type_text", json!({ "text": "Hi!\n" })).unwrap();
         assert_eq!(left_down(&steps), 0);
         assert_eq!(steps.len(), 12);
+        // It looks again after some letters, and after Enter before anything else is typed.
+        let looks = |text: &str| {
+            let steps = plan("type_text", json!({ "text": text })).unwrap();
+            let typed = |to: usize| {
+                steps[..to]
+                    .iter()
+                    .filter(|s| matches!(s, Step::Down(_)))
+                    .count()
+            };
+            let at = steps.iter().enumerate().filter(|(_, s)| **s == Step::Look);
+            at.map(|(at, _)| typed(at)).collect::<Vec<_>>()
+        };
+        assert_eq!(looks(&"a".repeat(25)), [10, 20]);
+        assert_eq!(looks("ab\ncd\n"), [3]);
+        assert_eq!(
+            plan("type_text", json!({ "text": "me\tsecret" })),
+            Err("invalid_arguments")
+        );
         assert_eq!(
             plan("type_text", json!({ "text": "ạ" })),
             Err("character_not_on_keyboard")

@@ -3279,6 +3279,14 @@ fn parse_primary_worktree_path(stdout: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Whether this worktree was not reported since the server started.
+fn first_time_unreadable(path: &Path) -> bool {
+    static REPORTED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    reported.insert(path.to_path_buf())
+}
+
 /// TS `listManagedWorktrees`: linked worktrees under the managed directory with their
 /// primary checkout, skipping entries git cannot resolve, sorted by path.
 pub(crate) fn list_managed_worktrees(worktrees_dir: &Path) -> std::io::Result<Vec<Value>> {
@@ -3291,7 +3299,11 @@ pub(crate) fn list_managed_worktrees(worktrees_dir: &Path) -> std::io::Result<Ve
             match out.ok().as_deref().and_then(parse_primary_worktree_path) {
                 Some(root) => Some((path.to_string_lossy().into_owned(), root)),
                 None => {
-                    tracing::warn!(worktree = %path.display(), "managed worktree inventory skipped an invalid entry");
+                    // Its project is gone, and nobody but the user can tell whether the files
+                    // still matter. Said once: this list is read again and again.
+                    if first_time_unreadable(&path) {
+                        tracing::warn!(worktree = %path.display(), "managed worktree kept: git cannot find its project any more, so Saint does not delete it by itself");
+                    }
                     None
                 }
             }
@@ -4438,6 +4450,49 @@ fn disabled_skill_names(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The skill that a message starts with, as `/name`, the way the composer attaches it. For
+/// messages that did not come from a composer; empty when no skill has that name.
+pub(crate) async fn called_skill(
+    state: &AppState,
+    provider: &str,
+    cwd: Option<&str>,
+    text: &str,
+) -> Vec<Value> {
+    use saint_providers::skills_catalog as catalog;
+    let Some(name) = text
+        .trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split(char::is_whitespace).next())
+        .filter(|name| !name.is_empty())
+        .map(catalog::skill_name_key)
+    else {
+        return Vec::new();
+    };
+    let disabled = disabled_skill_names(&load_settings(state));
+    let (home, base) = (state.config.home_dir.clone(), state.config.base_dir.clone());
+    let (provider, cwd) = (provider.to_string(), cwd.map(PathBuf::from));
+    let scan = tokio::task::spawn_blocking(move || {
+        catalog::discover_skills_catalog(&catalog::SkillsCatalogInput {
+            cwd: cwd.as_deref(),
+            home_dir: &home,
+            host_home_dir: &home,
+            saint_base_dir: &base,
+            provider: Some(&provider),
+            include_duplicate_origins: false,
+            force_reload: false,
+        })
+    });
+    let Ok(skills) = scan.await else {
+        return Vec::new();
+    };
+    catalog::filter_disabled_skills(skills, &disabled)
+        .into_iter()
+        .find(|skill| skill["name"].as_str().map(catalog::skill_name_key) == Some(name.clone()))
+        .map(|skill| json!({ "name": skill["name"], "path": skill["path"] }))
+        .into_iter()
+        .collect()
+}
+
 async fn handle_list_skills(
     state: &Arc<AppState>,
     payload: &Value,
@@ -5178,6 +5233,8 @@ pub(crate) mod tests {
         );
 
         let listed = list_managed_worktrees(&worktrees).unwrap();
+        assert!(first_time_unreadable(&tmp.join("reported once")));
+        assert!(!first_time_unreadable(&tmp.join("reported once")));
         assert_eq!(listed.len(), 1, "{listed:?}");
         let norm = |p: &str| p.replace('\\', "/").to_lowercase();
         let path = listed[0]["path"].as_str().unwrap();

@@ -352,6 +352,7 @@ pub(super) mod tests {
             thread_id: thread.into(),
             turn_id: Some(format!("{thread}:turn")),
             workspace_write: false,
+            background_turn: None,
         };
         agent_gateway::call(state, Some(&caller), name, args)
             .await
@@ -375,6 +376,7 @@ pub(super) mod tests {
             thread_id: thread.into(),
             turn_id: None,
             workspace_write: false,
+            background_turn: None,
         };
         agent_gateway::definitions(state, Some(&caller))
             .iter()

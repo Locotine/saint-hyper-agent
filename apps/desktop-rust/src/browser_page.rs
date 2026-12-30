@@ -1367,9 +1367,13 @@ mod tests {
             r#"
             const row = page.getByRole("row", { name: /ada/i }).filter({ hasText: "Lovelace" });
             await human.click(row.getByRole("button", { name: "Edit", exact: true }));
+            await human.scroll(0, 800);
+            await human.scroll("main", 300);
+            await human.scroll({ dy: -50 });
+            const lost = await (async () => human.scroll({ top: 9 }))().catch(() => "refused");
             await page.waitForURL("**/people/*");
             const title = await page.evaluate(() => document.title);
-            return { title, url: page.url(), bare: typeof document, count: await page.locator("css=li >> text=x").count() };
+            return { lost, title, url: page.url(), bare: typeof document, count: await page.locator("css=li >> text=x").count() };
             "#
             .to_string(),
             Limits::default(),
@@ -1388,7 +1392,7 @@ mod tests {
         .await;
         assert_eq!(
             outcome.result.unwrap().unwrap(),
-            json!({ "title": "People", "url": "http://localhost:3000/people/7", "bare": "undefined", "count": 2 })
+            json!({ "lost": "refused", "title": "People", "url": "http://localhost:3000/people/7", "bare": "undefined", "count": 2 })
         );
         let calls = calls.into_inner().unwrap();
         assert_eq!(calls[0].0, "act");
@@ -1400,9 +1404,13 @@ mod tests {
                 { "by": "role", "role": "button", "name": "Edit", "exact": true },
             ])
         );
-        let glob = regex::Regex::new(calls[1].1["url"]["source"].as_str().unwrap()).unwrap();
+        let scrolled = |call: usize| (&calls[call].1["input"]["dx"], &calls[call].1["input"]["dy"]);
+        assert_eq!(scrolled(1), (&json!(0), &json!(800)));
+        assert_eq!(scrolled(2), (&json!(0), &json!(300)));
+        assert_eq!(scrolled(3), (&json!(0), &json!(-50)));
+        let glob = regex::Regex::new(calls[4].1["url"]["source"].as_str().unwrap()).unwrap();
         assert!(glob.is_match("http://localhost:3000/people/7"));
         assert!(!glob.is_match("http://localhost:3000/people/7/edit"));
-        assert_eq!(calls[2].1["fn"], "(() => document.title)");
+        assert_eq!(calls[5].1["fn"], "(() => document.title)");
     }
 }

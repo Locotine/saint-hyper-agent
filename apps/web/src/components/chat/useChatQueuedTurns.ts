@@ -6,7 +6,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { collapseExpandedComposerCursor, detectComposerTrigger } from "../../composer-logic";
 import { resolveComputerControlMode } from "../../computerControlMode";
 import { type QueuedComposerTurn, useComposerDraftStore } from "../../composerDraftStore";
-import { cloneComposerImageAttachment } from "../../lib/composerSend";
 import {
   armQueuedComposerSteerGate,
   claimQueuedComposerAutoDispatch,
@@ -41,29 +40,13 @@ interface ChatQueuedTurnsInput {
   queuedComposerTurns: ReturnType<typeof useChatComposerDraft>["queuedComposerTurns"];
   activeThread: Thread | undefined;
   promptRef: ReturnType<typeof useChatComposerDraft>["promptRef"];
-  clearComposerDraftContent: ReturnType<typeof useChatComposerDraft>["clearComposerDraftContent"];
-  setComposerDraftPrompt: ReturnType<typeof useChatComposerDraft>["setComposerDraftPrompt"];
+  prependComposerDraftContent: ReturnType<
+    typeof useChatComposerDraft
+  >["prependComposerDraftContent"];
+  discardPromptHistoryNavigationForComposerMutation: ReturnType<
+    typeof useChatComposerDraft
+  >["discardPromptHistoryNavigationForComposerMutation"];
   setDraftThreadContext: ReturnType<typeof useChatComposerDraft>["setDraftThreadContext"];
-  addComposerImagesToDraft: ReturnType<typeof useChatComposerDraft>["addComposerImagesToDraft"];
-  addComposerFilesToDraft: ReturnType<typeof useChatComposerDraft>["addComposerFilesToDraft"];
-  addComposerAssistantSelectionToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerAssistantSelectionToDraft"];
-  addComposerDraftBrowserAnnotations: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerDraftBrowserAnnotations"];
-  addComposerFileCommentToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerFileCommentToDraft"];
-  addComposerTerminalContextsToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerTerminalContextsToDraft"];
-  addComposerPastedTextsToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerPastedTextsToDraft"];
-  addComposerPullRequestContextsToDraft: ReturnType<
-    typeof useChatComposerDraft
-  >["addComposerPullRequestContextsToDraft"];
   updateSelectedComposerSkills: ReturnType<
     typeof useComposerReferences
   >["updateSelectedComposerSkills"];
@@ -114,17 +97,9 @@ export function useChatQueuedTurns({
   queuedComposerTurns,
   activeThread,
   promptRef,
-  clearComposerDraftContent,
-  setComposerDraftPrompt,
+  prependComposerDraftContent,
+  discardPromptHistoryNavigationForComposerMutation,
   setDraftThreadContext,
-  addComposerImagesToDraft,
-  addComposerFilesToDraft,
-  addComposerAssistantSelectionToDraft,
-  addComposerDraftBrowserAnnotations,
-  addComposerFileCommentToDraft,
-  addComposerTerminalContextsToDraft,
-  addComposerPastedTextsToDraft,
-  addComposerPullRequestContextsToDraft,
   updateSelectedComposerSkills,
   updateSelectedComposerMentions,
   setRestoredQueuedSourceProposedPlan,
@@ -219,63 +194,43 @@ export function useChatQueuedTurns({
         return;
       }
       const queuedTurn = retargetQueuedTurnToThreadProvider(queued, activeThread);
-      const nextPrompt = queuedTurn.kind === "chat" ? queuedTurn.prompt : queuedTurn.text;
-      const restoredImages =
-        queuedTurn.kind === "chat" ? queuedTurn.images.map(cloneComposerImageAttachment) : [];
-      const restoredFiles = queuedTurn.kind === "chat" ? queuedTurn.files : [];
-      const restoredAssistantSelections =
-        queuedTurn.kind === "chat" ? queuedTurn.assistantSelections : [];
-      const restoredBrowserAnnotations =
-        queuedTurn.kind === "chat" ? queuedTurn.browserAnnotations : [];
-      const restoredFileComments = queuedTurn.kind === "chat" ? queuedTurn.fileComments : [];
+      const queuedPrompt = queuedTurn.kind === "chat" ? queuedTurn.prompt : queuedTurn.text;
+      const chat = queuedTurn.kind === "chat" ? queuedTurn : null;
+      // What the user is writing now stays, after the queued text.
+      const merged = prependComposerDraftContent(activeThread.id, {
+        prompt: queuedPrompt,
+        images: chat?.images ?? [],
+        files: chat?.files ?? [],
+        nonPersistedImageIds: [],
+        persistedAttachments: [],
+        assistantSelections: chat?.assistantSelections ?? [],
+        browserAnnotations: chat?.browserAnnotations ?? [],
+        terminalContexts: chat?.terminalContexts ?? [],
+        fileComments: chat?.fileComments ?? [],
+        pastedTexts: chat?.pastedTexts ?? [],
+        pullRequestContexts: chat?.pullRequestContexts ?? [],
+        skills: chat?.skills ?? [],
+        mentions: chat?.mentions ?? [],
+      });
+      const nextPrompt = merged.prompt;
       promptRef.current = nextPrompt;
-      clearComposerDraftContent(activeThread.id);
-      setComposerDraftPrompt(activeThread.id, nextPrompt);
+      discardPromptHistoryNavigationForComposerMutation();
+      updateSelectedComposerSkills(merged.skills);
+      updateSelectedComposerMentions(merged.mentions);
       // Editing a queued turn should recreate the same draft state the user queued.
       setDraftThreadContext(activeThread.id, {
         runtimeMode: queuedTurn.runtimeMode,
         interactionMode: queuedTurn.interactionMode,
         ...(queuedTurn.kind === "chat" ? { envMode: queuedTurn.envMode } : {}),
       });
-      if (queuedTurn.kind === "chat") {
-        if (restoredImages.length > 0) {
-          addComposerImagesToDraft(restoredImages);
-        }
-        if (restoredFiles.length > 0) {
-          addComposerFilesToDraft(restoredFiles);
-        }
-        for (const selection of restoredAssistantSelections) {
-          addComposerAssistantSelectionToDraft(selection);
-        }
-        if (restoredBrowserAnnotations.length > 0) {
-          addComposerDraftBrowserAnnotations(activeThread.id, restoredBrowserAnnotations);
-        }
-        for (const comment of restoredFileComments) {
-          addComposerFileCommentToDraft(comment);
-        }
-        if (queuedTurn.terminalContexts.length > 0) {
-          addComposerTerminalContextsToDraft(queuedTurn.terminalContexts);
-        }
-        if (queuedTurn.pastedTexts.length > 0) {
-          addComposerPastedTextsToDraft(queuedTurn.pastedTexts);
-        }
-        addComposerPullRequestContextsToDraft(queuedTurn.pullRequestContexts);
-        updateSelectedComposerSkills(queuedTurn.skills);
-        updateSelectedComposerMentions(queuedTurn.mentions);
-      } else {
-        updateSelectedComposerSkills([]);
-        updateSelectedComposerMentions([]);
+      // A plan the current text already belongs to stays linked.
+      if (chat?.sourceProposedPlan) {
+        setRestoredQueuedSourceProposedPlan(activeThread.id, {
+          threadId: activeThread.id,
+          restoredPrompt: queuedPrompt,
+          sourceProposedPlan: chat.sourceProposedPlan,
+        });
       }
-      setRestoredQueuedSourceProposedPlan(
-        activeThread.id,
-        queuedTurn.kind === "chat" && queuedTurn.sourceProposedPlan
-          ? {
-              threadId: activeThread.id,
-              restoredPrompt: nextPrompt,
-              sourceProposedPlan: queuedTurn.sourceProposedPlan,
-            }
-          : null,
-      );
       setComposerDraftModelSelection(activeThread.id, queuedTurn.modelSelection);
       setComposerDraftRuntimeMode(activeThread.id, queuedTurn.runtimeMode);
       setComposerDraftInteractionMode(activeThread.id, queuedTurn.interactionMode);
@@ -293,25 +248,17 @@ export function useChatQueuedTurns({
     },
     [
       promptRef,
+      prependComposerDraftContent,
+      discardPromptHistoryNavigationForComposerMutation,
       setComposerCursor,
       setComposerTrigger,
       activeThread,
-      addComposerAssistantSelectionToDraft,
-      addComposerDraftBrowserAnnotations,
-      addComposerFileCommentToDraft,
-      addComposerFilesToDraft,
-      addComposerImagesToDraft,
-      addComposerTerminalContextsToDraft,
-      addComposerPastedTextsToDraft,
-      addComposerPullRequestContextsToDraft,
-      clearComposerDraftContent,
       scheduleComposerFocus,
       setDraftThreadContext,
       setRestoredQueuedSourceProposedPlan,
       setComposerDraftInteractionMode,
       setComposerDraftComputerControlMode,
       setComposerDraftModelSelection,
-      setComposerDraftPrompt,
       setComposerDraftRuntimeMode,
       updateSelectedComposerMentions,
       updateSelectedComposerSkills,

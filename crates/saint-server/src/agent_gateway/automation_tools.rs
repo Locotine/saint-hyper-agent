@@ -978,6 +978,7 @@ mod tests {
             thread_id: "t-1".into(),
             turn_id: Some(turn.into()),
             workspace_write: false,
+            background_turn: None,
         };
         agent_gateway::call(state, Some(&caller), name, args)
             .await
@@ -1244,6 +1245,7 @@ mod tests {
             thread_id: "t".into(),
             turn_id: None,
             workspace_write: false,
+            background_turn: None,
         };
         // Hidden groups are left out of `tools/list` and reached through the dispatcher.
         let listed = agent_gateway::definitions(&state, Some(&caller));

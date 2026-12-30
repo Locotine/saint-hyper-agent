@@ -593,13 +593,30 @@ fn codex_shell_excludes(codex_home: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn configure_codex(cmd: &mut tokio::process::Command, connectors: &[(String, String)]) {
-    for (name, url) in connectors {
+/// How long a provider may wait for one tool. Claude Code gives up after a minute when nothing
+/// says otherwise, while a check may run for five and a question to the user stays open for five
+/// and a half.
+pub(crate) const TOOL_CALL_LIMIT: Duration = Duration::from_secs(360);
+
+/// Gives Codex the Saint gateway and the connectors.
+pub(crate) fn configure_codex(
+    cmd: &mut tokio::process::Command,
+    saint_url: &str,
+    connectors: &[(String, String)],
+) {
+    let connectors = connectors
+        .iter()
+        .map(|(name, url)| (name.as_str(), url.as_str()));
+    for (name, url) in std::iter::once(("saint", saint_url)).chain(connectors) {
+        let server = format!("mcp_servers.{name}");
+        let seconds = TOOL_CALL_LIMIT.as_secs();
         cmd.args([
             "-c",
-            &format!("mcp_servers.{name}.url=\"{url}\""),
+            &format!("{server}.url=\"{url}\""),
             "-c",
-            &format!("mcp_servers.{name}.bearer_token_env_var=\"{CODEX_GATEWAY_TOKEN_ENV}\""),
+            &format!("{server}.bearer_token_env_var=\"{CODEX_GATEWAY_TOKEN_ENV}\""),
+            "-c",
+            &format!("{server}.tool_timeout_sec={seconds}"),
         ]);
     }
 }
@@ -971,6 +988,27 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_waits_for_long_tools_of_every_server() {
+        let mut cmd = tokio::process::Command::new("codex");
+        let connectors = [("docs".to_string(), "http://127.0.0.1:1/docs".to_string())];
+        configure_codex(&mut cmd, "http://127.0.0.1:1/mcp", &connectors);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        for (name, path) in [("saint", "mcp"), ("docs", "docs")] {
+            for wanted in [
+                format!("mcp_servers.{name}.url=\"http://127.0.0.1:1/{path}\""),
+                format!("mcp_servers.{name}.bearer_token_env_var=\"{CODEX_GATEWAY_TOKEN_ENV}\""),
+                format!("mcp_servers.{name}.tool_timeout_sec=360"),
+            ] {
+                assert!(args.iter().any(|arg| *arg == wanted), "{wanted}: {args:?}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn remote_auth_failure_preserves_rpc_ids() {

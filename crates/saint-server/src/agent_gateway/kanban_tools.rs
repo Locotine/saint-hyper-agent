@@ -1049,11 +1049,13 @@ mod tests {
             thread_id: "kanban-guard-a".into(),
             turn_id: None,
             workspace_write: false,
+            background_turn: None,
         };
         let b = GatewayCaller {
             thread_id: "kanban-guard-b".into(),
             turn_id: None,
             workspace_write: false,
+            background_turn: None,
         };
         let key = || in_flight_key(&json!({ "threadId": " kanban-guard-card " }), "threadId");
         let held = acquire_write(&a, key()).unwrap();

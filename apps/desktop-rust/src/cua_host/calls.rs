@@ -22,6 +22,8 @@ use super::*;
 /// How long mutating calls are refused after the person pressed Escape.
 const ESCAPE_INPUT_COOLDOWN: Duration = Duration::from_millis(1_500);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The server gives a call 35 seconds to answer, which includes doing it.
+const SERVER_WAITS: Duration = Duration::from_secs(30);
 const CURSOR_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_TRACKED: usize = 256;
 const MAX_LABEL_CHARS: usize = 120;
@@ -79,6 +81,12 @@ impl Task {
 
     fn browser_session(&self) -> String {
         format!("saint-browser-{}", self.thread_id)
+    }
+
+    /// Where the chat's picture of a page is read. Every read replaces the refs of its session,
+    /// so in the agent's own session the picture would take away the refs it is about to use.
+    fn preview_session(&self) -> String {
+        format!("saint-browser-preview-{}", self.thread_id)
     }
 
     /// The driver paints this on the agent's cursor and colours it by it.
@@ -297,6 +305,8 @@ struct Call<'a> {
     args: &'a serde_json::Map<String, Value>,
     task: Option<&'a Task>,
     model_observation: bool,
+    /// A read of a page for the chat's picture, not for the agent.
+    preview: bool,
     mutation: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     foreground: bool,
@@ -497,6 +507,23 @@ impl CuaDriverHost {
         }
     }
 
+    /// Closes every browser the driver opened. They outlive a driver that is only killed.
+    pub(super) async fn close_browsers(&self) {
+        let mut sessions = self.sessions.lock().await;
+        for session in std::mem::take(&mut sessions.live_browsers) {
+            let request = json!({
+                "method": "call",
+                "name": "end_session",
+                "args": { "session": session },
+                "session_id": sessions.control_id,
+            });
+            let _ = self
+                .send_driver_request(&request, false, DRIVER_CANCEL_TIMEOUT)
+                .await;
+            sessions.ended.insert(session);
+        }
+    }
+
     /// Closes the browsers the driver opened for a thread.
     pub(super) async fn end_browser_thread(self: &Arc<Self>, task: &Task) -> String {
         self.end_task(&Task {
@@ -509,6 +536,20 @@ impl CuaDriverHost {
         }
         let label = task.browser_session();
         let mut sessions = self.sessions.lock().await;
+        let preview = task.preview_session();
+        if sessions.live_browsers.remove(&preview) {
+            sessions.ended.insert(preview.clone());
+            let request = json!({
+                "method": "call",
+                "name": "end_session",
+                "args": { "session": preview },
+                "session_id": sessions.control_id,
+            });
+            // It owns no browser, so nothing stays open when this fails.
+            let _ = self
+                .send_driver_request(&request, false, DRIVER_CANCEL_TIMEOUT)
+                .await;
+        }
         if !sessions.live_browsers.remove(&label) {
             return self.build_reply(true, None, None, None);
         }
@@ -626,7 +667,11 @@ impl CuaDriverHost {
         if is_browser_tool(call.name) {
             if let Some(task) = call.task {
                 self.open_control_connection(sessions).await?;
-                let label = task.browser_session();
+                let label = if call.preview {
+                    task.preview_session()
+                } else {
+                    task.browser_session()
+                };
                 if sessions.ended.contains(&label) {
                     let control = sessions.control_id.clone();
                     self.start_session(&label, Some(&control)).await?;
@@ -851,6 +896,8 @@ impl CuaDriverHost {
                 task: task.as_ref(),
                 model_observation: request.get("modelObservation").and_then(Value::as_bool)
                     == Some(true),
+                preview: name == "get_browser_state"
+                    && request.get("preview").and_then(Value::as_bool) == Some(true),
                 mutation,
                 foreground,
                 epoch: ctrl.desktop_epoch,
@@ -864,9 +911,36 @@ impl CuaDriverHost {
             self.arm_stop_key();
         }
 
+        // The desktop may ask the person here, for minutes, and other chats go on meanwhile.
+        #[cfg(target_os = "linux")]
+        if linux_input::is_wayland() && is_real_input(name, args, foreground) {
+            if let Some(refusal) = self.recovery_refusal(&call) {
+                return self.refuse(refusal);
+            }
+            if let Err(refusal) = self.input_plan(&call) {
+                return self.refuse(refusal);
+            }
+            let mut epoch = self.epoch.subscribe();
+            let opened = tokio::select! {
+                opened = self.real_input.open(self.stops_input()) => opened,
+                () = self.until_stopped(&call) => return self.not_dispatched(CANCELLED),
+                _ = epoch.wait_for(|now| *now != call.epoch) => {
+                    return self.not_dispatched(CANCELLED);
+                }
+            };
+            if let Err(refusal) = opened {
+                return self.refuse(refusal);
+            }
+        }
+
+        let queued = Instant::now();
         let mut sessions = self.sessions.lock().await;
-        if self.control_state().desktop_epoch != call.epoch {
+        if self.control_state().desktop_epoch != call.epoch || self.task_is_stopped(task.as_ref()) {
             return self.not_dispatched(CANCELLED);
+        }
+        // The server has hung up by now, and the agent was told that nothing answered.
+        if mutation && !foreground && queued.elapsed() > SERVER_WAITS {
+            return self.not_dispatched("The computer was busy for too long. Nothing was sent.");
         }
         if let Err(error) = self.ensure_driver_ready_and_handshaken().await {
             return self.not_dispatched(message_of(error));
@@ -1164,31 +1238,18 @@ impl CuaDriverHost {
                 )));
             }
         }
-        let picture = {
-            let ctrl = self.control_state();
-            ctrl.screen_picture
-                .filter(|(_, epoch)| *epoch == ctrl.desktop_epoch)
-        };
-        let picture = picture.map(|(size, _)| size);
-        let plan = or_refuse!(linux_input::Plan::new(call.name, call.args, picture));
+        let (plan, picture) = or_refuse!(self.input_plan(call));
         let mut epoch = self.epoch.subscribe();
-        let on_stop = {
-            let host = Arc::downgrade(self);
-            Arc::new(move || {
-                if let Some(host) = host.upgrade() {
-                    host.emergency_stop();
-                }
-            })
-        };
         let ready = async {
-            let stop_key = self.real_input.open(on_stop).await?;
+            let stop_key = self.real_input.open(self.stops_input()).await?;
+            let mut keyboard = None;
             if matches!(call.name, "type_text" | "press_key") {
-                self.access.keyboard_is_at(call.args).await?;
+                keyboard = Some(self.access.keyboard_is_at(call.args).await?);
             } else {
                 self.step_aside().await;
             }
             self.access.no_prompt_is_open().await?;
-            Ok(stop_key)
+            Ok((stop_key, keyboard))
         };
         // The desktop's own question can stay open for long, and a stop must not wait for it.
         let ready = tokio::select! {
@@ -1197,18 +1258,76 @@ impl CuaDriverHost {
                 return Err(CallFailure::Interrupted { dispatched: false });
             }
         };
-        let stop_key = or_refuse!(ready);
-        let end = self.real_input.run(plan, picture, epoch, call.epoch).await;
+        let (stop_key, keyboard) = or_refuse!(ready);
+        let look = || -> linux_input::LookResult<'_> {
+            Box::pin(async {
+                match &keyboard {
+                    Some(keyboard) => self.access.keyboard_stays_at(keyboard, call.args).await,
+                    None => Ok(()),
+                }
+            })
+        };
+        let screens = self.screens();
+        let end = self
+            .real_input
+            .run(plan, picture, epoch, call.epoch, screens, &look);
+        let end = end.await;
 
         match or_refuse!(end) {
             linux_input::End::Done => Ok(Ok(linux_input::sent(stop_key))),
             linux_input::End::Stopped(dispatched) => Err(CallFailure::Interrupted { dispatched }),
+            linux_input::End::Moved(reason) => Err(CallFailure::Unanswered(format!(
+                "Only the first part of the text was typed. {reason} Look at the desktop to see how far it came, and do not repeat the whole text."
+            ))),
             linux_input::End::Failed(error) => {
                 Err(CallFailure::Unanswered(format!(
                     "The desktop did not take all of the input: {error}. Look at it before deciding what to do next, and do not repeat the action."
                 )))
             }
         }
+    }
+
+    /// The steps of the input, and the size of the picture its places were taken from.
+    #[cfg(target_os = "linux")]
+    fn input_plan(
+        &self,
+        call: &Call<'_>,
+    ) -> Result<(linux_input::Plan, Option<(f64, f64)>), Refusal> {
+        let picture = {
+            let ctrl = self.control_state();
+            ctrl.screen_picture
+                .filter(|(_, epoch)| *epoch == ctrl.desktop_epoch)
+        };
+        let picture = picture.map(|(size, _)| size);
+        linux_input::Plan::new(call.name, call.args, picture).map(|plan| (plan, picture))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stops_input(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let host = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(host) = host.upgrade() {
+                host.emergency_stop();
+            }
+        })
+    }
+
+    /// Ends once the chat of this call was stopped. Before its input starts, a stop changes
+    /// nothing else.
+    #[cfg(target_os = "linux")]
+    async fn until_stopped(&self, call: &Call<'_>) {
+        while !self.task_is_stopped(call.task) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// How many screens there are. Not knowing counts as several.
+    #[cfg(target_os = "linux")]
+    fn screens(&self) -> usize {
+        let app = self.app_handle.lock().ok().and_then(|app| app.clone());
+        app.map_or(1, |app| {
+            app.available_monitors().map_or(2, |screens| screens.len())
+        })
     }
 
     /// Takes Saint's windows out of the way, so that no click of an agent can land on them, least

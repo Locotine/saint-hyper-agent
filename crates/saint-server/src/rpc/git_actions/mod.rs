@@ -30,7 +30,10 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 
 pub(super) use pull_request_thread::prepare as prepare_pull_request_thread;
-pub(super) use thread_handoff::{run as handoff_thread, Request as ThreadHandoff};
+pub(super) use thread_handoff::{
+    recover as recover_handoff, run as handoff_thread, Journal as HandoffJournal, Recovered,
+    Request as ThreadHandoff,
+};
 
 const FINISHED_ACTIONS: usize = 256;
 const EXAMPLES_LIMIT: Duration = Duration::from_secs(3);

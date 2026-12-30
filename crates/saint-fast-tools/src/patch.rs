@@ -374,6 +374,16 @@ pub fn execute_patch_lines(
     });
 
     let mut next_lines = split.lines.clone();
+    let mut next_eols = split.line_eols.clone();
+    // New lines end like the ones they replace, or like the line next to them.
+    let (line_eols, eol) = (&split.line_eols, split.eol);
+    let endings = |from: usize, count: usize, replaced: usize| {
+        let ending = move |n: usize| {
+            let at = from + n.min(replaced.saturating_sub(1));
+            line_eols.get(at).copied().unwrap_or(eol)
+        };
+        (0..count).map(ending).collect::<Vec<_>>()
+    };
     let mut lines_added = 0usize;
     let mut lines_removed = 0usize;
 
@@ -386,16 +396,22 @@ pub fn execute_patch_lines(
                 lines_removed += removed;
                 lines_added += op.new_lines.len();
                 next_lines.splice(start_idx..end_idx, op.new_lines.iter().cloned());
+                let eols = endings(start_idx, op.new_lines.len(), removed);
+                next_eols.splice(start_idx..end_idx, eols);
             }
             LineOpKind::InsertAfter => {
                 let insert_idx = op.start_line;
                 lines_added += op.new_lines.len();
                 next_lines.splice(insert_idx..insert_idx, op.new_lines.iter().cloned());
+                let eols = endings(insert_idx.saturating_sub(1), op.new_lines.len(), 1);
+                next_eols.splice(insert_idx..insert_idx, eols);
             }
             LineOpKind::InsertBefore => {
                 let insert_idx = op.start_line - 1;
                 lines_added += op.new_lines.len();
                 next_lines.splice(insert_idx..insert_idx, op.new_lines.iter().cloned());
+                let eols = endings(insert_idx, op.new_lines.len(), 1);
+                next_eols.splice(insert_idx..insert_idx, eols);
             }
         }
     }
@@ -408,6 +424,7 @@ pub fn execute_patch_lines(
     let next_text = join_file_text(&SplitFileText {
         bom: split.bom,
         eol: split.eol,
+        line_eols: next_eols,
         trailing_newline,
         lines: next_lines,
     });

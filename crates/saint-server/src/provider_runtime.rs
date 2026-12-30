@@ -1426,17 +1426,11 @@ where
         .unwrap_or_else(|| params.state.config.home_dir.join(".codex"));
     cmd.envs(params.environment.iter().map(|(name, value)| (name, value)));
     if let (Some(url), Some(token)) = (params.fast_tools_mcp_url, params.fast_tools_mcp_token) {
-        cmd.args([
-            "-c",
-            &format!(
-                "mcp_servers.saint.url={}",
-                serde_json::to_string(url).unwrap_or_default()
-            ),
-            "-c",
-            "mcp_servers.saint.bearer_token_env_var=\"SAINT_AGENT_GATEWAY_TOKEN\"",
-        ]);
-        cmd.env(crate::rpc::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV, token);
-        crate::rpc::server_and_provider::mcp::configure_codex(&mut cmd, params.connectors);
+        cmd.env(
+            crate::rpc::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV,
+            token,
+        );
+        crate::rpc::server_and_provider::mcp::configure_codex(&mut cmd, url, params.connectors);
         crate::rpc::server_and_provider::mcp::exclude_gateway_token_from_codex_shells(
             &mut cmd,
             &codex_home,
@@ -2258,9 +2252,7 @@ where
     if !initialized {
         return CodexTurnOutcome::FallbackToExec(stderr_out.trim().to_string());
     }
-    if !accumulated_text.is_empty() || segment.sealed_any {
-        return CodexTurnOutcome::Completed;
-    }
+    // Codex says when a turn is complete. Text without that is the part before a crash.
     CodexTurnOutcome::Failed(if stderr_out.trim().is_empty() {
         "Codex app-server closed before completing the turn.".to_string()
     } else {

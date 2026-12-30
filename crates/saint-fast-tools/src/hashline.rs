@@ -86,7 +86,10 @@ pub fn parse_anchor(anchor: &str) -> Option<ParsedAnchor> {
 #[derive(Debug, Clone)]
 pub struct SplitFileText {
     pub bom: bool,
+    /// The ending of new lines.
     pub eol: &'static str,
+    /// The ending of each line, which one file may mix.
+    pub line_eols: Vec<&'static str>,
     pub trailing_newline: bool,
     pub lines: Vec<String>,
 }
@@ -100,6 +103,7 @@ pub fn split_file_text(raw: &str) -> SplitFileText {
         return SplitFileText {
             bom,
             eol: "\n",
+            line_eols: Vec::new(),
             trailing_newline: false,
             lines: Vec::new(),
         };
@@ -119,13 +123,21 @@ pub fn split_file_text(raw: &str) -> SplitFileText {
     } else {
         body
     };
-    let lines = trimmed
+    let lines: Vec<String> = trimmed
         .split('\n')
         .map(|segment| segment.strip_suffix('\r').unwrap_or(segment).to_string())
         .collect();
+    let mut line_eols: Vec<&'static str> = body
+        .split_inclusive('\n')
+        .map(|line| if line.ends_with("\r\n") { "\r\n" } else { "\n" })
+        .collect();
+    if let Some(last) = line_eols.last_mut().filter(|_| !trailing_newline) {
+        *last = eol;
+    }
     SplitFileText {
         bom,
         eol,
+        line_eols,
         trailing_newline,
         lines,
     }
@@ -140,13 +152,10 @@ pub fn join_file_text(parts: &SplitFileText) -> String {
         return out;
     }
     for (idx, line) in parts.lines.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(parts.eol);
-        }
         out.push_str(line);
-    }
-    if parts.trailing_newline {
-        out.push_str(parts.eol);
+        if idx + 1 < parts.lines.len() || parts.trailing_newline {
+            out.push_str(parts.line_eols.get(idx).unwrap_or(&parts.eol));
+        }
     }
     out
 }
@@ -159,6 +168,23 @@ pub fn is_likely_binary_bytes(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_line_keeps_its_own_ending() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "a\r\nb",
+            "a\nb\r\nc\n\r\n",
+            "\u{FEFF}a\r\nb\nc\r\n",
+            "\n\n",
+        ] {
+            let split = split_file_text(text);
+            assert_eq!(split.lines.len(), split.line_eols.len(), "{text:?}");
+            assert_eq!(join_file_text(&split), text, "{text:?}");
+        }
+    }
 
     #[test]
     fn anchors_are_read_as_models_write_them() {

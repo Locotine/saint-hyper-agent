@@ -41,6 +41,11 @@ function CommentingHarness() {
         onMouseLeave={commenting.onContainerMouseLeave}
       >
         <span className="line">Source line</span>
+        <pre className="editor-file-viewer__plain" style={{ lineHeight: "20px", margin: 0 }}>
+          <code data-line-numbers={"1\n2\n3\n4"} style={{ display: "block" }}>
+            {"one\ntwo\nthree\n"}
+          </code>
+        </pre>
       </div>
       <output aria-label="Active comment">
         {commenting.activeLine ? `${resetKey}:${commenting.activeLine.lineNumber}` : "none"}
@@ -81,6 +86,19 @@ describe("useFileLineCommenting", () => {
     await page.getByRole("button", { name: "Open A" }).click();
 
     await expect.element(page.getByLabelText("Active comment")).toHaveTextContent("none");
+  });
+
+  it("tells the lines of a long file, which is one text, by the height of the pointer", async () => {
+    await render(<CommentingHarness />);
+    const code = page.getByText("three");
+    const hovered = page.getByLabelText("Hovered line");
+
+    await code.hover({ position: { x: 5, y: 50 } });
+    await expect.element(hovered).toHaveTextContent("a.ts:3");
+    await code.hover({ position: { x: 5, y: 25 } });
+    await expect.element(hovered).toHaveTextContent("a.ts:2");
+    await code.hover({ position: { x: 5, y: 2 } });
+    await expect.element(hovered).toHaveTextContent("a.ts:1");
   });
 
   it("clears a hovered line across disable and re-enable", async () => {

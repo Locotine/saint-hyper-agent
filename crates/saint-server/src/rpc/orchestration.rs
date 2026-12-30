@@ -1513,7 +1513,9 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             sidechat::ensure_sidechat_executable(&state, cmd_type, thread_id)?;
-            if cache_review::is_open(&state, thread_id) {
+            // Only what already waited when the server started may wait behind a review.
+            let behind_review = cache_review::is_open(&state, thread_id);
+            if behind_review && payload["behindReview"] != true {
                 return Err(RpcError::with_code(
                     format!("Orchestration command invariant failed ({cmd_type}): Answer the Claude cache review of the message that is waiting first."),
                     "ORCHESTRATION_COMMAND_REJECTED",
@@ -1739,7 +1741,7 @@ pub(crate) async fn dispatch_command_scoped(
             let mut attachments = payload["message"]["attachments"].clone();
             saint_sqlite::repo::with_selection_ids(&mut attachments, &message_id);
             let attachments = attachments.as_array().cloned().unwrap_or_default();
-            let skills = payload
+            let mut skills = payload
                 .pointer("/message/skills")
                 .and_then(Value::as_array)
                 .cloned()
@@ -1768,6 +1770,16 @@ pub(crate) async fn dispatch_command_scoped(
                     .filter(|s| matches!(*s, "user" | "automation" | "agent"))
                     .unwrap_or("user"),
             );
+            // The composer attaches the skill a person calls; agents and automations only write it.
+            if skills.is_empty() && dispatch_origin != Some("user") {
+                skills = crate::rpc::server_and_provider::called_skill(
+                    &state,
+                    &provider,
+                    effective_cwd.as_deref(),
+                    message_text,
+                )
+                .await;
+            }
             let assistant_delivery_mode = payload
                 .get("assistantDeliveryMode")
                 .and_then(Value::as_str)
@@ -1822,10 +1834,12 @@ pub(crate) async fn dispatch_command_scoped(
 
             // A turn that is starting or saving its results counts too: a second one beside it
             // would settle or overwrite the first.
-            let active_turn_running = !state.turn_runtime.occupy(thread_id, &turn_id);
+            let active_turn_running =
+                behind_review || !state.turn_runtime.occupy(thread_id, &turn_id);
             // The app took the thread for idle and offered no choice, so the running turn gets
             // the message if it can take one.
             let seemed_idle = active_turn_running
+                && !behind_review
                 && startup_recovery::restore_live_turn(&state, thread_id).await;
 
             // Whoever sends these acts on the result of the turn, not on what follows it.
@@ -1974,25 +1988,29 @@ pub(crate) async fn dispatch_command_scoped(
                 let full_prompt = full_prompt + &delegated;
                 // Saved before the running turn can take it from the queue, or its start would be
                 // recorded first and the message would be sent again by the next server.
+                let mut queued = json!({
+                    "threadId": thread_id,
+                    "messageId": message_id,
+                    "turnId": turn_id,
+                    "position": state.turn_runtime.queued_turn_count(thread_id).await + 1,
+                    "intoLiveTurn": into_live_turn,
+                    "modelSelection": effective_model_selection,
+                    "runtimeMode": effective_runtime_mode,
+                    "interactionMode": effective_interaction_mode,
+                    "dispatchMode": dispatch_mode,
+                    "dispatchOrigin": dispatch_origin,
+                    "createdAt": now,
+                });
+                if let Some(plan) = &source_proposed_plan {
+                    queued["sourceProposedPlan"] = plan.clone();
+                }
                 let queued_seq = emit_domain_event(
                     &state,
                     "thread",
                     thread_id,
                     "thread.turn-queued",
                     command_id,
-                    json!({
-                        "threadId": thread_id,
-                        "messageId": message_id,
-                        "turnId": turn_id,
-                        "position": state.turn_runtime.queued_turn_count(thread_id).await + 1,
-                        "intoLiveTurn": into_live_turn,
-                        "modelSelection": effective_model_selection,
-                        "runtimeMode": effective_runtime_mode,
-                        "interactionMode": effective_interaction_mode,
-                        "dispatchMode": dispatch_mode,
-                        "dispatchOrigin": dispatch_origin,
-                        "createdAt": now,
-                    }),
+                    queued,
                 );
                 if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
                     let saved =
@@ -2044,7 +2062,9 @@ pub(crate) async fn dispatch_command_scoped(
                     cancel_active_turn(&state, thread_id).await;
                 }
                 // The turn ahead may have ended before this one was in the queue.
-                if state.turn_runtime.occupy(thread_id, &turn_id) {
+                if !cache_review::is_open(&state, thread_id)
+                    && state.turn_runtime.occupy(thread_id, &turn_id)
+                {
                     let next = state.turn_runtime.next_turn(thread_id, &turn_id).await;
                     if let Some(next) = next {
                         start_queued_turn_execution(state.clone(), thread_id, next);
@@ -5620,13 +5640,14 @@ struct FastToolsMcpTurnConfig {
 impl FastToolsMcpTurnConfig {
     /// Between turns the token of a live Claude process has no turn to act for: requests still
     /// running are cancelled (TypeScript `cancelAgentGatewayTurn`) and it loses write access.
-    /// Background tasks may finish the requests they are at.
+    /// Background tasks keep the workspace files and the connectors until the last one ends.
     fn suspend(&self, tasks_go_on: bool) {
         self.update_grant(|grant| {
-            grant.writable = false;
+            grant.writable &= tasks_go_on;
             if let Some(caller) = &mut grant.caller {
-                caller.turn_id = None;
-                caller.workspace_write = false;
+                let turn = caller.turn_id.take();
+                caller.background_turn = turn.filter(|_| tasks_go_on);
+                caller.workspace_write &= tasks_go_on;
             }
         });
         if !tasks_go_on {
@@ -5702,8 +5723,9 @@ fn prepare_fast_tools_mcp_config(
         Vec::new()
     };
     let claude_servers = (provider == "claudeAgent").then(|| {
+        let limit = super::server_and_provider::mcp::TOOL_CALL_LIMIT.as_millis() as u64;
         let server = |url: &str| {
-            json!({ "type": "http", "url": url,
+            json!({ "type": "http", "url": url, "timeout": limit,
                 "headers": { "Authorization": format!("Bearer {token}") } })
         };
         let mut servers = json!({ "saint": server(&url) });
@@ -6096,17 +6118,15 @@ fn build_provider_command(
                 cmd.args(["-c", &format!("model_reasoning_effort={eff}")]);
             }
             if let Some(mcp) = fast_tools_mcp {
-                cmd.args([
-                    "-c",
-                    &format!(
-                        "mcp_servers.saint.url={}",
-                        serde_json::to_string(&mcp.url).unwrap_or_default()
-                    ),
-                    "-c",
-                    "mcp_servers.saint.bearer_token_env_var=\"SAINT_AGENT_GATEWAY_TOKEN\"",
-                ]);
-                cmd.env(super::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV, &mcp.token);
-                super::server_and_provider::mcp::configure_codex(&mut cmd, &mcp.connectors);
+                cmd.env(
+                    super::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV,
+                    &mcp.token,
+                );
+                super::server_and_provider::mcp::configure_codex(
+                    &mut cmd,
+                    &mcp.url,
+                    &mcp.connectors,
+                );
                 let codex_home =
                     crate::provider_accounts::codex_home(config, settings, instance_id)
                         .ok()
@@ -6493,6 +6513,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 thread_id: req.thread_id.clone(),
                 turn_id: Some(req.turn_id.clone()),
                 workspace_write: writable,
+                background_turn: None,
             }),
             claude_rejects(&bin_path, SET_MCP_SERVERS),
         )
@@ -8450,7 +8471,13 @@ async fn take_turn_start_picture(
 /// Starts the next queued turn, or goes on with the thread's goal.
 async fn start_next_turn(req: &LiveTurnRequest, completed: bool) {
     let (state, thread_id) = (&req.state, &req.thread_id);
-    let next = state.turn_runtime.next_turn(thread_id, &req.turn_id).await;
+    // The compaction of a review ends here too; the message it was for goes first.
+    let next = if cache_review::is_open(state, thread_id) {
+        state.turn_runtime.release(thread_id, &req.turn_id);
+        None
+    } else {
+        state.turn_runtime.next_turn(thread_id, &req.turn_id).await
+    };
     let followed = next.is_some();
     if let Some(next) = next {
         start_queued_turn_execution(state.clone(), thread_id, next);
@@ -8717,6 +8744,8 @@ mod search_tests {
                         .unwrap();
                 let server = &json["mcpServers"]["saint"];
                 assert_eq!(server["url"], config.url);
+                // Without it Claude Code drops every call that takes over a minute.
+                assert_eq!(server["timeout"], 360_000);
                 assert_eq!(
                     server["headers"]["Authorization"],
                     format!("Bearer {}", config.token)
@@ -9062,6 +9091,16 @@ mod ts_parity_tests {
             dispatch_command(state.clone(), send(id)).await.unwrap();
         }
         assert_eq!(waiting(), ["m-1", "m-2", "m-3"]);
+        // One of them carries a plan out.
+        let plan = json!({ "id": "plan-1", "turnId": null, "planMarkdown": "# Plan",
+            "implementedAt": null, "implementationThreadId": null,
+            "createdAt": now_iso(), "updatedAt": now_iso() });
+        crate::proposed_plans::upsert(&state, "t", plan);
+        let source = json!({ "threadId": "t", "planId": "plan-1" });
+        let mut carries_out = send("m-3");
+        carries_out["commandId"] = json!("again");
+        carries_out["sourceProposedPlan"] = source.clone();
+        dispatch_command(state.clone(), carries_out).await.unwrap();
 
         // The next server puts them back in the same order, and each keeps one row.
         let next = AppState {
@@ -9074,6 +9113,9 @@ mod ts_parity_tests {
         let first = next.turn_runtime.pop_next_queued_turn("t").await.unwrap();
         assert_eq!((first.message_id.as_str(), first.runtime_mode.as_str()), ("m-1", "approval-required"));
         assert!(first.prompt.contains("m-1"));
+        next.turn_runtime.pop_next_queued_turn("t").await.unwrap();
+        let third = next.turn_runtime.pop_next_queued_turn("t").await.unwrap();
+        assert_eq!(third.source_proposed_plan, Some(source));
 
         // A message whose turn started does not wait, even if its row was not updated in time.
         {

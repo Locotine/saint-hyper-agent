@@ -245,6 +245,7 @@ mod tests {
             thread_id: "t-1".into(),
             turn_id: Some("t-1:turn".into()),
             workspace_write: true,
+            background_turn: None,
         };
         assert_eq!(
             context_pressure_hint(&state, Some(&caller), "saint_context"),

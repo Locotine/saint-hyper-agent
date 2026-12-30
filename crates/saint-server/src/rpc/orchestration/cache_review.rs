@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{
-    client_thread_commands::set_claude_cache_review, emit_shell_thread_upserted, load_claude_state,
-    load_settings, now_iso, start_queued_turn_execution,
+    announce_message, client_thread_commands::set_claude_cache_review, emit_shell_thread_upserted,
+    load_claude_state, load_settings, now_iso, start_queued_turn_execution,
 };
 use crate::{claude_cache, provider_runtime::QueuedTurnItem, rpc::RpcError, AppState};
 
@@ -133,18 +133,64 @@ fn send(state: &Arc<AppState>, thread_id: &str, turn: QueuedTurnItem) {
     start_queued_turn_execution(state.clone(), thread_id, turn);
 }
 
+/// The first message that waited behind a cancelled review goes on. The cache is as cold as before,
+/// so it is asked about in its turn.
+fn go_on(state: &Arc<AppState>, thread_id: &str, source: i64) {
+    let (state, thread_id) = (state.clone(), thread_id.to_string());
+    tokio::spawn(async move {
+        let turn_id = Uuid::new_v4().to_string();
+        if !state.turn_runtime.occupy(&thread_id, &turn_id) {
+            return;
+        }
+        let Some(turn) = state.turn_runtime.next_turn(&thread_id, &turn_id).await else {
+            return;
+        };
+        let origin = turn.dispatch_origin.as_deref();
+        let Some(assessment) = needed(
+            &state,
+            &thread_id,
+            &turn.model_selection,
+            &turn.prompt,
+            origin,
+        ) else {
+            start_queued_turn_execution(state, &thread_id, turn);
+            return;
+        };
+        state.turn_runtime.release(&thread_id, &turn_id);
+        let held = hold(&state, &thread_id, turn.clone(), source, &assessment);
+        match held {
+            Ok(sequence) => {
+                if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+                    let saved = db.promote_waiting_message(&thread_id, &turn.message_id);
+                    super::warn_unsaved("queue state", saved);
+                }
+                announce_message(&state, &thread_id, &turn, json!({}));
+                emit_shell_thread_upserted(&state, &thread_id, sequence);
+            }
+            Err(error) => {
+                tracing::warn!(thread_id, error = %error.message, "cache review not saved");
+            }
+        }
+    });
+}
+
 /// Carries out the user's answer to `review`.
 pub(super) fn answer(state: &Arc<AppState>, thread_id: &str, review: &Value, decision: &str) {
+    let source = review["sourceEventSequence"].as_i64().unwrap_or_default();
     let Some(turn) = take(state, thread_id, review) else {
         if decision == "cancel" {
             publish(state, thread_id, &Value::Null);
+            go_on(state, thread_id, source);
         } else {
             fail(state, thread_id, review, UNAVAILABLE);
         }
         return;
     };
     match decision {
-        "cancel" => publish(state, thread_id, &Value::Null),
+        "cancel" => {
+            publish(state, thread_id, &Value::Null);
+            go_on(state, thread_id, source);
+        }
         "compact" => {
             let compaction = QueuedTurnItem {
                 waits_for_tasks: false,

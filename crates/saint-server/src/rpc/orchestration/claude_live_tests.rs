@@ -753,6 +753,7 @@ async fn kid_status(f: &Fixture) -> Value {
         thread_id: THREAD.into(),
         turn_id: None,
         workspace_write: false,
+        background_turn: None,
     };
     let args = json!({ "threadId": KID });
     let read = crate::agent_gateway::call(&f.state, Some(&caller), "saint_read_thread", args);
@@ -1040,6 +1041,47 @@ async fn a_turn_whose_answer_was_not_saved_does_not_end_well() {
     run_sql("DROP TRIGGER disk_full");
     f.run("two", json!({})).await;
     assert_eq!(turn()["state"], "completed");
+}
+
+/// The composer attaches the skill a person calls; nobody does that for an agent or automation.
+#[tokio::test]
+async fn a_skill_called_by_an_agent_or_automation_reaches_the_provider() {
+    let f = fixture();
+    let last_prompt = || f.log("prompt").pop().unwrap().1.to_string();
+    for origin in ["agent", "automation"] {
+        f.run(
+            "/options where to store it",
+            json!({ "dispatchOrigin": origin }),
+        )
+        .await;
+        let prompt = last_prompt();
+        assert!(
+            prompt.contains("<skill name=\\\"options\\\""),
+            "{origin}: {prompt}"
+        );
+        assert!(prompt.contains("/options where to store it"), "{prompt}");
+    }
+    for text in [
+        "/nothing-by-this-name here",
+        "use /options here",
+        "/optionsand more",
+    ] {
+        f.run(text, json!({ "dispatchOrigin": "agent" })).await;
+        assert!(!last_prompt().contains("<skill"), "{text}");
+    }
+    // What a person sends is attached, or left out, by the composer.
+    f.run("/options as text", json!({})).await;
+    assert!(!last_prompt().contains("<skill"));
+
+    let mut settings = crate::rpc::server_and_provider::load_settings(&f.state);
+    settings["skills"] = json!({ "disabled": ["options"] });
+    crate::rpc::server_and_provider::save_settings(&f.state, &settings).unwrap();
+    f.run(
+        "/options switched off",
+        json!({ "dispatchOrigin": "agent" }),
+    )
+    .await;
+    assert!(!last_prompt().contains("<skill"));
 }
 
 #[tokio::test]
@@ -1549,4 +1591,134 @@ async fn an_expired_login_ends_the_turn_with_its_code_and_keeps_the_conversation
         f.payloads("turn.completed").pop().unwrap()["state"],
         "completed"
     );
+}
+
+/// The messages that waited when the server ended are all sent, also when the first one has to be
+/// reviewed; one that cannot be sent goes with the next message.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_that_waited_for_a_restart_wait_behind_a_review() {
+    let mut f = fixture();
+    let settings = json!({ "providers": { "claudeAgent": {
+        "binaryPath": f.cli, "confirmColdCacheResume": true } } });
+    std::fs::write(&f.state.config.settings_path, settings.to_string()).unwrap();
+    fn review(f: &Fixture) -> Value {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let shell = db.get_thread_shell_json(THREAD).unwrap().unwrap();
+        shell["claudeCacheReview"].clone()
+    }
+    async fn answer(f: &Fixture, decision: &str) {
+        let review = review(f);
+        let command = json!({ "type": "thread.claude-cache.respond", "threadId": THREAD,
+            "commandId": Uuid::new_v4().to_string(), "reviewId": review["reviewId"],
+            "messageId": review["messageId"], "decision": decision, "createdAt": now_iso() });
+        dispatch_command(f.state.clone(), command).await.unwrap();
+    }
+    f.run("one", json!({})).await;
+    assert!(f.state.turn_runtime.occupy(THREAD, "busy"));
+    for text in ["two", "three", "four"] {
+        f.send(text, json!({ "dispatchMode": "queue" })).await;
+    }
+    {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let (_, cursor) = db.get_provider_session_binding(THREAD).unwrap().unwrap();
+        let mut seen = cursor["claudeCache"].clone();
+        for at in ["observedAt", "lastResponseAt", "cacheReferenceAt"] {
+            seen[at] = json!("2026-01-01T00:00:00.000Z");
+        }
+        seen["contextTokens"] = json!(150_000);
+        db.set_provider_cursor_field(THREAD, "claudeAgent", "claudeCache", &seen)
+            .unwrap();
+    }
+    f.state = Arc::new(AppState::from_config((*f.state.config).clone()));
+    startup_recovery::send_waiting_messages(&f.state).await;
+    let first = review(&f);
+    assert_eq!(first["status"], "pending");
+    assert_eq!(f.state.turn_runtime.queued_turn_count(THREAD).await, 2);
+
+    // Without the first message the next one meets the same cold cache.
+    answer(&f, "cancel").await;
+    f.wait("the next review", |f| {
+        let next = review(f);
+        next.is_object() && next["reviewId"] != first["reviewId"]
+    })
+    .await;
+    assert_ne!(review(&f)["messageId"], first["messageId"]);
+    // The compaction ends without the last message slipping in before the reviewed one.
+    answer(&f, "compact").await;
+    f.wait("both", |f| {
+        f.log("prompt").len() == 4 && f.turns_completed() == 4
+    })
+    .await;
+    let sent: Vec<Value> = f.log("prompt").into_iter().map(|(_, text)| text).collect();
+    assert_eq!(sent[1], "/compact");
+    assert!(
+        sent[2].to_string().contains("three") && sent[3].to_string().contains("four"),
+        "{sent:?}"
+    );
+    assert!(review(&f).is_null());
+
+    // Its plan is gone, so this one is refused at the start.
+    assert!(f.state.turn_runtime.occupy(THREAD, "busy"));
+    f.send("five", json!({ "dispatchMode": "queue" })).await;
+    {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let sql = "UPDATE orchestration_events SET payload_json = json_set(payload_json, '$.sourceProposedPlan', json(?1)) WHERE event_type = 'thread.turn-queued' AND sequence = (SELECT MAX(sequence) FROM orchestration_events WHERE event_type = 'thread.turn-queued')";
+        let gone = json!({ "threadId": THREAD, "planId": "gone" }).to_string();
+        assert_eq!(db.connection().execute(sql, [gone]).unwrap(), 1);
+    }
+    f.state = Arc::new(AppState::from_config((*f.state.config).clone()));
+    startup_recovery::send_waiting_messages(&f.state).await;
+    let told = f.payloads("runtime.error").pop().unwrap();
+    assert!(
+        told["message"].as_str().unwrap().contains("was not sent"),
+        "{told}"
+    );
+    f.send("six", json!({})).await;
+    f.wait("six", |f| f.log("prompt").len() == 5).await;
+    let last = f.log("prompt").pop().unwrap().1.to_string();
+    assert!(last.contains("five") && last.contains("six"), "{last}");
+}
+
+/// A subagent that goes on after the answer keeps the files and connectors, and only these.
+#[tokio::test]
+async fn background_tasks_keep_their_write_access_until_the_last_one_ends() {
+    let f = fixture();
+    f.use_hub(&f.root.join("ws"));
+    let launch = json!([
+        [{ "type": "system", "subtype": "background_tasks_changed", "tasks": [{ "task_id": "b" }] }],
+        [{ "type": "system", "subtype": "background_tasks_changed", "tasks": [] }],
+    ]);
+    f.run(&format!("launch {launch}"), json!({})).await;
+    f.wait("idle", Fixture::idle).await;
+    let token = f.log("token")[0].1.as_str().unwrap().to_string();
+    let grant = || f.state.fast_tools_grants.lock().unwrap()[&token].clone();
+    let caller = grant().caller.unwrap();
+    assert!(grant().writable && caller.workspace_write && caller.turn_id.is_none());
+    let call = |name: &'static str, args: Value| {
+        let (state, caller) = (f.state.clone(), caller.clone());
+        async move {
+            let result = crate::agent_gateway::call(&state, Some(&caller), name, args).await;
+            let result = result.unwrap();
+            result["isError"] == true
+        }
+    };
+    assert!(
+        !call(
+            "saint_write_file",
+            json!({ "path": "late.txt", "content": "x" })
+        )
+        .await
+    );
+    assert!(
+        call(
+            "saint_set_thread_title",
+            json!({ "threadId": THREAD, "title": "x" })
+        )
+        .await
+    );
+
+    std::fs::write(format!("{}.go", f.cli.display()), "").unwrap();
+    f.wait("the end of the task", |_| !grant().writable).await;
+    let caller = grant().caller.unwrap();
+    assert!(!caller.workspace_write && caller.background_turn.is_none());
 }

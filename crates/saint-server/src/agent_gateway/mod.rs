@@ -70,6 +70,9 @@ pub(crate) struct GatewayCaller {
     pub turn_id: Option<String>,
     /// TypeScript `workspace:write`: leased only to a full-access session.
     pub workspace_write: bool,
+    /// The turn that ended while background tasks of its provider still work. They keep the
+    /// workspace files and the connectors, and nothing else a turn may do.
+    pub background_turn: Option<String>,
 }
 
 tokio::task_local! {
@@ -448,6 +451,25 @@ pub(super) fn assert_caller_turn_active(
     Ok(())
 }
 
+/// Like [`assert_caller_turn_active`], for the workspace files and the connectors: the background
+/// tasks of a turn that ended go on with them until the thread's next turn.
+pub(super) fn assert_caller_may_write(
+    state: &AppState,
+    caller: &GatewayCaller,
+) -> Result<(), GatewayError> {
+    let latest = caller.background_turn.as_ref().and_then(|_| {
+        let db = state.db.as_ref()?.lock().ok()?;
+        let shell = db.get_thread_shell_json(&caller.thread_id).ok()??;
+        shell["latestTurn"]["turnId"]
+            .as_str()
+            .map(ToString::to_string)
+    });
+    if latest.is_some() && latest == caller.background_turn {
+        return Ok(());
+    }
+    assert_caller_turn_active(state, caller)
+}
+
 /// Runs a gateway tool for `caller` and returns the MCP tool result. Returns `None` when
 /// `name` is not a gateway tool.
 pub(crate) use context_pressure::context_pressure_hint;
@@ -503,7 +525,12 @@ pub(crate) async fn call(
         ))));
     };
     if tool.requires_active_turn {
-        if let Err(error) = assert_caller_turn_active(state, caller) {
+        let may_run = if tool.required_capability == "workspace:write" {
+            assert_caller_may_write(state, caller)
+        } else {
+            assert_caller_turn_active(state, caller)
+        };
+        if let Err(error) = may_run {
             return Some(tool_result_failure(&ToolFailure::Gateway(error)));
         }
     }

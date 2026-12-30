@@ -113,6 +113,8 @@ pub async fn send_waiting_messages(state: &AppState) {
             "message": { "messageId": entry.message_id, "role": "user", "text": message["text"] },
             // The turn it was to interrupt ended with the server.
             "dispatchMode": "queue",
+            // An open review does not refuse it: it waits for the answer with the others.
+            "behindReview": true,
         });
         for key in ["attachments", "skills", "mentions"] {
             if message[key].is_array() {
@@ -120,7 +122,12 @@ pub async fn send_waiting_messages(state: &AppState) {
             }
         }
         let kept = [
-            "modelSelection", "runtimeMode", "interactionMode", "dispatchOrigin", "intoLiveTurn",
+            "modelSelection",
+            "runtimeMode",
+            "interactionMode",
+            "dispatchOrigin",
+            "intoLiveTurn",
+            "sourceProposedPlan",
         ];
         for key in kept {
             if !entry.queued[key].is_null() {
@@ -130,6 +137,24 @@ pub async fn send_waiting_messages(state: &AppState) {
         if let Err(error) = dispatch_command(Arc::new(state.clone()), command).await {
             let thread_id = &entry.thread_id;
             tracing::warn!(thread_id, error = %error.message, "Could not send a waiting message");
+            // Nothing would ever send it; as after a Stop, the next turn hands it over.
+            if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+                let saved = db.stop_waiting_message(thread_id, &entry.message_id);
+                super::warn_unsaved("queue state", saved);
+            }
+            let text = format!(
+                "A message that waited when Saint closed was not sent: {} The agent reads it with your next message.",
+                error.message
+            );
+            emit_activity(
+                state,
+                thread_id,
+                "",
+                "error",
+                "runtime.error",
+                "Waiting message not sent",
+                json!({ "message": text }),
+            );
         }
     }
 }

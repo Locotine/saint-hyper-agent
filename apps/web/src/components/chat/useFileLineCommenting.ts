@@ -60,6 +60,35 @@ function measureLine(container: HTMLElement, lineEl: HTMLElement): FileLineGeome
   };
 }
 
+// A long file is shown as one text with its line numbers beside it, so no element
+// stands for a line: the pointer's height inside the text tells which one it is.
+function measurePlainLine(
+  container: HTMLElement,
+  code: HTMLElement,
+  clientY: number,
+): FileLineGeometry | null {
+  const numbers = code.dataset.lineNumbers ?? "";
+  const count = Number(numbers.slice(numbers.lastIndexOf("\n") + 1));
+  // A line break at the very end takes no height of its own.
+  const endsWithBreak = code.lastChild instanceof Text && code.lastChild.data.endsWith("\n");
+  const shown = endsWithBreak ? count - 1 : count;
+  const rect = code.getBoundingClientRect();
+  // From the whole height: the rounding of one line's height adds up over thousands.
+  const height = rect.height / shown;
+  const index = Math.floor((clientY - rect.top) / height);
+  if (!(index >= 0 && index < shown)) {
+    return null;
+  }
+  const containerRect = container.getBoundingClientRect();
+  return {
+    lineNumber: index + 1,
+    top: rect.top + index * height - containerRect.top + container.scrollTop,
+    height,
+    left: rect.left - containerRect.left + container.scrollLeft,
+    containerWidth: container.clientWidth,
+  };
+}
+
 export function useFileLineCommenting(
   options: UseFileLineCommentingOptions,
 ): UseFileLineCommentingResult {
@@ -82,10 +111,10 @@ export function useFileLineCommenting(
     setLineState((current) => ({ ...current, hoveredLine: line }));
   const setActiveLine = (line: FileLineGeometry | null) =>
     setLineState((current) => ({ ...current, activeLine: line }));
-  // The element behind the current hover (deduped so a mousemove that stays on
-  // the same line never triggers a re-render) and whether a box is open (read
+  // The element behind the current hover, or the line number in a plain file (deduped
+  // so a mousemove that stays on the same line never triggers a re-render) and whether a box is open (read
   // synchronously from the move handler without it depending on render state).
-  const hoveredElRef = useRef<Element | null>(null);
+  const hoveredElRef = useRef<Element | number | null>(null);
   const isActiveRef = useRef(false);
 
   const clearHover = () => {
@@ -113,6 +142,19 @@ export function useFileLineCommenting(
       return;
     }
     const lineEl = target ? target.closest<HTMLElement>(".line") : null;
+    const plainCode = lineEl
+      ? null
+      : target?.closest<HTMLElement>(".editor-file-viewer__plain code[data-line-numbers]");
+    if (plainCode && container.contains(plainCode)) {
+      const line = measurePlainLine(container, plainCode, event.clientY);
+      if (line && line.lineNumber !== hoveredElRef.current) {
+        hoveredElRef.current = line.lineNumber;
+        setHoveredLine(line);
+      } else if (!line && hoveredElRef.current) {
+        clearHover();
+      }
+      return;
+    }
     if (!lineEl || !container.contains(lineEl)) {
       if (hoveredElRef.current) {
         clearHover();

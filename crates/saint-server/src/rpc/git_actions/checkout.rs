@@ -106,10 +106,6 @@ pub(crate) fn stash_and_checkout(cwd: &Path, branch: &str) -> Result<(), RpcErro
         tracing::warn!(%error, hash, "Could not apply the stash after switching branches");
         if switched.is_ok() {
             // The new branch was clean before the stash was applied; the work is in the stash.
-            // Undo the tracked part with `reset --hard`.
-            if let Err(error) = git(cwd, &["reset", "--hard"]) {
-                tracing::warn!(%error, "Could not undo a partly applied stash");
-            }
             // Remove ONLY the untracked files the stash itself carried (its `^3` tree), never a
             // blanket `clean -fd`: that permanently deleted pre-existing untracked or ignored
             // files (e.g. a `.env` ignored on the source branch but not on the target) that were
@@ -120,6 +116,10 @@ pub(crate) fn stash_and_checkout(cwd: &Path, branch: &str) -> Result<(), RpcErro
                 for rel in untracked.split('\0').filter(|path| !path.is_empty()) {
                     let _ = std::fs::remove_file(cwd.join(rel));
                 }
+            }
+            // Last, because the new branch may track a file of the same name: this brings it back.
+            if let Err(error) = git(cwd, &["reset", "--hard"]) {
+                tracing::warn!(%error, "Could not undo a partly applied stash");
             }
         }
         return Err(RpcError::exception(
@@ -259,6 +259,36 @@ mod tests {
         assert_eq!(head(&local), "main");
         assert!(local.join(".env").exists(), ".env was deleted by the stash undo");
         assert_eq!(std::fs::read_to_string(local.join(".env")).unwrap(), "SECRET=keep\n");
+    }
+
+    #[test]
+    fn a_stashed_file_that_the_new_branch_tracks_is_not_deleted_there() {
+        let (_root, local) = clone();
+        checkout(&local, "origin/other").unwrap();
+        std::fs::write(local.join("new.txt"), "tracked\n").unwrap();
+        git(&local, &["add", "new.txt"]).unwrap();
+        git(&local, &["commit", "-qm", "track it"]).unwrap();
+        checkout(&local, "main").unwrap();
+        std::fs::write(local.join("new.txt"), "mine\n").unwrap();
+        let error = stash_and_checkout(&local, "other").unwrap_err();
+        assert!(
+            error.message.starts_with("Stash could not be applied"),
+            "{}",
+            error.message
+        );
+        assert_eq!(git(&local, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(local.join("new.txt"))
+                .unwrap()
+                .trim(),
+            "tracked"
+        );
+        assert_eq!(
+            git(&local, &["show", "stash@{0}^3:new.txt"])
+                .unwrap()
+                .trim(),
+            "mine"
+        );
     }
 
     #[test]

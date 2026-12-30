@@ -476,6 +476,7 @@ fn invalid(what: &str) -> ActionError {
 /// The picture's description and its MCP block.
 /// What works where one window cannot be captured.
 const WHOLE_SCREEN: &str = "Read a window's text with computer_get_state({window_id}), or capture the whole screen with computer_get_state({include_screenshot:true}).";
+const NO_CURSOR: &str = "This desktop does not tell where the pointer is. Nothing else needs it: act on a control by its ref, or take a place from computer_get_state({include_screenshot:true}).";
 const NONE_LISTED: &str = "The desktop reported no windows. On Linux under Wayland an app shows here only when it offers accessibility; computer_get_state({include_screenshot:true}) may still capture the whole screen.";
 
 fn image_of(result: &Value, window_id: Option<&str>) -> Result<(Value, Value), Failure> {
@@ -594,6 +595,9 @@ async fn desktop_call(
             };
             let result = desktop.read("get_cursor_position", json!({})).await?;
             let data = &result["structuredContent"];
+            if data["available"] == false {
+                return Err(ActionError::not_sent("cursor_position_unavailable", NO_CURSOR).into());
+            }
             let (Some(x), Some(y)) = (data["x"].as_f64(), data["y"].as_f64()) else {
                 return Err(invalid("no cursor position").into());
             };
@@ -995,6 +999,7 @@ fn help(args: &Value) -> Result<Value, Failure> {
 
 const TARGET_REQUIRED: &str = "Browser actions require the target_id returned by a successful computer_browser_state bind; pid and native window_id are not browser target capabilities. Bind once using computer_browser_state, then use its target_id and tab_id. If the bind was refused, these actions cannot control that browser: report the limitation. No browser was launched or changed.";
 const EXISTING_PROFILE: &str = "This Computer route cannot attach to your existing browser profile. If a separate browser without your cookies satisfies the task, call computer_browser_prepare({allow_launch:true,profile:{mode:\"isolated_new\"}}). Use isolated_named with a task-specific name if the profile must survive browser restarts. Do not substitute it when the task requires your existing profile.";
+const DIALOG_STAYS: &str = "This browser cannot answer a page's own dialog here, and the page waits until it is gone. Open the page again with computer_browser_navigate, which closes the dialog without an answer. If the task needs the answer, tell the user.";
 const NO_WINDOWS: &str = "Showing a browser window is not available here. Keep windowed false to work in the background.";
 const PID_ONLY_BIND: &str = "A pid-only bind is for a live driver-owned headless browser. An existing desktop browser needs a native-window bind with computer_browser_state({pid,window_id}) and a verified CDP endpoint. Only a successful bind returns target_id for computer_browser_navigate and other browser actions. If that bind is unavailable, report it; do not send pid/window_id to browser actions or silently replace the user's profile.";
 const FIELD_MATCHED: &str = "Field value matched; application effect unverified. Observe once; do not repeat the input automatically.";
@@ -1026,6 +1031,13 @@ async fn browser_call(
     if name == "computer_browser_press" {
         args["mode"] = json!("keystrokes");
         args["text"] = json!("\n");
+    }
+    let narrows = ["scope_ref", "query", "continuation"]
+        .iter()
+        .any(|key| args.get(key).is_some());
+    if name == "computer_browser_state" && narrows && args.get("snapshot_format").is_none() {
+        // The driver's default snapshot refuses all three.
+        args["snapshot_format"] = json!("semantic_v2");
     }
     if args["windowed"] == true {
         return Err(ActionError::not_sent("foreground_not_requested", NO_WINDOWS).into());
@@ -1314,6 +1326,14 @@ fn explain(name: &str, args: &Value, mut result: Value) -> Value {
         return result;
     }
     let data = result["structuredContent"].clone();
+    // The driver sums up a refused action without its cause, which only its text names.
+    if data["effect"] == "refused" && data["message"].is_null() {
+        let parts = result["content"].as_array().into_iter().flatten();
+        let why = parts.filter_map(|part| part["text"].as_str()).next();
+        if let Some(why) = why.map(str::to_string) {
+            result["structuredContent"]["message"] = json!(why);
+        }
+    }
     if data["status"] == "refused" && data["refusal"].is_object() {
         let code = data["refusal"]["code"]
             .as_str()
@@ -1329,6 +1349,10 @@ fn explain(name: &str, args: &Value, mut result: Value) -> Value {
                     && args.get("window_id").is_none() =>
             {
                 PID_ONLY_BIND.to_string()
+            }
+            // The driver names a mode that Computer never allows.
+            "browser_input_trust_unavailable" if name == "computer_browser_dialog" => {
+                DIALOG_STAYS.to_string()
             }
             "browser_tab_not_found"
                 if tab.is_some_and(|tab| Some(tab) == target || tab.starts_with("bt-")) =>

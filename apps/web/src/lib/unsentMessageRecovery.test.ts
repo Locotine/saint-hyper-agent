@@ -46,6 +46,40 @@ function reload(): void {
   });
 }
 
+const content = (prompt: string) => ({
+  prompt,
+  images: [],
+  files: [],
+  nonPersistedImageIds: [],
+  persistedAttachments: [],
+  assistantSelections: [],
+  browserAnnotations: [],
+  terminalContexts: [],
+  fileComments: [],
+  pastedTexts: [],
+  pullRequestContexts: [],
+  skills: [],
+  mentions: [],
+});
+
+describe("a queued message that is edited", () => {
+  beforeEach(() => {
+    useComposerDraftStore.setState({ draftsByThreadId: {} });
+  });
+
+  it("goes in front of the user's own text, also while prompt history shows another", () => {
+    drafts().setPrompt(key, "my own text");
+    expect(drafts().prependComposerContent(key, content("queued")).prompt).toBe(
+      "queued\n\nmy own text",
+    );
+    drafts().setPromptHistorySavedDraft(key, content("kept text"));
+    drafts().setPrompt(key, "an old prompt");
+    drafts().prependComposerContent(key, content("queued"));
+    expect(draft()?.prompt).toBe("queued\n\nkept text");
+    expect(draft()?.promptHistorySavedDraft).toBeNull();
+  });
+});
+
 describe("unsent message recovery", () => {
   beforeEach(() => {
     useComposerDraftStore.setState({ draftsByThreadId: {} });

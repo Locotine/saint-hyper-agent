@@ -244,15 +244,10 @@ pub(crate) fn thread_workspace_cwd(thread: &Value, project: &Value) -> Option<St
             .map(ToString::to_string)
     };
     let worktree = thread_worktree_cwd(thread);
-    let project_cwd = if project["kind"] == "chat" && worktree.is_none() {
-        None
-    } else {
-        text(&project["workspaceRoot"])
-    };
     if worktree.is_some() || thread["envMode"] == "worktree" {
         return worktree;
     }
-    text(&thread["workingDirectory"]).or(project_cwd)
+    text(&thread["workingDirectory"]).or_else(|| text(&project["workspaceRoot"]))
 }
 
 /// The folder a thread works in when it has its own worktree: the worktree, or the folder inside
@@ -599,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn the_workspace_cwd_follows_typescript() {
+    fn the_workspace_cwd_is_the_folder_the_agent_runs_in() {
         let project = json!({ "kind": "project", "workspaceRoot": "/repo" });
         assert_eq!(
             thread_workspace_cwd(&json!({}), &project).as_deref(),
@@ -621,12 +616,14 @@ mod tests {
             .as_deref(),
             Some("/wt")
         );
+        // A chat has a folder of its own, and its agent runs there.
         assert_eq!(
             thread_workspace_cwd(
                 &json!({}),
                 &json!({ "kind": "chat", "workspaceRoot": "/c" })
-            ),
-            None
+            )
+            .as_deref(),
+            Some("/c")
         );
         assert_eq!(
             thread_workspace_cwd(&json!({ "workingDirectory": "/repo/sub" }), &project).as_deref(),

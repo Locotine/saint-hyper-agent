@@ -127,12 +127,16 @@ fn aggregate_turn_rows(
 /// TypeScript also waits for thread events its provider command reactor has not consumed.
 /// Rust starts provider work inside the command itself and has no such queue; a turn
 /// still running for the thread is its equivalent and is checked by the caller.
+///
+/// Nothing in Rust settles such a delivery by itself, only a person can. After a week the
+/// chat they deleted goes, or its data would stay for good.
 fn has_durable_purge_fence(conn: &Connection, thread_id: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM orchestration_event_deliveries
            WHERE consumer_name = ?1 AND thread_id = ?2
              AND state IN ('inflight', 'retry', 'dead', 'uncertain')
+             AND updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
          ) OR EXISTS (
            SELECT 1 FROM queued_turn_promotions
            WHERE thread_id = ?2 AND state IN ('queued', 'promoting')
@@ -911,6 +915,21 @@ mod tests {
             ),
             1
         );
+        // A week later nobody will settle it any more.
+        let age = |days: i64| {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.connection()
+                .execute(
+                    "UPDATE orchestration_event_deliveries
+                     SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+                    [format!("-{days} days")],
+                )
+                .unwrap();
+        };
+        age(6);
+        assert_eq!(purge_thread(&state, "fenced").await, Ok(false));
+        age(8);
+        assert_eq!(purge_thread(&state, "fenced").await, Ok(true));
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

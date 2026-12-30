@@ -300,7 +300,7 @@ impl<'a> CodeMode<'a> {
                     entry.tool_name
                 ));
             }
-            super::assert_caller_turn_active(self.state, caller)
+            super::assert_caller_may_write(self.state, caller)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
         }
         untrusted.store(true, Ordering::Relaxed);
@@ -392,6 +392,7 @@ mod tests {
             thread_id: thread_id.to_string(),
             turn_id: Some(format!("{thread_id}:turn")),
             workspace_write,
+            background_turn: None,
         }
     }
 

@@ -119,6 +119,19 @@ describe("followHostThread", () => {
     expect(t.api.unsubscribeThread).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves the stream to a view that opened the thread meanwhile", () => {
+    const t = setup();
+    const stop = followHostThread({
+      api: t.api,
+      store: t.store,
+      threadId,
+      streamIsShared: () => true,
+    });
+    stop();
+    expect(t.listening()).toBe(false);
+    expect(t.api.unsubscribeThread).not.toHaveBeenCalled();
+  });
+
   it("reports terminal thread stream failures for the matching thread only", () => {
     const t = setup();
     const onError = vi.fn();

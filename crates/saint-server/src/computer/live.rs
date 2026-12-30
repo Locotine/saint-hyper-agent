@@ -87,6 +87,8 @@ impl Computer {
             let turn = running.get(&thread_id)?;
             let mut request = turn.view.clone()?;
             request["method"] = json!("call");
+            // Read apart from the agent: each read of a page replaces the refs of its session.
+            request["preview"] = json!(true);
             request["task"] = json!({ "threadId": thread_id, "turnId": turn.turn_id });
             request
         };

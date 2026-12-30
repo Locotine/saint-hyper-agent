@@ -165,6 +165,7 @@ export function useChatComposerDraft({ threadId }: ChatComposerDraftInput) {
     (store) => store.setRestoredSourceProposedPlan,
   );
   const clearComposerDraftContent = useLocalThreadAction((store) => store.clearComposerContent);
+  const prependComposerDraftContent = useLocalThreadAction((store) => store.prependComposerContent);
   const setDraftThreadContext = useLocalThreadAction((store) => store.setDraftThreadContext);
   const getScopedDraftThreadByProjectId = useComposerDraftStore(
     (store) => store.getDraftThreadByProjectId,
@@ -546,6 +547,7 @@ export function useChatComposerDraft({ threadId }: ChatComposerDraftInput) {
     addComposerDraftPastedTexts,
     setComposerDraftTerminalContexts,
     clearComposerDraftContent,
+    prependComposerDraftContent,
     setDraftThreadContext,
     getDraftThreadByProjectId,
     getDraftThread,

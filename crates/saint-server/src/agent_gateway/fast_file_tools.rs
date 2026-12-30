@@ -1016,6 +1016,17 @@ async fn patch_symbol(state: &Arc<AppState>, caller: &GatewayCaller, args: &Valu
     if read["unchanged"] == true || read["mode"] != "symbol" || !matched.is_object() {
         return Err(format!("Unable to resolve symbol \"{symbol}\" in \"{path}\".").into());
     }
+    if let Some(others) = read["otherSymbols"].as_array() {
+        let others: Vec<&str> = others.iter().filter_map(Value::as_str).collect();
+        return Err(format!(
+            "Several symbols in \"{path}\" match \"{symbol}\": {} {}-{}, {}. Nothing was changed. Name one as Type.method, or use saint_patch_lines.",
+            matched["name"].as_str().unwrap_or_default(),
+            matched["startLine"],
+            matched["endLine"],
+            others.join(", ")
+        )
+        .into());
+    }
     let current = read["etag"].as_str().unwrap_or_default();
     if let Some(etag) = etag.as_deref().filter(|e| *e != current) {
         return Ok(json!({
@@ -1546,7 +1557,7 @@ async fn sub_call(
         ));
     }
     if needs_turn {
-        if let Err(error) = super::assert_caller_turn_active(state, caller) {
+        if let Err(error) = super::assert_caller_may_write(state, caller) {
             return failed(format!("{}: {}", error.code, error.message));
         }
     }
@@ -1749,6 +1760,7 @@ pub(super) mod tests {
             thread_id: thread.into(),
             turn_id: Some(format!("{thread}:turn")),
             workspace_write: write,
+            background_turn: None,
         };
         crate::agent_gateway::call(state, Some(&caller), name, args)
             .await
@@ -1968,6 +1980,7 @@ pub(super) mod tests {
                 thread_id: "t-ro".into(),
                 turn_id: None,
                 workspace_write: false,
+                background_turn: None,
             }),
         )
         .iter()
@@ -2063,6 +2076,20 @@ pub(super) mod tests {
             symbol["replacedRange"],
             json!({ "startLine": 1, "endLine": 3 })
         );
+
+        let twice = "impl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}\n";
+        std::fs::write(root.join("src/twice.rs"), twice).unwrap();
+        let patch = |symbol: &str| json!({ "path": "src/twice.rs", "symbol": symbol, "content": "    fn new() -> u8 { 1 }" });
+        let refused =
+            text_of(&call_with(&state, "t-1", true, "saint_patch_symbol", patch("new")).await);
+        assert!(refused.contains("A.new 2-2, B.new 5-5"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/twice.rs")).unwrap(),
+            twice
+        );
+        let one =
+            body_of(&call_with(&state, "t-1", true, "saint_patch_symbol", patch("B.new")).await);
+        assert_eq!(one["replacedRange"]["startLine"], 5, "{one}");
 
         std::fs::write(
             root.join("package.json"),

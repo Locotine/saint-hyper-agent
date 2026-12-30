@@ -1336,6 +1336,9 @@ impl IdleProcess<'_> {
             let tasks = !process.session.background_tasks.is_empty();
             if works != tasks {
                 works = tasks;
+                if let Some(mcp) = process.session.mcp.as_ref().filter(|_| !works) {
+                    mcp.suspend(false);
+                }
                 deadline = tokio::time::Instant::now() + limit;
                 let runtime = &self.state.turn_runtime;
                 runtime

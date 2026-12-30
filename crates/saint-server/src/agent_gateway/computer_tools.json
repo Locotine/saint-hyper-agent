@@ -670,7 +670,7 @@
   },
   {
     "name": "computer_browser_prepare",
-    "description": "Launch a separate Chromium without the user's cookies (profile.mode \"isolated_new\" or \"isolated_named\", allow_launch:true). It is headless. Or detect an existing endpoint with pid (+ window_id), allow_launch:false. Prefer \"isolated_named\" to preserve a profile across restarts; \"isolated_new\" starts empty. Use prepared_pid with computer_browser_state. On Linux it needs a plain X11 session, where Escape stops the agent; under Wayland only reading works. The user's own browser profile cannot be attached (browser_consent_required).",
+    "description": "Launch a separate Chromium without the user's cookies (profile.mode \"isolated_new\" or \"isolated_named\", allow_launch:true). It is headless. Or detect an existing endpoint with pid (+ window_id), allow_launch:false. Prefer \"isolated_named\" to preserve a profile across restarts; \"isolated_new\" starts empty. Use prepared_pid with computer_browser_state. On Linux it works under X11, where Escape stops the agent, and under Wayland, where the Stop button of the chat does. The user's own browser profile cannot be attached (browser_consent_required).",
     "inputSchema": {
       "type": "object",
       "properties": {

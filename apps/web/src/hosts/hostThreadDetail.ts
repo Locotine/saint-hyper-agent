@@ -229,6 +229,8 @@ export function followHostThread(input: {
   readonly onError?: (error: unknown) => void;
   /** Live events after they land in the store (not the snapshot), for cache refreshes. */
   readonly onEventsApplied?: (events: readonly OrchestrationEvent[]) => void;
+  /** Asked on stop: the thread has one stream, and a view that opened meanwhile still needs it. */
+  readonly streamIsShared?: () => boolean;
 }): () => void {
   const { api, store, threadId } = input;
   const flushDelayMs = input.flushDelayMs ?? DEFAULT_REMOTE_STREAM_FLUSH_MS;
@@ -353,6 +355,7 @@ export function followHostThread(input: {
     stopped = true;
     unsubscribeFailure?.();
     unsubscribe();
+    if (input.streamIsShared?.()) return;
     void api.unsubscribeThread({ threadId }).catch(() => undefined);
   };
 }

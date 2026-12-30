@@ -701,6 +701,7 @@ mod tests {
             thread_id: "t-1".into(),
             turn_id: Some("t-1:turn".into()),
             workspace_write: true,
+            background_turn: None,
         };
         let grant = Grant {
             writable: true,

@@ -5,7 +5,7 @@
 // Layer: Desktop Computer-Use host.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,8 @@ pub fn pack_computer_preview_frame_binary(window_id: u64, seq: u64, jpeg: &[u8])
     out.extend_from_slice(jpeg);
     out
 }
+/// How long quitting may wait for the driver to close its browsers.
+const QUIT_LIMIT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "linux")]
 const WAYLAND_BACKEND_ENV: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
 
@@ -209,6 +211,41 @@ pub struct CuaDriverHost {
     test_stop_key: AtomicBool,
 }
 
+/// Deletes the sockets like `own` whose Saint is gone: one that was killed or crashed leaves its
+/// own behind, and every start makes new ones.
+#[cfg(unix)]
+fn sweep_dead_sockets(own: &Path) {
+    let (Some(folder), Some(name)) = (own.parent(), own.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let kind = &name[..name.rfind('-').map_or(0, |at| at + 1)];
+    let is_ours = |name: &str| {
+        let id = name
+            .strip_prefix(kind)
+            .and_then(|rest| rest.strip_suffix(".sock"));
+        !kind.is_empty()
+            && id.is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if !entry.file_name().to_str().is_some_and(is_ours) {
+            continue;
+        }
+        // One that was made just now may not listen yet.
+        let age = entry.metadata().and_then(|file| file.modified()).ok();
+        let is_old = age
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 60);
+        let refused = |path: &Path| {
+            let answer = std::os::unix::net::UnixStream::connect(path);
+            answer.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        };
+        if is_old && refused(&entry.path()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl CuaDriverHost {
     pub fn new(paths: SaintPaths) -> Self {
         let id = &Uuid::new_v4().simple().to_string()[..12];
@@ -257,6 +294,11 @@ impl CuaDriverHost {
                 )
             }
         };
+
+        #[cfg(unix)]
+        for socket in [&socket_path, &driver_socket_path] {
+            sweep_dead_sockets(Path::new(socket));
+        }
 
         Self {
             paths,
@@ -1201,6 +1243,20 @@ impl CuaDriverHost {
         });
     }
 
+    /// Closes the browsers of the driver and then the driver, before the app goes.
+    pub fn stop_sync(&self) {
+        if self.is_driver_alive() {
+            let close = async {
+                let _ = tokio::time::timeout(QUIT_LIMIT, self.close_browsers()).await;
+            };
+            // The caller may be inside the runtime, which must not wait for itself.
+            std::thread::scope(|scope| {
+                let _ = scope.spawn(|| tauri::async_runtime::block_on(close)).join();
+            });
+        }
+        self.kill_sync();
+    }
+
     pub fn kill_sync(&self) {
         self.preview_subscribed.store(false, Ordering::SeqCst);
         if let Ok(mut ctrl) = self.control.lock() {
@@ -1512,6 +1568,88 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn only_old_sockets_that_nobody_listens_to_are_swept() {
+        let folder = std::env::temp_dir().join(format!("sweep-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        let socket = |name: &str, is_old: bool| {
+            let path = folder.join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            if is_old {
+                let at = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+                let since = old.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as _;
+                let time = libc::timeval {
+                    tv_sec: since,
+                    tv_usec: 0,
+                };
+                assert_eq!(
+                    unsafe { libc::utimes(at.as_ptr(), [time, time].as_ptr()) },
+                    0
+                );
+            }
+            listener
+        };
+        drop(socket("h-aaaaaaaaaaaa.sock", true));
+        drop(socket("h-bbbbbbbbbbbb.sock", false));
+        drop(socket("h-other.sock", true));
+        drop(socket("d-aaaaaaaaaaaa.sock", true));
+        let _running = socket("h-cccccccccccc.sock", true);
+        sweep_dead_sockets(&folder.join("h-dddddddddddd.sock"));
+        let mut left: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let kept = [
+            "d-aaaaaaaaaaaa.sock",
+            "h-bbbbbbbbbbbb.sock",
+            "h-cccccccccccc.sock",
+            "h-other.sock",
+        ];
+        assert_eq!(left, kept);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Every read of a page replaces the refs of its session, so the picture for the chat must
+    /// not be read in the session of the agent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_preview_reads_a_page_in_a_session_of_its_own() {
+        let driver = MockDriver::start(|_| Some(Value::Null));
+        let host = driver.host();
+        ask(&host, call("get_browser_state", json!({}))).await;
+        let mut preview = call("get_browser_state", json!({ "include_screenshot": true }));
+        preview["preview"] = json!(true);
+        assert_eq!(ask(&host, preview.clone()).await["ok"], true);
+        let sessions = |name: &str| -> Vec<Value> {
+            let calls = driver.calls(name);
+            calls
+                .iter()
+                .map(|call| call["args"]["session"].clone())
+                .collect()
+        };
+        assert_eq!(
+            sessions("get_browser_state"),
+            ["saint-browser-t1", "saint-browser-preview-t1"]
+        );
+        // Only a read may ask for it: an action always runs where the agent got its refs.
+        let mut click = call("browser_click", json!({ "ref": "e1" }));
+        click["preview"] = json!(true);
+        ask(&host, click).await;
+        assert_eq!(sessions("browser_click"), ["saint-browser-t1"]);
+
+        let end = json!({ "method": "end_browser_thread", "task": { "threadId": "t1" } });
+        assert_eq!(ask(&host, end).await["ok"], true);
+        assert_eq!(
+            sessions("end_session"),
+            ["saint-browser-preview-t1", "saint-browser-t1"]
+        );
+        ask(&host, preview).await;
+        assert!(sessions("start_session").contains(&json!("saint-browser-preview-t1")));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stopped_turn_ends_its_running_action_and_a_later_turn_may_act() {
         let driver = MockDriver::start(|_| Some(Value::Null));
@@ -1734,8 +1872,27 @@ mod tests {
         )
         .await;
         assert_eq!(ended["ok"], true, "{ended}");
-        host.kill_sync();
+
+        // Quitting the app leaves none of its hidden browsers running.
+        let prepared = ask(
+            &host,
+            json!({
+                "method": "call", "name": "browser_prepare", "task": { "threadId": "t2" },
+                "args": { "allow_launch": true, "profile": { "mode": "isolated_new" } },
+            }),
+        )
+        .await;
+        let pid = prepared["result"]["structuredContent"]["prepared_pid"].as_i64();
+        let pid = pid.unwrap_or_else(|| panic!("{prepared}")) as i32;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        host.stop_sync();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let left = unsafe { libc::kill(pid, 0) } == 0;
+        if left {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
         let _ = std::fs::remove_dir_all(&state);
+        assert!(!left, "the browser {pid} outlived the app");
     }
 
     /// Presses and fills the controls of real GTK and Qt apps through the whole host.
@@ -2058,7 +2215,17 @@ mod tests {
         let accent = real("type_text", at_window(json!({ "text": "ạ" }))).await;
         assert_eq!(code(&accent), Some("character_not_on_keyboard"));
 
+        // The keyboard goes to the password field in the middle of a text.
+        let title = at_window(json!({ "text": "x" }));
+        let title = title.as_object().unwrap();
+        let known = host.access.keyboard_is_at(title).await.ok().unwrap();
+        assert!(host.access.keyboard_stays_at(&known, title).await.is_ok());
         real("click", json!({ "x": 200, "y": 120 })).await;
+        let gone = host.access.keyboard_stays_at(&known, title).await;
+        assert_eq!(
+            gone.err().map(|refusal| refusal.code),
+            Some("protected_field")
+        );
         let guessed = real("type_text", at_window(json!({ "text": "secret" }))).await;
         assert_eq!(code(&guessed), Some("protected_field"), "{guessed}");
         assert!(news().await.is_empty());
@@ -2072,8 +2239,22 @@ mod tests {
         }
         assert_eq!(news().await, ["colour Blue"]);
 
-        // The chat's Stop ends a text half way.
         real("click", json!({ "x": 200, "y": 60 })).await;
+        let tab = real("type_text", at_window(json!({ "text": "a\tb" }))).await;
+        assert_eq!(code(&tab), Some("invalid_arguments"), "{tab}");
+        news().await;
+        let args = json!({ "text": "b".repeat(50) });
+        let plan = linux_input::Plan::new("type_text", args.as_object().unwrap(), None);
+        let (epoch, now) = (host.epoch.subscribe(), *host.epoch.borrow());
+        let moved = || -> linux_input::LookResult<'_> {
+            Box::pin(async { Err(admission::Refusal::new("window_not_focused", "It moved.")) })
+        };
+        let plan = plan.ok().unwrap();
+        let end = host.real_input.run(plan, None, epoch, now, 1, &moved).await;
+        assert!(matches!(end, Ok(linux_input::End::Moved(_))));
+        assert_eq!(news().await.len(), 10, "nothing is typed after the look");
+
+        // The chat's Stop ends a text half way.
         let long = "a".repeat(400);
         let (stopped, _) = tokio::join!(
             real("type_text", at_window(json!({ "text": long }))),
@@ -2107,7 +2288,11 @@ mod tests {
         let plan = linux_input::Plan::new("press_key", keys.as_object().unwrap(), None);
         let plan = plan.ok().unwrap();
         let epoch = host.epoch.subscribe();
-        let _ = host.real_input.run(plan, None, epoch, before).await;
+        let look = || -> linux_input::LookResult<'_> { Box::pin(async { Ok(()) }) };
+        let _ = host
+            .real_input
+            .run(plan, None, epoch, before, 1, &look)
+            .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(*host.epoch.borrow() > before, "the stop key reached Saint");
         let after = next("type_text", at_window(json!({ "text": "b" }))).await;

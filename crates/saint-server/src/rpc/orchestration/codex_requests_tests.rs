@@ -303,3 +303,28 @@ async fn a_question_that_does_not_wait_is_answered_once_by_a_message() {
     let shown = db.list_thread_messages_json(THREAD).unwrap();
     assert!(shown[2]["asyncUserInput"]["response"].is_null());
 }
+
+#[tokio::test]
+async fn a_codex_that_dies_in_the_middle_of_its_answer_fails_the_turn() {
+    let dies = FAKE_CODEX.replace(
+        r#"        ask("a1","#,
+        r#"        out({"method": "item/agentMessage/delta", "params": {"threadId": "codex-thread", "turnId": "codex-turn", "itemId": "m1", "delta": "half"}})
+        sys.stderr.write("out of memory\n"); sys.stderr.flush()
+        os._exit(137)
+        ask("a1","#,
+    );
+    let f = provider_fixture("codex", "gpt-5.4", &dies, "approval-required");
+    f.send("go", json!({})).await;
+    let state = |f: &Fixture| {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.get_thread_shell_json(THREAD).unwrap().unwrap()["latestTurn"]["state"].clone()
+    };
+    f.wait("the end", |f| state(f) != "running").await;
+    assert_eq!(state(&f), "error");
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let said = db.list_thread_messages_json(THREAD).unwrap().pop().unwrap();
+    assert_eq!(
+        (&said["role"], &said["text"]),
+        (&json!("assistant"), &json!("half"))
+    );
+}

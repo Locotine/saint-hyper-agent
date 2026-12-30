@@ -8,7 +8,7 @@
 
 use serde_json::{json, Map, Value};
 
-pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-29.2";
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-30.1";
 
 const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report. Choose the simplest solution that fully meets the request: reuse what exists and add no unrequested option, layer, or dependency, but never drop a required case, error check, or test. Before changing behavior, find what the code around it guarantees and keep it; prove a fix or feature with a check that failed without it.";
 
@@ -47,7 +47,7 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
         lines.push(WORKSPACE_FILE_RULE);
     }
     // Every session gets grouped tool disclosure (TypeScript's default).
-    lines.push("Hidden tool groups: read schemas with saint_tools {group}, then call saint_tool_call {name, arguments}.");
+    lines.push("Unlisted tools (browser_*, saint_show_visual): read saint_tools {group}, then saint_tool_call {name, arguments}.");
     lines.extend([
         "For multi-step queries, joins, or api.connectors.*, call saint_api_execute; saint_api_search only for what its index does not list.",
         "Report completion briefly: outcome, checks, limitations. Embed generated images, and an inspected browser_screenshot({kind:'proof'}) of a completed flow, as ![Result description](/absolute/path.png). No secrets or invented proof.",
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn policy_is_truthful_about_gateway_control() {
         let none = render_saint_harness_policy(HarnessCapabilities::default());
-        assert!(none.starts_with("[Saint harness policy 2026-12-29.2]"));
+        assert!(none.starts_with("[Saint harness policy 2026-12-30.1]"));
         assert!(none.contains("Saint MCP control is unavailable"));
         assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));

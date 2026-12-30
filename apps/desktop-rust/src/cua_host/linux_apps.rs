@@ -25,6 +25,19 @@ struct Entry {
     name: String,
     command: String,
     in_terminal: bool,
+    /// It is a terminal, or runs commands like one.
+    is_terminal: bool,
+}
+
+/// The menu's own word for a terminal, or a program known to be one.
+fn is_terminal(categories: &str, command: &str) -> bool {
+    categories
+        .split(';')
+        .any(|category| category == "TerminalEmulator")
+        || arguments(command).is_some_and(|words| {
+            let program = Path::new(&words[0]).file_name();
+            program.is_some_and(|name| super::linux_access::is_terminal(&name.to_string_lossy()))
+        })
 }
 
 fn installed() -> Vec<Entry> {
@@ -34,8 +47,11 @@ fn installed() -> Vec<Entry> {
         .filter_map(|app| {
             let id = app.id()?.to_string();
             let desktop = gio::DesktopAppInfo::new(&id);
+            let command = app.commandline()?.to_string_lossy().into_owned();
+            let categories = desktop.as_ref().and_then(|desktop| desktop.categories());
             Some(Entry {
-                command: app.commandline()?.to_string_lossy().into_owned(),
+                is_terminal: is_terminal(categories.as_deref().unwrap_or_default(), &command),
+                command,
                 name: app.display_name().to_string(),
                 in_terminal: desktop.is_some_and(|desktop| desktop.boolean("Terminal")),
                 id,
@@ -223,6 +239,9 @@ fn open(wanted: &str) -> Result<Value, Refusal> {
         );
         Refusal::new("app_launch_failed", &text)
     };
+    if entry.is_terminal {
+        return Err(super::linux_access::terminal());
+    }
     if entry.in_terminal {
         return Err(broken("it runs in a terminal and has no window of its own"));
     }
@@ -272,7 +291,15 @@ mod tests {
             name: name.into(),
             command: String::new(),
             in_terminal: false,
+            is_terminal: false,
         }
+    }
+
+    #[test]
+    fn a_terminal_is_known_by_its_category_or_its_program() {
+        assert!(is_terminal("Qt;System;TerminalEmulator;", "/opt/new-one"));
+        assert!(is_terminal("", "/usr/bin/konsole --new-tab %u"));
+        assert!(!is_terminal("Qt;KDE;TextEditor;", "kate -b %U"));
     }
 
     #[test]

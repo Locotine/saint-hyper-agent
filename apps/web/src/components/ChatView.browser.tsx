@@ -10366,6 +10366,9 @@ describe("ChatView transcript geometry (full app)", () => {
         "Unable to find edit queued follow-up menu item.",
       );
       expect(document.querySelectorAll('[data-slot="menu-item"]')).toHaveLength(1);
+      // Text that is being written stays behind the queued one.
+      const written = handedOff ? "" : "still writing this";
+      useComposerDraftStore.getState().setPrompt(scopeLocalThread(THREAD_ID), written);
       editMenuItem.click();
 
       await vi.waitFor(
@@ -10377,7 +10380,7 @@ describe("ChatView transcript geometry (full app)", () => {
           expect(queuedRows[0]?.textContent ?? "").toContain(secondQueuedPrompt);
           expect(
             useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(THREAD_ID)]?.prompt,
-          ).toBe(firstQueuedPrompt);
+          ).toBe(written ? `${firstQueuedPrompt}\n\n${written}` : firstQueuedPrompt);
           expect(
             useComposerDraftStore
               .getState()

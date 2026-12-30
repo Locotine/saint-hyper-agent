@@ -50,7 +50,7 @@ references that are checked again right before the press comes from
 
 `computer_launch_app` opens an app of the menu by its name. It switches
 accessibility on for it, which Chromium and Electron apps offer only when they
-are started that way. Apps that run in a terminal and Saint itself are refused.
+are started that way. Terminals, apps that run in one, and Saint itself are refused.
 
 ### The user's own pointer and keyboard
 
@@ -64,13 +64,19 @@ The user is asked once in every turn, even with full access.
 | Wayland | RemoteDesktop portal; the desktop asks as well | GlobalShortcuts portal, Ctrl+Alt+Esc on KDE |
 
 - No stop key, no input: `input_monitor_unavailable`.
-- Places are pixels of the last picture of the whole screen. With several screens
-  of another shape than the picture the answer is `screen_mismatch`.
+- Places are pixels of the last picture of the whole screen. When the picture may
+  show another screen the answer is `screen_mismatch`: under Wayland always with
+  several screens, under X11 when its shape differs.
 - Saint minimizes its windows before each click, so that no click lands on its
   own questions. Nothing is clicked while a password or permission prompt is open.
-- Typing reaches only the window that has the focus, never a password field, and
-  only with characters that every keyboard has.
-- Whatever is held down is let go when the action ends, fails or is stopped.
+- Typing reaches only the window that has the focus, never a password field or a
+  terminal, and only with characters that every keyboard has. An app that does not
+  say which field has the keyboard gets no letters: `focus_unknown`.
+- One call types into one field: Tab in a text is refused. Saint looks again after
+  Enter and after every 10 characters, and stops when the keyboard went elsewhere.
+- Whatever is held down is let go when the action ends, fails or is stopped, and the
+  stop key of the desktop is given back when the turn ends.
+- While the desktop asks the user, the Computer calls of other chats go on.
 
 Other limits: apps without accessibility offer no controls. Pressing an entry of a
 Qt drop-down list by its ref only highlights it; ArrowDown and Enter choose it.

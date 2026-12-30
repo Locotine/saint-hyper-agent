@@ -82,6 +82,22 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Ends the wait of one message that could not be sent, for the next turn to hand over like
+    /// those of a stopped thread.
+    pub fn stop_waiting_message(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE queued_turn_promotions
+             SET state = 'cancelled', claim_owner = 'stopped', updated_at = ?3
+             WHERE thread_id = ?1 AND message_id = ?2 AND state IN ('queued', 'promoting')",
+            params![thread_id, message_id, now_iso()],
+        )?;
+        Ok(())
+    }
+
     /// The messages that still wait, in the order they were sent. Only this server names a turn
     /// in the event, so what an old TypeScript server left behind is not sent much later.
     pub fn waiting_messages(&self) -> Result<Vec<WaitingMessage>, SqliteStoreError> {

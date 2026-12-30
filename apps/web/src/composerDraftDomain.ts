@@ -488,6 +488,11 @@ export interface ComposerDraftStoreState {
   forgetUnsentMessage: (threadId: ScopedThreadId, messageId: MessageId) => void;
   /** The message never arrived: put it back in front of anything typed since. */
   restoreUnsentMessage: (threadId: ScopedThreadId, messageId: MessageId) => boolean;
+  /** Puts `content` in front of what the user is writing, and returns both as one. */
+  prependComposerContent: (
+    threadId: ScopedThreadId,
+    content: ComposerPromptHistorySavedDraft,
+  ) => ComposerPromptHistorySavedDraft;
 }
 
 export function projectDraftThreadMappingKey(

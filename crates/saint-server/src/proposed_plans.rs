@@ -15,7 +15,7 @@ fn find(db: &SqliteStore, thread_id: &str, plan_id: &str) -> Option<Value> {
     plans.into_iter().find(|plan| plan["id"] == plan_id)
 }
 
-fn upsert(state: &AppState, thread_id: &str, plan: Value) {
+pub(crate) fn upsert(state: &AppState, thread_id: &str, plan: Value) {
     let saved = state.db.as_ref().and_then(|db| db.lock().ok()).map(|db| {
         db.upsert_thread_proposed_plan(
             plan["id"].as_str().unwrap_or_default(),

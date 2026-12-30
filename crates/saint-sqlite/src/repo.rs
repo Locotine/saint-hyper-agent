@@ -3861,21 +3861,24 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// The handoffs whose files moved while their thread still points at the old folder: command,
-    /// thread, input and result. One the thread has moved on from since is not among them.
+    /// The handoffs a server left in `phase`: command, thread, input and result. In `git_applied`
+    /// the files moved while the thread still points at the old folder; in `pending` the result is
+    /// the journal of what git was about to do. One the thread has moved on from since is not
+    /// among them.
     #[allow(clippy::type_complexity)]
-    pub fn unfinished_git_handoffs(
+    pub fn git_handoffs_in(
         &self,
+        phase: &str,
     ) -> Result<Vec<(String, String, String, String)>, SqliteStoreError> {
         let mut rows = self.conn.prepare(
             "SELECT command_id, thread_id, input_json, result_json FROM git_handoff_operations o
-             WHERE phase = 'git_applied' AND result_json IS NOT NULL
+             WHERE phase = ?1 AND result_json IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM git_handoff_operations later
                  WHERE later.thread_id = o.thread_id AND later.rowid > o.rowid
                    AND later.phase IN ('git_applied', 'completed'))
              ORDER BY rowid",
         )?;
-        let rows = rows.query_map([], |row| {
+        let rows = rows.query_map([phase], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

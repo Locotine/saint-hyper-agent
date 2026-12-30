@@ -149,8 +149,26 @@ fn copy_changes(source: &Path, worktree: &Path) -> Result<(), String> {
     let applied = apply_edits(source, worktree, &patch);
     let _ = std::fs::remove_file(&patch);
     applied?;
-    for relative in crate::worktree_ownership::transfer_paths(source)? {
-        let from = source.join(&relative);
+    // The project may be a subfolder of the repository, and the worktree is the whole of it.
+    let prefix = git(source, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim_end_matches(['\r', '\n']);
+    let mut paths = crate::worktree_ownership::transfer_paths(source)?;
+    let top;
+    let root = if prefix.is_empty() {
+        source
+    } else {
+        top = git(source, &["rev-parse", "--show-toplevel"])?;
+        let root = Path::new(top.trim_end_matches(['\r', '\n']));
+        for path in &mut paths {
+            path.insert_str(0, prefix);
+        }
+        paths.extend(crate::worktree_ownership::transfer_paths(root)?);
+        paths.sort();
+        paths.dedup();
+        root
+    };
+    for relative in paths {
+        let from = root.join(&relative);
         // The new worktree may itself be in an ignored folder of the checkout.
         if relative.ends_with('/') || from.starts_with(worktree) {
             continue;
@@ -309,6 +327,44 @@ mod tests {
         }
         // The checkout keeps its own work.
         assert_eq!(std::fs::read(local.join("a.txt")).unwrap(), b"caf\xe9\n");
+    }
+
+    #[test]
+    fn work_around_a_project_in_a_subfolder_keeps_its_place() {
+        let repos = Repos::new();
+        let local = repos.dir("local");
+        write(&local, "app/kept.txt", "kept\n");
+        write(&local, "README.md", "root\n");
+        commit(&local, "a project in a folder");
+        write(&local, "app/README.md", "app\n");
+        write(&local, "app/new.txt", "new\n");
+        write(&local, "beside.txt", "beside\n");
+        write(&local, ".env", "KEY=1\n");
+        let (project, path) = (local.join("app"), repos.dir("wt"));
+        let new = NewWorktree {
+            root: &project,
+            path: &path,
+            target_ref: "main",
+            new_branch: Some("saint/x"),
+            copy_changes_from: Some(&project),
+            start_from_upstream: false,
+            env: &HashMap::new(),
+        };
+        create(&new, || {}).unwrap();
+        for (name, text) in [
+            ("README.md", "root\n"),
+            ("app/README.md", "app\n"),
+            ("app/new.txt", "new\n"),
+            ("beside.txt", "beside\n"),
+            (".env", "KEY=1\n"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(path.join(name)).unwrap(),
+                text,
+                "{name}"
+            );
+        }
+        assert!(!path.join("new.txt").exists());
     }
 
     #[test]

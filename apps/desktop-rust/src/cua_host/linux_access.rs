@@ -68,6 +68,8 @@ mod state {
 /// ATSPI_ROLE_PASSWORD_TEXT. Qt names such a field "text", so only the number is reliable.
 const PASSWORD_ROLE_NUMBER: u32 = 40;
 const PASSWORD_ROLE: &str = "password text";
+/// ATSPI_ROLE_TERMINAL, also inside editors and file managers.
+const TERMINAL_ROLE_NUMBER: u32 = 60;
 const CHECK_ROLES: &[&str] = &[
     "check box",
     "check menu item",
@@ -103,6 +105,42 @@ const PROTECTED: &[&str] = &[
     "ssh-askpass",
     "kscreenlocker",
     "gnome-screensaver",
+];
+
+/// Programs that run what is typed into them. More of them are known by the role of the control.
+const TERMINALS: &[&str] = &[
+    "alacritty",
+    "blackbox",
+    "cool-retro-term",
+    "deepin-terminal",
+    "foot",
+    "footclient",
+    "ghostty",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "guake",
+    "kgx",
+    "kitty",
+    "konsole",
+    "krunner",
+    "lxterminal",
+    "mate-terminal",
+    "ptyxis",
+    "qterminal",
+    "rio",
+    "rxvt",
+    "st",
+    "terminator",
+    "terminology",
+    "tilda",
+    "tilix",
+    "urxvt",
+    "warp",
+    "wezterm",
+    "wezterm-gui",
+    "xfce4-terminal",
+    "xterm",
+    "yakuake",
 ];
 
 /// An object of an app: its connection on the accessibility bus and its path.
@@ -225,6 +263,12 @@ fn stale() -> Refusal {
     )
 }
 
+/// Where typed text goes.
+pub(super) struct Keyboard {
+    window: Object,
+    field: Option<Object>,
+}
+
 /// An action that was checked and can be sent.
 pub(super) struct Prepared {
     control: Control,
@@ -296,6 +340,51 @@ fn protected() -> Refusal {
     Refusal::new(
         "protected_window",
         "Saint's own windows and the system's password and permission prompts are the user's to answer. Hand this step back to the user.",
+    )
+}
+
+pub(super) fn terminal() -> Refusal {
+    Refusal::new(
+        "shell_not_allowed",
+        "Computer does not work in a terminal: its commands would go around the user's approvals. Use your own shell tool. Nothing was sent.",
+    )
+}
+
+pub(super) fn is_terminal(process: &str) -> bool {
+    TERMINALS.contains(&process.to_ascii_lowercase().as_str())
+}
+
+/// Whether these keys can write a password: letters can, a shortcut or a named key cannot.
+fn writes_letters(args: &Map<String, Value>) -> bool {
+    let Some(key) = args.get("key").and_then(Value::as_str) else {
+        return true;
+    };
+    let modifiers = args.get("modifiers").and_then(Value::as_array);
+    let shortcut = modifiers.into_iter().flatten().any(|name| name != "shift");
+    key.chars().count() == 1 && !shortcut
+}
+
+fn focus_refusal(role: Option<u32>) -> Option<Refusal> {
+    match role {
+        Some(PASSWORD_ROLE_NUMBER) => Some(password_field()),
+        Some(TERMINAL_ROLE_NUMBER) => Some(terminal()),
+        // It did not say what it is.
+        None => Some(focus_unknown()),
+        Some(_) => None,
+    }
+}
+
+fn focus_unknown() -> Refusal {
+    Refusal::new(
+        "focus_unknown",
+        "This window does not say which field has the keyboard, so it could be a password field. Fill the field with computer_set_value, click into it first, or ask the user to type. Nothing was sent.",
+    )
+}
+
+fn not_focused() -> Refusal {
+    Refusal::new(
+        "window_not_focused",
+        "The keyboard is at another window now. Click into this one first with computer_click at a place, then type. Nothing was sent.",
     )
 }
 
@@ -578,8 +667,9 @@ impl Accessibility {
         Ok(Prepared { control, step })
     }
 
-    /// Whether what is typed now reaches the window that is meant, and no password field.
-    pub async fn keyboard_is_at(&self, args: &Map<String, Value>) -> Result<(), Refusal> {
+    /// Whether what is typed now reaches the window that is meant, and no password field. Returns
+    /// where the keyboard is.
+    pub async fn keyboard_is_at(&self, args: &Map<String, Value>) -> Result<Keyboard, Refusal> {
         let number = |key: &str| args.get(key).and_then(Value::as_u64);
         let pid = number("pid").and_then(|pid| u32::try_from(pid).ok());
         let (Some(pid), Some(id)) = (pid, number("window_id")) else {
@@ -593,14 +683,15 @@ impl Accessibility {
         if pid == std::process::id() || is_protected(&process_name(pid), &own_name()) {
             return Err(protected());
         }
+        if is_terminal(&process_name(pid)) {
+            return Err(terminal());
+        }
         if window.states & state::ACTIVE == 0 {
-            return Err(Refusal::new(
-                "window_not_focused",
-                "The keyboard is at another window now. Click into this one first with computer_click at a place, then type. Nothing was sent.",
-            ));
+            return Err(not_focused());
         }
         let started = Instant::now();
-        let mut pending = vec![window.object];
+        let mut focused = None;
+        let mut pending = vec![window.object.clone()];
         while let Some(object) = pending.pop() {
             if started.elapsed() > READ_BUDGET {
                 break;
@@ -611,15 +702,42 @@ impl Accessibility {
             if states & state::SHOWING == 0 {
                 continue;
             }
-            if states & state::FOCUSED != 0 {
-                let role: Option<u32> = reader.get(&object, ACCESSIBLE, "GetRole", &()).await;
-                if role == Some(PASSWORD_ROLE_NUMBER) {
-                    return Err(password_field());
+            // The window itself has the focus where an app does not name its fields.
+            if states & state::FOCUSED != 0 && object != window.object {
+                if let Some(refusal) = focus_refusal(reader.role_number(&object).await) {
+                    return Err(refusal);
                 }
+                focused = Some(object.clone());
             }
             pending.extend(reader.children(&object).await.0);
         }
-        Ok(())
+        if focused.is_none() && writes_letters(args) {
+            return Err(focus_unknown());
+        }
+        Ok(Keyboard {
+            window: window.object,
+            field: focused,
+        })
+    }
+
+    /// Whether the keyboard is still where `keyboard_is_at` found it.
+    pub async fn keyboard_stays_at(
+        &self,
+        known: &Keyboard,
+        args: &Map<String, Value>,
+    ) -> Result<(), Refusal> {
+        let reader = Reader::new(self.bus().await?);
+        let has = |states: Option<u64>, wanted: u64| states.is_some_and(|s| s & wanted != 0);
+        if !has(reader.states(&known.window).await, state::ACTIVE) {
+            return Err(not_focused());
+        }
+        if let Some(field) = &known.field {
+            if has(reader.states(field).await, state::FOCUSED) {
+                return focus_refusal(reader.role_number(field).await).map_or(Ok(()), Err);
+            }
+        }
+        // Another field of the same window: it may be one for a password.
+        self.keyboard_is_at(args).await.map(drop)
     }
 
     /// A place on the screen says nothing about the window there, so nothing is clicked while a
@@ -771,6 +889,10 @@ impl Reader {
     }
 
     /// An object's children and whether these are all of them.
+    async fn role_number(&self, object: &Object) -> Option<u32> {
+        self.get(object, ACCESSIBLE, "GetRole", &()).await
+    }
+
     async fn children(&self, object: &Object) -> (Vec<Object>, bool) {
         let found: Option<Vec<Reference>> = self.get(object, ACCESSIBLE, "GetChildren", &()).await;
         let Some(found) = found else {
@@ -1094,6 +1216,22 @@ mod tests {
             states,
             interfaces: interfaces.iter().map(ToString::to_string).collect(),
         }
+    }
+
+    #[test]
+    fn letters_go_only_to_a_known_field_that_takes_no_password_and_no_command() {
+        let code = |role| focus_refusal(role).map(|refusal| refusal.code);
+        assert_eq!(code(Some(PASSWORD_ROLE_NUMBER)), Some("protected_field"));
+        assert_eq!(code(Some(TERMINAL_ROLE_NUMBER)), Some("shell_not_allowed"));
+        assert_eq!(code(None), Some("focus_unknown"));
+        assert_eq!(code(Some(61)), None);
+        assert!(is_terminal("Konsole") && is_terminal("gnome-terminal-server"));
+        assert!(!is_terminal("kate") && !is_terminal("steam"));
+        let letters = |args: Value| writes_letters(args.as_object().unwrap());
+        assert!(letters(json!({ "text": "x" })) && letters(json!({ "key": "a" })));
+        assert!(letters(json!({ "key": "a", "modifiers": ["shift"] })));
+        assert!(!letters(json!({ "key": "a", "modifiers": ["ctrl"] })));
+        assert!(!letters(json!({ "key": "PageDown" })));
     }
 
     #[test]

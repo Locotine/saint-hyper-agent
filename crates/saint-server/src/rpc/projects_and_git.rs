@@ -1991,12 +1991,15 @@ pub async fn handle_with_scope(
             };
             let command_id =
                 text("commandId").unwrap_or_else(|| format!("handoff-{}", uuid::Uuid::new_v4()));
-            let save = |phase: &str, result: Option<&str>| -> Result<(), RpcError> {
-                let Some(db) = &state.db else { return Ok(()) };
-                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let input = payload.to_string();
-                db.upsert_git_handoff_operation(&command_id, &thread_id, &input, phase, result)
-                    .map_err(|e| RpcError::new(e.to_string()))
+            let save = {
+                let (state, command_id) = (state.clone(), command_id.clone());
+                let (thread_id, input) = (thread_id.clone(), payload.to_string());
+                move |phase: &str, result: Option<&str>| -> Result<(), RpcError> {
+                    let Some(db) = &state.db else { return Ok(()) };
+                    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    db.upsert_git_handoff_operation(&command_id, &thread_id, &input, phase, result)
+                        .map_err(|e| RpcError::new(e.to_string()))
+                }
             };
             let known = state.db.as_ref().and_then(|db| {
                 let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2016,27 +2019,30 @@ pub async fn handle_with_scope(
                         state.claude_processes.release_dir(Path::new(path)).await;
                     }
                     let worktrees_dir = state.config.worktrees_dir.clone();
+                    let save = save.clone();
+                    // The end is recorded where git runs, also when nobody waits for the answer.
                     let moved = tokio::task::spawn_blocking(move || {
-                        super::git_actions::handoff_thread(&request, &worktrees_dir)
+                        let note = |journal: &super::git_actions::HandoffJournal| {
+                            let journal = json!({ "journal": journal }).to_string();
+                            save("pending", Some(&journal)).map_err(|error| error.message)
+                        };
+                        let moved =
+                            super::git_actions::handoff_thread(&request, &worktrees_dir, &note);
+                        // The files have moved. Without this row a restart could not finish the
+                        // move, but the thread can still follow them now.
+                        let saved = match &moved {
+                            Ok(result) => save("git_applied", Some(&result.to_string())),
+                            Err(_) => save("uncertain", None),
+                        };
+                        if let Err(error) = saved {
+                            tracing::warn!(error = %error.message, "Could not record a handoff");
+                        }
+                        moved
                     })
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|moved| moved);
-                    let result = match moved {
-                        Ok(result) => result,
-                        Err(message) => {
-                            if let Err(error) = save("failed", None) {
-                                tracing::warn!(error = %error.message, "Could not record a failed handoff");
-                            }
-                            return Err(RpcError::exception("Error", message));
-                        }
-                    };
-                    // The files have moved. Without this row a restart could not finish the move,
-                    // but the thread can still follow them now.
-                    if let Err(error) = save("git_applied", Some(&result.to_string())) {
-                        tracing::warn!(error = %error.message, "Could not record a handoff");
-                    }
-                    result
+                    moved.map_err(|message| RpcError::exception("Error", message))?
                 }
             };
             follow_handoff(&state, &thread_id, &result).await?;
@@ -3072,7 +3078,49 @@ async fn follow_handoff(
 pub async fn finish_handoffs(state: &std::sync::Arc<AppState>) {
     let Some(db) = &state.db else { return };
     let lock = || db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let unfinished = lock().unfinished_git_handoffs();
+    let cut_off = lock().git_handoffs_in("pending").unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not look for handoffs that were cut off");
+        Vec::new()
+    });
+    for (command_id, thread_id, input, notes) in cut_off {
+        use super::git_actions::{recover_handoff, HandoffJournal, Recovered};
+        let journal = serde_json::from_str::<Value>(&notes).and_then(|mut notes| {
+            serde_json::from_value::<HandoffJournal>(notes["journal"].take())
+        });
+        let Ok(journal) = journal else { continue };
+        let recovered = tokio::task::spawn_blocking(move || recover_handoff(&journal)).await;
+        let (phase, result) = match recovered {
+            Ok(Recovered::Moved(result)) => ("git_applied", Some(result.to_string())),
+            Ok(Recovered::Back(text)) => {
+                crate::rpc::orchestration::emit_activity(
+                    state,
+                    &thread_id,
+                    "",
+                    "info",
+                    "runtime.warning",
+                    "Handoff did not finish",
+                    json!({ "message": text }),
+                );
+                ("uncertain", None)
+            }
+            Ok(Recovered::Untouched) => ("uncertain", None),
+            Err(error) => {
+                tracing::warn!(%error, thread_id, "Could not make good a handoff");
+                continue;
+            }
+        };
+        let saved = lock().upsert_git_handoff_operation(
+            &command_id,
+            &thread_id,
+            &input,
+            phase,
+            result.as_deref(),
+        );
+        if let Err(error) = saved {
+            tracing::warn!(%error, thread_id, "Could not record a recovered handoff");
+        }
+    }
+    let unfinished = lock().git_handoffs_in("git_applied");
     let unfinished = match unfinished {
         Ok(unfinished) => unfinished,
         Err(error) => {
@@ -3143,7 +3191,15 @@ mod handoff_recovery_tests {
         finish_handoffs(&state).await;
         assert_eq!(place("restarted"), there);
         assert_eq!(place("moved-on").0, "old");
-        assert!(db().unfinished_git_handoffs().unwrap().is_empty());
+        assert!(db().git_handoffs_in("git_applied").unwrap().is_empty());
+        // A failed handoff is over; the next server does not touch it again.
+        let fails = json!({ "commandId": "fails", "threadId": "restarted", "targetMode": "local",
+            "cwd": "/no/such/folder", "worktreePath": "/wt/a" });
+        handle_with_scope(state.clone(), "git.handoffThread", fails, None)
+            .await
+            .unwrap_err();
+        let phase = db().get_git_handoff_operation("fails").unwrap().unwrap().0;
+        assert_eq!(phase, "uncertain");
     }
 }
 
