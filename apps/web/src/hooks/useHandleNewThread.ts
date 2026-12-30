@@ -15,7 +15,7 @@ import {
   useAppSettings,
 } from "../appSettings";
 import { toastManager } from "../components/ui/toast";
-import { createHostThread } from "../hosts/hostThreadCreate";
+import { createHostThread, defaultHostEnvMode } from "../hosts/hostThreadCreate";
 import { useHostId } from "../hosts/hostScope";
 import { prefetchModelsForNewThread } from "../lib/providerModelPrefetch";
 import { hasActiveComposerSend } from "../lib/composerSendOwnership";
@@ -116,7 +116,9 @@ export function useHandleNewThread() {
             // A checkout prepared on the host (a pull request's branch or worktree) is kept;
             // worktree mode without one creates it on the host with the first message.
             {
-              envMode: options?.worktreePath ? "worktree" : options?.envMode,
+              envMode: options?.worktreePath
+                ? "worktree"
+                : (options?.envMode ?? defaultHostEnvMode(hostId, projectId, options?.entryPoint)),
               worktreePath: options?.worktreePath,
               branch: options?.branch,
               entryPoint: options?.entryPoint,

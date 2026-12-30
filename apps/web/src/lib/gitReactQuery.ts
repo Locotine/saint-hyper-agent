@@ -128,20 +128,29 @@ interface ActiveGitRefresh {
 }
 
 const activeGitRefreshes = new WeakMap<QueryClient, Map<string, ActiveGitRefresh>>();
-const gitRefreshQueueTails = new WeakMap<QueryClient, Promise<void>>();
+const gitRefreshQueueTails = new WeakMap<QueryClient, Map<HostId | undefined, Promise<void>>>();
 
-function enqueueGitRefresh(queryClient: QueryClient, refresh: () => Promise<void>): Promise<void> {
-  const previous = gitRefreshQueueTails.get(queryClient) ?? Promise.resolve();
+/** One queue per host: a slow or lost connection must not hold up Git on the other computers. */
+function enqueueGitRefresh(
+  queryClient: QueryClient,
+  hostId: HostId | undefined,
+  refresh: () => Promise<void>,
+): Promise<void> {
+  let tails = gitRefreshQueueTails.get(queryClient);
+  if (!tails) {
+    tails = new Map();
+    gitRefreshQueueTails.set(queryClient, tails);
+  }
+  const hostTails = tails;
+  const previous = hostTails.get(hostId) ?? Promise.resolve();
   const result = previous.catch(() => undefined).then(refresh);
   const settled = result.then(
     () => undefined,
     () => undefined,
   );
-  gitRefreshQueueTails.set(queryClient, settled);
+  hostTails.set(hostId, settled);
   void settled.then(() => {
-    if (gitRefreshQueueTails.get(queryClient) === settled) {
-      gitRefreshQueueTails.delete(queryClient);
-    }
+    if (hostTails.get(hostId) === settled) hostTails.delete(hostId);
   });
   return result;
 }
@@ -357,14 +366,16 @@ async function refreshActiveGitDetails(
     }),
   ]);
   for (const query of activeGitDetailQueries(queryClient, cwd, includeRemote, hostId)) {
-    await enqueueGitRefresh(queryClient, () => refetchFreshGitQueries(queryClient, query.queryKey));
+    await enqueueGitRefresh(queryClient, hostId, () =>
+      refetchFreshGitQueries(queryClient, query.queryKey),
+    );
   }
 }
 
 /**
  * Revalidates active working-tree diff variants from scratch after a watched
  * file changes. Reads stay on the shared Git queue so stats and patch variants
- * cannot consume expensive-read capacity in parallel.
+ * do not run in parallel.
  */
 export async function refreshGitWorkingTreeDiffsForCwd(
   queryClient: QueryClient,
@@ -380,7 +391,9 @@ export async function refreshGitWorkingTreeDiffsForCwd(
     (query) => query.queryKey[1] === "working-tree-diff",
   );
   for (const query of queries) {
-    await enqueueGitRefresh(queryClient, () => refetchFreshGitQueries(queryClient, query.queryKey));
+    await enqueueGitRefresh(queryClient, hostId, () =>
+      refetchFreshGitQueries(queryClient, query.queryKey),
+    );
   }
 }
 
@@ -416,7 +429,7 @@ export function refreshGitAfterFileWrite(
       completed = entry.generation;
       // Keep the visible patch first: status may need a separate Git process.
       await refreshGitWorkingTreeDiffsForCwd(queryClient, cwd, hostId);
-      await enqueueGitRefresh(queryClient, () =>
+      await enqueueGitRefresh(queryClient, hostId, () =>
         invalidateAndRefetchGitFamily(queryClient, gitQueryKeys.status(cwd), hostId),
       );
     } while (completed !== entry.generation);
@@ -427,9 +440,9 @@ export function refreshGitAfterFileWrite(
 }
 
 /**
- * Coalesces refreshes by repository and serializes their expensive reads across the client.
+ * Coalesces refreshes by repository and serializes their expensive reads per host.
  * Availability is refreshed first; active diff/PR details follow one at a time so Git UI work
- * cannot consume both expensive-read leases or fan out across every visible worktree.
+ * does not fan out across every visible worktree.
  *
  * A refresh only joins an existing one while that refresh is still queued: once its reads
  * have begun they may predate whatever change triggered this request (a checkout or pull
@@ -458,7 +471,7 @@ export function refreshGitQueriesForCwd(
     availability: Promise.resolve(),
     promise: Promise.resolve(),
   };
-  entry.availability = enqueueGitRefresh(queryClient, () => {
+  entry.availability = enqueueGitRefresh(queryClient, hostId, () => {
     entry.started = true;
     return refreshGitAvailability(queryClient, cwd, entry.includeRemote, hostId);
   });

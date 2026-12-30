@@ -56,6 +56,12 @@ export function parseHostId(value: string): HostId | null {
   return null;
 }
 
+/** A route's `host` search param: the connected host it names, or undefined for this computer. */
+export function remoteHostFromSearch(value: unknown): HostId | undefined {
+  const hostId = typeof value === "string" ? parseHostId(value) : null;
+  return hostId && hostId !== LOCAL_HOST_ID ? hostId : undefined;
+}
+
 function scope<Kind extends string>(hostId: HostId, rawId: string): Scoped<Kind> {
   if (rawId.length === 0) throw new Error("Cannot scope an empty ID");
   return `${hostId}${SCOPE_SEPARATOR}${rawId}` as Scoped<Kind>;

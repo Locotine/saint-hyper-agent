@@ -13,11 +13,8 @@ fn idle_limit() -> Option<Duration> {
     (limit > 0).then(|| Duration::from_millis(limit))
 }
 
-/// What stopping now would cut off.
-async fn busy_with(state: &AppState) -> Option<&'static str> {
-    if state.active_ws_connections.load(Ordering::SeqCst) > 0 {
-        return Some("a client");
-    }
+/// Work that stopping now would cut off, whether or not a client is connected.
+pub(crate) async fn running_work(state: &AppState) -> Option<&'static str> {
     if !state.turn_runtime.active_thread_ids().await.is_empty() {
         return Some("a turn");
     }
@@ -33,6 +30,17 @@ async fn busy_with(state: &AppState) -> Option<&'static str> {
     }
     if !state.dev_servers.lock().await.is_empty() {
         return Some("a dev server");
+    }
+    None
+}
+
+/// Why the server is still needed.
+async fn busy_with(state: &AppState) -> Option<&'static str> {
+    if state.active_ws_connections.load(Ordering::SeqCst) > 0 {
+        return Some("a client");
+    }
+    if let Some(work) = running_work(state).await {
+        return Some(work);
     }
     let scheduled = state.db.as_ref().map(|db| {
         let db = db.lock().unwrap_or_else(|held| held.into_inner());

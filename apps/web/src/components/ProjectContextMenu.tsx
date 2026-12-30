@@ -75,10 +75,14 @@ export function SidebarRowContextMenu(props: {
   );
 }
 
-/** Rows only this computer's projects have: dev runs, spaces, coordinator. */
-export interface LocalProjectMenuRows {
+/** The project's dev server on whichever computer holds its folder. */
+export interface ProjectMenuDevServer {
   readonly isRunning: boolean;
   readonly hasOpenServer: boolean;
+}
+
+/** Rows only this computer's projects have: spaces, coordinator. */
+export interface LocalProjectMenuRows {
   /** The "Move to space" submenu. */
   readonly moveToSpace: ReactNode;
   /** Edit coordinator and its pin, for group containers. */
@@ -88,7 +92,7 @@ export interface LocalProjectMenuRows {
 
 /**
  * A project's right-click menu. A remote host's project passes no `local` rows: its folder is
- * on another machine, so Finder, Kanban, dev runs and Spaces do not apply to it.
+ * on another machine, so Finder, Kanban and Spaces do not apply to it.
  */
 export function ProjectContextMenu(props: {
   position: { x: number; y: number };
@@ -97,9 +101,10 @@ export function ProjectContextMenu(props: {
   pinLabel: string;
   /** Shows the archive and delete rows for all of the project's threads. */
   hasThreads: boolean;
+  devServer: ProjectMenuDevServer;
   local?: LocalProjectMenuRows;
 }) {
-  const { local, onAction } = props;
+  const { devServer, local, onAction } = props;
   const hasArchivableThreads = local ? local.hasArchivableThreads : props.hasThreads;
   const row = (id: ProjectContextMenuId, icon: typeof PinIcon, label: string) => (
     <MenuItem className={SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME} onClick={() => onAction(id)}>
@@ -113,16 +118,12 @@ export function ProjectContextMenu(props: {
       {local ? row("open-in-kanban", KanbanIcon, "Open in Kanban") : null}
       {row("copy-path", CopyIcon, "Copy Path")}
       <MenuSeparator />
-      {local ? (
-        <>
-          {local.isRunning
-            ? row("stop-dev", StopFilledIcon, "Stop dev")
-            : row("start-dev", PlayIcon, "Start dev")}
-          {local.hasOpenServer ? row("open-dev-server", ExternalLinkIcon, "Open dev server") : null}
-          {local.moveToSpace}
-          <MenuSeparator />
-        </>
-      ) : null}
+      {devServer.isRunning
+        ? row("stop-dev", StopFilledIcon, "Stop dev")
+        : row("start-dev", PlayIcon, "Start dev")}
+      {devServer.hasOpenServer ? row("open-dev-server", ExternalLinkIcon, "Open dev server") : null}
+      {local?.moveToSpace}
+      <MenuSeparator />
       {row("rename", PencilIcon, "Edit project")}
       {local?.coordinator}
       {row("relocate", FolderOpenIcon, "Change project path…")}

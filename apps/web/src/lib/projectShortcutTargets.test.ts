@@ -1,9 +1,13 @@
-import type { ProjectId } from "@saint/contracts";
+import { ThreadId, type ProjectId } from "@saint/contracts";
+import { scopeThread, sshHostId } from "@saint/shared/hostId";
 import { describe, expect, it } from "vitest";
 
+import { hostStores } from "../hosts/hostStores";
+import { makeThread } from "../storeTestFixtures";
 import type { Project } from "../types";
 import {
   resolveCurrentProjectTargetId,
+  resolveHostNewThreadTarget,
   resolveLatestProjectTargetId,
   resolveLatestProjectTargetIdWithFallback,
   resolveNewThreadTarget,
@@ -128,5 +132,31 @@ describe("project shortcut targets", () => {
         new Map([[CURRENT_PROJECT_ID, "2026-07-10T09:30:00.000Z"]]),
       ),
     ).toBe(LATEST_PROJECT_ID);
+  });
+});
+
+describe("resolveHostNewThreadTarget", () => {
+  const hostId = sshHostId("a1b2c3d4");
+  const threadId = ThreadId.makeUnsafe("thread-on-host");
+  const open = (projectId: ProjectId) => {
+    hostStores.get(hostId).setState({
+      projects: [makeProject(CURRENT_PROJECT_ID), makeProject(HOME_PROJECT_ID, "chat")],
+      threadIds: [threadId],
+      threadShellById: { [threadId]: makeThread({ id: threadId, projectId }) as never },
+    });
+    return scopeThread(hostId, threadId) as string as ThreadId;
+  };
+
+  it("starts in the project of the open host chat, on that host", () => {
+    expect(resolveHostNewThreadTarget(open(CURRENT_PROJECT_ID))).toEqual({
+      hostId,
+      projectId: CURRENT_PROJECT_ID,
+    });
+  });
+
+  it("leaves this computer's chats and folderless host chats to the usual rule", () => {
+    expect(resolveHostNewThreadTarget(threadId)).toBeNull();
+    expect(resolveHostNewThreadTarget(null)).toBeNull();
+    expect(resolveHostNewThreadTarget(open(HOME_PROJECT_ID))).toBeNull();
   });
 });

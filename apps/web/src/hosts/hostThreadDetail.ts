@@ -1,26 +1,32 @@
 // FILE: hostThreadDetail.ts
 // Purpose: Streams one remote host thread's detail (messages, activities, session) into that
 //          host's store while a view shows it. This computer's threads keep EventRouter's lease
-//          machinery; a remote thread needs only snapshot-then-events on the host's transport,
-//          which restarts the stream (and sends a fresh snapshot) after a reconnect.
+//          machinery; a remote thread has one stream on the host's transport, shared by every
+//          view of it. Opening a thread whose detail is still in the store asks the host only for
+//          what happened since; a new connection starts over with a snapshot.
 // Layer: Web host connections
-// Exports: followHostThread, useHostThreadDetail
+// Exports: followHostThread, holdHostThreadDetail, useHostThreadDetail
 
 import type { NativeApi, OrchestrationEvent, ThreadId } from "@saint/contracts";
-import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
-import { useQueryClient } from "@tanstack/react-query";
+import { LOCAL_HOST_ID, scopeThread, type HostId, type ScopedThreadId } from "@saint/shared/hostId";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 
 import { refreshGitQueriesForCwdsAfterActivity } from "../lib/gitReactQuery";
 import { invalidateProjectFileQueriesForCwdsAfterActivity } from "../lib/projectReactQuery";
+import { providerQueryKeys } from "../lib/providerReactQuery";
 import { registerIdleCacheReclaimer } from "../lib/rendererIdleCacheRegistry";
+import { serverQueryKeys } from "../lib/serverReactQuery";
 import { coalesceOrchestrationUiEvents } from "../orchestrationEventCoalescing";
 import { flushBackgroundShellUpdates } from "../routes/-backgroundShellBatch";
 import {
   getProjectFileInvalidationThreadIdForEvent,
+  getStudioOutputInvalidationThreadIdForEvent,
   getTurnDiffInvalidationThreadIdForEvent,
+  invalidateFinalizedTurnDiffQueries,
   resolveGitInvalidationCwdForThreadId,
   shouldInvalidateGitQueriesForEvent,
+  shouldInvalidateProviderQueriesForEvent,
 } from "../routes/-rootEventInvalidation";
 
 import type { HostStore } from "../store";
@@ -217,25 +223,49 @@ function shouldThrottleRemoteThreadEvent(
   return false;
 }
 
+type HostThreadStreamApi = Pick<
+  NativeApi["orchestration"],
+  "onThreadEvent" | "onThreadStreamFailure" | "subscribeThread" | "unsubscribeThread"
+>;
+
+/**
+ * How far the detail in a host's store is known to be complete. Kept per connection: sequences mean
+ * nothing on another server, and a reconnect may reach one. `messageIds` is the stored list the
+ * sequence vouches for, so detail that was evicted, pruned or replaced since never resumes.
+ */
+interface HostThreadResumePoint {
+  readonly sequence: number;
+  readonly messageIds: readonly unknown[];
+}
+const resumePointsByApi = new WeakMap<HostThreadStreamApi, Map<ThreadId, HostThreadResumePoint>>();
+
+function resumePointsFor(api: HostThreadStreamApi): Map<ThreadId, HostThreadResumePoint> {
+  let points = resumePointsByApi.get(api);
+  if (!points) {
+    points = new Map();
+    resumePointsByApi.set(api, points);
+  }
+  return points;
+}
+
 /** Returns a stop function that ends the host's stream for the thread. */
 export function followHostThread(input: {
-  readonly api: Pick<
-    NativeApi["orchestration"],
-    "onThreadEvent" | "onThreadStreamFailure" | "subscribeThread" | "unsubscribeThread"
-  >;
+  readonly api: HostThreadStreamApi;
   readonly store: Pick<HostStore, "getState">;
   readonly threadId: ThreadId;
   readonly flushDelayMs?: number;
   readonly onError?: (error: unknown) => void;
   /** Live events after they land in the store (not the snapshot), for cache refreshes. */
   readonly onEventsApplied?: (events: readonly OrchestrationEvent[]) => void;
-  /** Asked on stop: the thread has one stream, and a view that opened meanwhile still needs it. */
-  readonly streamIsShared?: () => boolean;
 }): () => void {
   const { api, store, threadId } = input;
   const flushDelayMs = input.flushDelayMs ?? DEFAULT_REMOTE_STREAM_FLUSH_MS;
   let stopped = false;
-  let appliedSequence: number | null = null;
+  const resumePoints = resumePointsFor(api);
+  const storedMessageIds = () => store.getState().messageIdsByThreadId?.[threadId];
+  const resumePoint = resumePoints.get(threadId);
+  const resumes = resumePoint !== undefined && resumePoint.messageIds === storedMessageIds();
+  let appliedSequence: number | null = resumes ? resumePoint.sequence : null;
   let pending: OrchestrationEvent[] = [];
   let queuedLiveEvents: OrchestrationEvent[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -248,14 +278,27 @@ export function followHostThread(input: {
     }
   };
 
+  const advanceTo = (sequence: number) => {
+    appliedSequence = sequence;
+    const messageIds = storedMessageIds();
+    if (messageIds) resumePoints.set(threadId, { sequence, messageIds });
+    else resumePoints.delete(threadId);
+  };
+
   const applyImmediate = (events: readonly OrchestrationEvent[]) => {
     if (events.length === 0) return;
-    const fresh = events.filter((event) => event.sequence > (appliedSequence ?? 0));
+    // A replay can repeat events that still wait in the live queue, so the fence moves with each.
+    let fence = appliedSequence ?? 0;
+    const fresh = events.filter((event) => {
+      if (event.sequence <= fence) return false;
+      fence = event.sequence;
+      return true;
+    });
     if (fresh.length === 0) return;
     const coalesced = coalesceOrchestrationUiEvents(fresh);
     if (coalesced.length === 0) return;
     store.getState().applyOrchestrationEvents(coalesced);
-    appliedSequence = fresh.at(-1)?.sequence ?? appliedSequence;
+    advanceTo(fence);
     input.onEventsApplied?.(coalesced);
   };
 
@@ -327,7 +370,7 @@ export function followHostThread(input: {
           item.snapshot.historyRevisionSequence,
         );
       // A reconnect re-sends the snapshot; it replaces the detail and re-bases the fence.
-      appliedSequence = item.snapshot.snapshotSequence;
+      advanceTo(item.snapshot.snapshotSequence);
       const buffered = pending;
       pending = [];
       enqueueOrApply(buffered, { forceImmediate: true });
@@ -340,14 +383,23 @@ export function followHostThread(input: {
     );
   });
 
+  const fail = (error: unknown) => {
+    // Whatever went wrong, the next start asks for the whole thread.
+    resumePoints.delete(threadId);
+    input.onError?.(error);
+  };
   const unsubscribeFailure = api.onThreadStreamFailure?.((failure) => {
     if (stopped || failure.threadId !== threadId) return;
-    input.onError?.(failure.error);
+    fail(failure.error);
   });
 
-  api.subscribeThread({ threadId }).catch((error: unknown) => {
-    if (!stopped) input.onError?.(error);
-  });
+  api
+    .subscribeThread(
+      resumes ? { threadId, afterSequence: resumePoint.sequence, batchReplay: true } : { threadId },
+    )
+    .catch((error: unknown) => {
+      if (!stopped) fail(error);
+    });
 
   return () => {
     if (stopped) return;
@@ -355,8 +407,131 @@ export function followHostThread(input: {
     stopped = true;
     unsubscribeFailure?.();
     unsubscribe();
-    if (input.streamIsShared?.()) return;
     void api.unsubscribeThread({ threadId }).catch(() => undefined);
+  };
+}
+
+/**
+ * Same refresh as this computer's event router: an agent editing the host's files must refresh the
+ * Explorer, open previews and git status (their keys start with the cwd), a finished turn its
+ * checkpoint diffs, and a new Studio file the Output list.
+ */
+export function refreshQueriesForHostEvents(
+  queryClient: QueryClient,
+  state: AppState,
+  threadId: ThreadId,
+  events: readonly OrchestrationEvent[],
+): void {
+  if (events.some((event) => getStudioOutputInvalidationThreadIdForEvent(event) !== null)) {
+    void queryClient.invalidateQueries({
+      queryKey: serverQueryKeys.studioThreadOutputs(threadId),
+    });
+  }
+  if (events.some(shouldInvalidateProviderQueriesForEvent)) {
+    void queryClient.invalidateQueries({ queryKey: providerQueryKeys.all });
+  } else if (events.some((event) => getTurnDiffInvalidationThreadIdForEvent(event) !== null)) {
+    invalidateFinalizedTurnDiffQueries(queryClient, state, [threadId]);
+  }
+  const touchesFiles = events.some(
+    (event) =>
+      getProjectFileInvalidationThreadIdForEvent(event) !== null ||
+      getTurnDiffInvalidationThreadIdForEvent(event) !== null,
+  );
+  const touchesGit = events.some(shouldInvalidateGitQueriesForEvent);
+  if (!touchesFiles && !touchesGit) return;
+  const cwd = resolveGitInvalidationCwdForThreadId(state, threadId);
+  if (!cwd) return;
+  if (touchesFiles) invalidateProjectFileQueriesForCwdsAfterActivity(queryClient, [cwd]);
+  if (touchesGit || touchesFiles) refreshGitQueriesForCwdsAfterActivity(queryClient, [cwd]);
+}
+
+interface HeldHostThread {
+  readonly api: HostThreadStreamApi;
+  holders: number;
+  failed: boolean;
+  readonly restart: () => void;
+  readonly stop: () => void;
+}
+const heldHostThreads = new Map<ScopedThreadId, HeldHostThread>();
+
+function startHeldHostThread(
+  queryClient: QueryClient,
+  hostId: HostId,
+  threadId: ThreadId,
+  api: HostThreadStreamApi,
+): HeldHostThread {
+  const store = hostStores.get(hostId);
+  const follow = () =>
+    followHostThread({
+      api,
+      store,
+      threadId,
+      onError: () => {
+        held.failed = true;
+        store.getState().markThreadDetailSyncFailed(threadId);
+      },
+      onEventsApplied: (events) =>
+        refreshQueriesForHostEvents(queryClient, store.getState(), threadId, events),
+    });
+  let stopCurrent = () => {};
+  const held: HeldHostThread = {
+    api,
+    holders: 0,
+    failed: false,
+    restart: () => {
+      stopCurrent();
+      held.failed = false;
+      store.getState().clearThreadDetailSyncFailure(threadId);
+      stopCurrent = follow();
+    },
+    stop: () => {
+      unregisterRetry();
+      stopCurrent();
+    },
+  };
+  const unregisterRetry = registerThreadDetailSyncRetry(async () => held.restart(), {
+    hostId,
+    threadId,
+  });
+  stopCurrent = follow();
+  return held;
+}
+
+/**
+ * Streams a remote thread into its host's store until the returned release runs. Every holder of a
+ * thread shares one stream, so a chat opened while it is being loaded ahead neither downloads it
+ * twice nor loses its stream when the other holder lets go.
+ */
+export function holdHostThreadDetail(
+  queryClient: QueryClient,
+  hostId: HostId,
+  threadId: ThreadId,
+): () => void {
+  const api = hostId === LOCAL_HOST_ID ? undefined : apiFor(hostId)?.orchestration;
+  if (!api) return () => {};
+  const key = scopeThread(hostId, threadId);
+  let held = heldHostThreads.get(key);
+  if (held && held.api !== api) {
+    // The host reconnected: that stream died with its connection.
+    held.stop();
+    held = undefined;
+  }
+  if (!held) {
+    held = startHeldHostThread(queryClient, hostId, threadId, api);
+    heldHostThreads.set(key, held);
+  } else if (held.failed) {
+    held.restart();
+  }
+  const current = held;
+  current.holders += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    current.holders -= 1;
+    if (current.holders > 0 || heldHostThreads.get(key) !== current) return;
+    heldHostThreads.delete(key);
+    current.stop();
   };
 }
 
@@ -378,50 +553,7 @@ export function useHostThreadDetail(hostId: HostId, threadId: ThreadId | null): 
     };
   }, [hostId, threadId]);
   useEffect(() => {
-    if (hostId === LOCAL_HOST_ID || !live || threadId === null) return;
-    const api = apiFor(hostId);
-    if (!api) return;
-    const store = hostStores.get(hostId);
-    let disposed = false;
-    let stopCurrent: (() => void) | null = null;
-    const startFollow = () => {
-      stopCurrent?.();
-      stopCurrent = followHostThread({
-        api: api.orchestration,
-        store,
-        threadId,
-        onError: () => store.getState().markThreadDetailSyncFailed(threadId),
-        // Same refresh as this computer's event router: an agent editing the host's files must
-        // refresh the Explorer, open previews and git status (their keys start with the cwd).
-        onEventsApplied: (events) => {
-          const touchesFiles = events.some(
-            (event) =>
-              getProjectFileInvalidationThreadIdForEvent(event) !== null ||
-              getTurnDiffInvalidationThreadIdForEvent(event) !== null,
-          );
-          const touchesGit = events.some(shouldInvalidateGitQueriesForEvent);
-          if (!touchesFiles && !touchesGit) return;
-          const cwd = resolveGitInvalidationCwdForThreadId(store.getState(), threadId);
-          if (!cwd) return;
-          if (touchesFiles) invalidateProjectFileQueriesForCwdsAfterActivity(queryClient, [cwd]);
-          if (touchesGit || touchesFiles) refreshGitQueriesForCwdsAfterActivity(queryClient, [cwd]);
-        },
-      });
-    };
-    startFollow();
-    const unregisterRetry = registerThreadDetailSyncRetry(
-      async () => {
-        if (disposed) return;
-        store.getState().clearThreadDetailSyncFailure(threadId);
-        startFollow();
-      },
-      { hostId, threadId },
-    );
-    return () => {
-      disposed = true;
-      unregisterRetry();
-      stopCurrent?.();
-      stopCurrent = null;
-    };
+    if (!live || threadId === null) return;
+    return holdHostThreadDetail(queryClient, hostId, threadId);
   }, [hostId, threadId, live, queryClient]);
 }

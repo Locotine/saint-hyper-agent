@@ -216,7 +216,8 @@ pub(super) fn utf16_line_character(contents: &str, offset: usize) -> (usize, usi
 const VERIFY_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// TypeScript `snapshotFileDiagnostics`: the file's errors and warnings from the language
-/// service. `None` when it did not answer in time; any other failure reads as none.
+/// service. `None` when it did not answer (too slow, or it cannot run here, as on a computer
+/// without Node): the caller must not report the types as checked.
 async fn snapshot_diagnostics(
     state: &AppState,
     cwd: &str,
@@ -238,10 +239,11 @@ async fn snapshot_diagnostics(
         "offset": 0,
         "length": 0,
     });
-    let asked = tokio::time::Instant::now();
-    let Ok(result) = state.editor.request_within(payload, VERIFY_WAIT).await else {
-        return (asked.elapsed() < VERIFY_WAIT).then(Vec::new);
-    };
+    let result = state
+        .editor
+        .request_within(payload, VERIFY_WAIT)
+        .await
+        .ok()?;
     let found = result["diagnostics"]
         .as_array()
         .into_iter()

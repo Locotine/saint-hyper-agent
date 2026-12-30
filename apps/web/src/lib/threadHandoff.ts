@@ -227,8 +227,8 @@ export function canCreateThreadHandoff(input: {
   if (sessionStatus === "starting" || sessionStatus === "running") {
     return false;
   }
-  const importedMessages = buildThreadHandoffImportedMessages(input.thread);
-  if (importedMessages.length === 0) {
+  // Runs on every render of the chat: only look for a message, never build the copies here.
+  if (!hasImportableThreadMessages(input.thread)) {
     return false;
   }
   if (input.thread.handoff !== null) {

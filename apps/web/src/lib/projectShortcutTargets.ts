@@ -1,5 +1,8 @@
-import type { ProjectId } from "@saint/contracts";
+import type { ProjectId, ThreadId } from "@saint/contracts";
+import { LOCAL_HOST_ID, scopeLocalThread, unscopeThread, type HostId } from "@saint/shared/hostId";
 
+import { hostStores } from "../hosts/hostStores";
+import { getThreadFromState } from "../threadDerivation";
 import type { Project } from "../types";
 
 function resolveUsableProjectId(
@@ -91,4 +94,20 @@ export function resolveNewThreadTarget(input: {
     return { projectId: input.latestUsableProjectId, inheritContext: false };
   }
   return null;
+}
+
+/**
+ * The host project a "new thread" shortcut targets while a connected host's chat is open: the
+ * chat's own project. Null for a chat on this computer, which follows `resolveNewThreadTarget`.
+ */
+export function resolveHostNewThreadTarget(
+  openThreadId: ThreadId | null,
+): { readonly hostId: HostId; readonly projectId: ProjectId } | null {
+  if (!openThreadId) return null;
+  const { hostId, threadId } = unscopeThread(scopeLocalThread(openThreadId));
+  if (hostId === LOCAL_HOST_ID) return null;
+  const state = hostStores.peek(hostId)?.getState();
+  const projectId = state && getThreadFromState(state, threadId)?.projectId;
+  const usable = resolveUsableProjectId(state?.projects ?? [], projectId ?? null);
+  return usable ? { hostId, projectId: usable } : null;
 }

@@ -59,6 +59,12 @@ pub(super) fn tools() -> Vec<GatewayTool> {
     tools
 }
 
+/// Whether this server can reach the desktop app's browser. Not so on a connected host, or in a
+/// web browser: the tools are not offered there. Set when the server starts.
+pub(crate) fn available() -> bool {
+    Host::from_env().is_some()
+}
+
 /// What is checked before the app is asked.
 struct Rules {
     schema: Value,
@@ -335,7 +341,7 @@ fn error(code: &'static str) -> Value {
     let (message, retryable, phase) = match code {
         "BrowserInvalidTimeout" => ("timeoutMs must be an integer from 100 to 30000 milliseconds. No browser action ran. Retry within this limit and split longer workflows.", false, "input"),
         "BrowserUploadWorkspaceUnavailable" => ("No canonical workspace is available for browser file upload.", false, "input"),
-        "BrowserHostUnavailable" => ("No browser host is available for this workspace.", true, "routing"),
+        "BrowserHostUnavailable" => ("This Saint server has no in-app browser: it is only there for chats on the computer whose desktop app is open. Do not retry.", false, "routing"),
         "BrowserTimeout" => ("The browser operation timed out before a confirmed result was available.", true, "runtime"),
         "BrowserTransportDisconnected" => ("The browser transport disconnected before a result was delivered.", true, "runtime"),
         _ => ("The tool arguments do not match the published input schema. No browser action ran. Correct the argument names, types and bounds before retrying; this does not mean form filling is unsupported.", false, "input"),

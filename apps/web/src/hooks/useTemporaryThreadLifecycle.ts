@@ -4,18 +4,22 @@
 // Exports: useTemporaryThreadLifecycle
 
 import type { ThreadId } from "@saint/contracts";
-import { LOCAL_HOST_ID, scopeLocalThread } from "@saint/shared/hostId";
+import { scopeLocalThread, unscopeThread } from "@saint/shared/hostId";
 import { useEffect, useRef } from "react";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { hostHandle } from "../hosts/hostScope";
 import { reconcileDeletedThreadFromClient } from "../lib/deletedThreadClientReconciliation";
 import { resolveTemporaryThreadIdToDelete } from "../lib/temporaryThread";
 import { newCommandId } from "../lib/utils";
-import { readLocalNativeApi } from "../nativeApi";
 import { useSplitViewStore } from "../splitViewStore";
-import { useStore } from "../store";
 import { useTemporaryThreadStore } from "../temporaryThreadStore";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { getThreadFromState } from "../threadDerivation";
+
+/** The marker store holds bare ids; the open chat of a connected host has a host-qualified one. */
+function bareThreadId(threadId: ThreadId): ThreadId {
+  return unscopeThread(scopeLocalThread(threadId)).threadId;
+}
 
 export function useTemporaryThreadLifecycle(activeThreadId: ThreadId | null): void {
   const clearDraftThread = useComposerDraftStore((store) => store.clearDraftThread);
@@ -34,7 +38,7 @@ export function useTemporaryThreadLifecycle(activeThreadId: ThreadId | null): vo
   }>({
     threadId: activeThreadId,
     wasTemporary:
-      (activeThreadId ? temporaryThreadIds[activeThreadId] === true : false) ||
+      (activeThreadId ? temporaryThreadIds[bareThreadId(activeThreadId)] === true : false) ||
       initialDraftIsTemporary,
   });
   const disposingThreadIdsRef = useRef<Set<ThreadId>>(new Set());
@@ -45,7 +49,7 @@ export function useTemporaryThreadLifecycle(activeThreadId: ThreadId | null): vo
     previousThreadStateRef.current = {
       threadId: activeThreadId,
       wasTemporary: activeThreadId
-        ? temporaryThreadIds[activeThreadId] === true ||
+        ? temporaryThreadIds[bareThreadId(activeThreadId)] === true ||
           draftThreadsByThreadId[scopeLocalThread(activeThreadId)]?.isTemporary === true
         : false,
     };
@@ -66,7 +70,10 @@ export function useTemporaryThreadLifecycle(activeThreadId: ThreadId | null): vo
       disposingThreadIds: disposingThreadIdsRef.current,
       clearDraftThread: (threadId) => clearDraftThread(scopeLocalThread(threadId)),
       clearTerminalState: (threadId) => clearTerminalState(scopeLocalThread(threadId)),
-      removeThreadFromSplitViews: (threadId) => removeThreadFromSplitViews(LOCAL_HOST_ID, threadId),
+      removeThreadFromSplitViews: (threadId) => {
+        const ref = unscopeThread(scopeLocalThread(threadId));
+        removeThreadFromSplitViews(ref.hostId, ref.threadId);
+      },
       clearTemporaryThread,
     });
   }, [
@@ -92,9 +99,10 @@ async function disposeTemporaryThread(input: {
 }): Promise<void> {
   const { temporaryThreadId } = input;
   try {
-    const api = readLocalNativeApi();
-    const storeState = useStore.getState();
-    const serverThread = getThreadFromState(storeState, temporaryThreadId) ?? null;
+    const { hostId, threadId } = unscopeThread(scopeLocalThread(temporaryThreadId));
+    const host = hostHandle(hostId);
+    const api = host.api();
+    const serverThread = getThreadFromState(host.store.getState(), threadId) ?? null;
 
     if (api) {
       if (serverThread?.session && serverThread.session.status !== "closed") {
@@ -102,30 +110,28 @@ async function disposeTemporaryThread(input: {
           .dispatchCommand({
             type: "thread.session.stop",
             commandId: newCommandId(),
-            threadId: temporaryThreadId,
+            threadId,
             createdAt: new Date().toISOString(),
           })
           .catch(() => undefined);
       }
 
-      await api.terminal
-        .close({ threadId: temporaryThreadId, deleteHistory: true })
-        .catch(() => undefined);
+      await api.terminal.close({ threadId, deleteHistory: true }).catch(() => undefined);
 
       if (serverThread) {
         const deletedOnServer = await api.orchestration
           .dispatchCommand({
             type: "thread.delete",
             commandId: newCommandId(),
-            threadId: temporaryThreadId,
+            threadId,
           })
           .then(() => true)
           .catch(() => false);
         if (deletedOnServer) {
           void reconcileDeletedThreadFromClient({
             threadId: temporaryThreadId,
-            removeDeletedThreadFromClientState:
-              useStore.getState().removeDeletedThreadFromClientState,
+            removeDeletedThreadFromClientState: () =>
+              host.store.getState().removeDeletedThreadFromClientState(threadId),
           });
         }
       }
@@ -134,7 +140,7 @@ async function disposeTemporaryThread(input: {
     input.clearDraftThread(temporaryThreadId);
     input.clearTerminalState(temporaryThreadId);
     input.removeThreadFromSplitViews(temporaryThreadId);
-    input.clearTemporaryThread(temporaryThreadId);
+    input.clearTemporaryThread(threadId);
   } finally {
     input.disposingThreadIds.delete(temporaryThreadId);
   }

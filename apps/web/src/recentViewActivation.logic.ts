@@ -9,7 +9,7 @@ import {
   type SplitView,
   type SplitViewId,
 } from "./splitViewStore";
-import { localThreadId } from "@saint/shared/hostId";
+import { unscopeThread } from "@saint/shared/hostId";
 import type { RecentView } from "./recentViews.logic";
 
 export interface RecentThreadSplitActivation {
@@ -30,8 +30,9 @@ export function resolveRecentThreadSplitActivation(input: {
     return null;
   }
 
-  // Split views hold this computer's raw thread ids.
-  const threadId = localThreadId(input.view.threadId);
-  const paneId = threadId ? resolveSplitViewPaneIdForThread(splitView, threadId) : null;
+  // A split view holds its own host's raw thread ids.
+  const { hostId, threadId } = unscopeThread(input.view.threadId);
+  const paneId =
+    splitView.hostId === hostId ? resolveSplitViewPaneIdForThread(splitView, threadId) : null;
   return paneId ? { splitViewId: input.view.splitViewId, paneId } : null;
 }

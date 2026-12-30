@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { ComposerCommandMenu, type ComposerCommandItem } from "./ComposerCommandMenu";
+import { ComposerMenuPanel } from "./ComposerMenuPanel";
 
 async function mountMenu(input: {
   isLoading: boolean;
@@ -76,6 +77,52 @@ describe("ComposerCommandMenu empty states", () => {
       expect(document.body.textContent).not.toContain("Loading commands...");
     } finally {
       await menu.cleanup();
+    }
+  });
+});
+
+describe("ComposerMenuPanel with hundreds of rows", () => {
+  it("mounts the rows near what is shown, and the rest on scroll or by keyboard", async () => {
+    const groups = [0, 1].map((group) => ({
+      id: `group-${group}`,
+      label: `Group ${group}`,
+      rows: Array.from({ length: 150 }, (_, row) => ({
+        id: `row-${group * 150 + row}`,
+        title: `Row ${group * 150 + row}`,
+      })),
+    }));
+    const panel = (activeRowId: string | null) => (
+      <ComposerMenuPanel
+        groups={groups}
+        activeRowId={activeRowId}
+        onHighlightRow={vi.fn()}
+        onSelectRow={vi.fn()}
+      />
+    );
+    const mounted = () => document.querySelectorAll('[data-slot="command-item"]').length;
+    const screen = await render(panel("row-0"));
+    try {
+      expect(mounted()).toBe(24);
+
+      const scroller = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+      for (let step = 0; step < 20 && mounted() < 300; step += 1) {
+        const before = mounted();
+        scroller.scrollTop = scroller.scrollHeight;
+        await vi.waitFor(() => expect(mounted()).toBeGreaterThan(before));
+      }
+      expect(mounted()).toBe(300);
+    } finally {
+      await screen.unmount();
+    }
+
+    // Arrow up from the first row goes to the last one.
+    const second = await render(panel("row-0"));
+    try {
+      expect(mounted()).toBe(24);
+      await second.rerender(panel("row-299"));
+      await expect.element(page.getByText("Row 299", { exact: true })).toBeInViewport();
+    } finally {
+      await second.unmount();
     }
   });
 });

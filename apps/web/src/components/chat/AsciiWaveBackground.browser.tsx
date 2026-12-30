@@ -120,3 +120,20 @@ it("publishes complete glyph layers after resize without a partial top-down wipe
   await expect.poll(() => bottomCoverage.length, { timeout: 5000 }).toBeGreaterThan(0);
   expect(bottomCoverage.every(Boolean)).toBe(true);
 });
+
+it("holds still while the user types, then goes on", async () => {
+  const { view } = await mount();
+  const draws = vi.spyOn(CanvasRenderingContext2D.prototype, "drawImage");
+  for (let key = 0; key < 8; key += 1) {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    // A frame may already be under way when the first key lands.
+    if (key === 0) {
+      await wait(50);
+      draws.mockClear();
+    }
+    await wait(100);
+  }
+  expect(draws.mock.calls.length).toBe(0);
+  await expect.poll(() => draws.mock.calls.length, { timeout: 2000 }).toBeGreaterThan(0);
+  await view.unmount();
+});

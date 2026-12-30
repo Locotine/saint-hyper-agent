@@ -4,7 +4,7 @@
 // Layer: Chat composer presentation
 // Depends on: Command primitives and the shared composer picker style tokens.
 
-import { memo, useCallback, useEffect, useRef, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import {
@@ -50,6 +50,34 @@ export type ComposerMenuPanelGroup = {
   rows: ComposerMenuPanelRow[];
 };
 
+/** Rows mounted at first and per scroll step; more than twice what the panel shows. */
+const ROW_STEP = 24;
+/** Rows kept mounted past the highlighted one, so that arrow keys never reach an end. */
+const ROWS_PAST_ACTIVE = 12;
+const SCROLL_AHEAD_PX = 400;
+
+/**
+ * The first `limit` rows, or more when the highlighted one is further down. A computer can have
+ * hundreds of commands and skills, and mounting them all made every key after "/" wait.
+ */
+function takeRows(
+  groups: ComposerMenuPanelGroup[],
+  activeRowId: string | null,
+  limit: number,
+): ComposerMenuPanelGroup[] {
+  const rows = groups.flatMap((group) => group.rows);
+  const activeIndex = activeRowId ? rows.findIndex((row) => row.id === activeRowId) : -1;
+  let left = Math.max(limit, activeIndex + 1 + ROWS_PAST_ACTIVE);
+  if (rows.length <= left) return groups;
+  const taken: ComposerMenuPanelGroup[] = [];
+  for (const group of groups) {
+    if (left <= 0) break;
+    taken.push(group.rows.length <= left ? group : { ...group, rows: group.rows.slice(0, left) });
+    left -= group.rows.length;
+  }
+  return taken;
+}
+
 export function ComposerMenuPanel(props: {
   groups: ComposerMenuPanelGroup[];
   activeRowId: string | null;
@@ -69,6 +97,8 @@ export function ComposerMenuPanel(props: {
   }, []);
   const hasRows = props.groups.some((group) => group.rows.length > 0);
   const activeRowId = props.activeRowId;
+  const [rowLimit, setRowLimit] = useState(ROW_STEP);
+  const groups = takeRows(props.groups, activeRowId, rowLimit);
 
   useEffect(() => {
     if (!activeRowId) {
@@ -86,10 +116,20 @@ export function ComposerMenuPanel(props: {
         props.onHighlightRow(typeof highlightedValue === "string" ? highlightedValue : null);
       }}
     >
-      <div className={cn(COMPOSER_COMMAND_MENU_SURFACE_CLASS_NAME, props.surfaceClassName)}>
+      <div
+        className={cn(COMPOSER_COMMAND_MENU_SURFACE_CLASS_NAME, props.surfaceClassName)}
+        // Scroll events do not bubble; the capture phase sees the list's own.
+        onScrollCapture={(event) => {
+          if (groups === props.groups) return;
+          const list = event.target as HTMLElement;
+          if (list.scrollHeight - list.scrollTop - list.clientHeight < SCROLL_AHEAD_PX) {
+            setRowLimit((limit) => limit + ROW_STEP);
+          }
+        }}
+      >
         {hasRows || props.footer ? (
           <CommandList className={cn("max-h-72 scroll-py-1 p-1", props.listClassName)}>
-            {props.groups.map((group, groupIndex) => (
+            {groups.map((group, groupIndex) => (
               <div key={group.id}>
                 {groupIndex > 0 ? <CommandSeparator className="my-0.5" /> : null}
                 <CommandGroup>

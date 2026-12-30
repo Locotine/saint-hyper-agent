@@ -16,12 +16,16 @@ import { scopeProject, scopeThread, sshHostId, type HostId } from "@saint/shared
 import { pluralize } from "@saint/shared/text";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { Schema } from "effect";
-import { useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 
 import { useAppSettings } from "~/appSettings";
 import { toastManager } from "~/components/ui/toast";
 import { useRemoteHostActivityThreads, useRemoteHostCatalog } from "~/hooks/useRemoteHostCatalog";
 import { useRemoteHostStoreSync } from "~/hooks/useRemoteHostStoreSync";
+import {
+  firstLocalServerUrl,
+  useSidebarProjectRunController,
+} from "~/hooks/useSidebarProjectRunController";
 import { useRemoteSshState } from "~/hooks/useRemoteSshState";
 import { reconnectRemoteHost } from "~/hosts/hostReconnect";
 import { HostScope, hostHandle } from "~/hosts/hostScope";
@@ -44,6 +48,7 @@ import { pinActionLabel } from "~/lib/pin";
 import { moveProjectInOrder, useRemoteProjectOrderStore } from "~/remoteProjectOrderStore";
 import { usePinnedProjectsStore } from "~/pinnedProjectsStore";
 import { readLocalNativeApi } from "~/nativeApi";
+import type { Project } from "~/types";
 import { DisclosureChevron } from "./ui/DisclosureChevron";
 import {
   AddPlusIcon,
@@ -78,6 +83,7 @@ import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
 import { EditProjectDialog, type EditProjectValue } from "./EditProjectDialog";
 import { GitLabAuthControl } from "./GitLabAuthControl";
 import { ProjectContextMenu, type ProjectContextMenuId } from "./ProjectContextMenu";
+import { ProjectRunDialog } from "./ProjectRunDialog";
 import { RelocateProjectDialog } from "./RelocateProjectDialog";
 import { RemoteThreadRow } from "./RemoteThreadRow";
 import { SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME } from "./sidebarContextMenuStyles";
@@ -122,6 +128,7 @@ function StatusDot(props: { className: string }) {
   return <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", props.className)} />;
 }
 
+const NO_PROJECTS: readonly Project[] = [];
 const COLLAPSED_STORAGE_KEY = "saint:sidebar:remote-collapsed";
 const CollapsedKeys = Schema.Array(Schema.String);
 const EXTRA_PAGES_STORAGE_KEY = "saint:sidebar:remote-extra-pages";
@@ -229,6 +236,11 @@ interface RemoteProjectRowProps {
   offline: boolean;
   activeThreadParam: string | null;
   collapsed: ReturnType<typeof useRemoteCollapsed>;
+  /** The host's dev servers; one controller (and Start dev dialog) serves all its rows. */
+  projectRuns: ReturnType<typeof useSidebarProjectRunController>;
+  /** Where this project's right-click menu is open, if it is. */
+  menuPosition: { x: number; y: number } | null;
+  onMenuPositionChange: (position: { x: number; y: number } | null) => void;
 }
 
 /**
@@ -246,16 +258,18 @@ function RemoteProjectRow(props: RemoteProjectRowProps) {
 function RemoteProjectRowBody(props: RemoteProjectRowProps) {
   const { hostId, host, hostKey, project, offline, activeThreadParam, collapsed } = props;
   const { dragHandleProps, suppressClickRef } = props;
+  const { projectRuns, menuPosition, onMenuPositionChange: setMenuPosition } = props;
   const navigate = useNavigate();
   const { startThread } = useHostThreadActions();
   const removeHostThreads = useRemoveHostThreads();
   const copyPathToClipboard = useCopyPathToClipboard();
-  const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<"edit" | "relocate" | null>(null);
   const projectId = ProjectId.makeUnsafe(project.id);
   const projectCollapseKey = `project:${hostKey}:${project.id}`;
   const projectOpen = !collapsed.isCollapsed(projectCollapseKey);
   const scopedProjectId = scopeProject(hostId, projectId);
+  const hasProjectRun = Boolean(projectRuns.projectRunsByProjectId[projectId]);
+  const devServer = projectRuns.projectRunServerByProjectId.get(projectId) ?? null;
   // Pinned here, or on the host itself; both the store and the host's flag are reactive.
   const pinned = usePinnedProjectsStore((store) =>
     store.pinnedProjectIds.includes(scopedProjectId),
@@ -337,6 +351,9 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
   const onAction = (id: ProjectContextMenuId) => {
     setMenuPosition(null);
     if (id === "copy-path") copyPathToClipboard(project.workspaceRoot);
+    else if (id === "start-dev") projectRuns.openProjectRunDialog(projectId);
+    else if (id === "stop-dev") void projectRuns.handleStopProjectRun(projectId);
+    else if (id === "open-dev-server") void projectRuns.handleOpenProjectRunServer(projectId);
     else if (id === "rename") setDialog("edit");
     else if (id === "relocate") setDialog("relocate");
     else if (id === "toggle-pin") void togglePin();
@@ -401,7 +418,7 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
             appearance={appearance}
             expanded={projectOpen}
             isPinned={isPinned}
-            isRunning={false}
+            isRunning={!offline && (hasProjectRun || devServer !== null)}
             status={status}
             onTogglePin={offline ? null : () => void togglePin()}
             toolbar={
@@ -474,6 +491,10 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
           onAction={onAction}
           pinLabel={pinActionLabel("project", isPinned)}
           hasThreads={project.threads.length > 0}
+          devServer={{
+            isRunning: hasProjectRun,
+            hasOpenServer: devServer !== null && firstLocalServerUrl(devServer) !== null,
+          }}
         />
       ) : null}
       {dialog === "edit" ? (
@@ -582,6 +603,29 @@ function RemoteHostGroup(props: {
     effective.tone === "disconnected" ? "offline" : effective.tone;
   // Offline hosts keep their last known rows, dimmed; their chats open read-only.
   const offline = effective.offline || catalog.status === "error";
+  const hostProjects = useSyncExternalStore(
+    hostStores.subscribe,
+    () => hostStores.peek(hostId)?.getState().projects ?? NO_PROJECTS,
+    () => NO_PROJECTS,
+  );
+  // Only a live host is asked for its scripts and listening ports.
+  const runnableProjects = streamStatus?.status === "live" ? hostProjects : NO_PROJECTS;
+  const projectById = useMemo(
+    () => new Map(hostProjects.map((project) => [project.id, project])),
+    [hostProjects],
+  );
+  const [menu, setMenu] = useState<{
+    projectId: ProjectId;
+    position: { x: number; y: number };
+  } | null>(null);
+  const projectRuns = useSidebarProjectRunController({
+    projects: runnableProjects,
+    projectById,
+    homeDir: null,
+    chatWorkspaceRoot: null,
+    menuProjectId: menu?.projectId ?? null,
+    remote: { hostId, alias: host },
+  });
   const { busy: reconnecting, reconnect } = useReconnectHost({
     host,
     hostKey,
@@ -609,6 +653,9 @@ function RemoteHostGroup(props: {
         offline={offline}
         activeThreadParam={activeThreadParam}
         collapsed={collapsed}
+        projectRuns={projectRuns}
+        menuPosition={menu?.projectId === projectId ? menu.position : null}
+        onMenuPositionChange={(position) => setMenu(position && { projectId, position })}
         dragHandleProps={dragHandleProps}
         suppressClickRef={suppressClickRef}
       />
@@ -703,6 +750,7 @@ function RemoteHostGroup(props: {
           </SidebarMenu>
         )
       ) : null}
+      <ProjectRunDialog controller={projectRuns} />
     </SidebarMenuItem>
   );
 }

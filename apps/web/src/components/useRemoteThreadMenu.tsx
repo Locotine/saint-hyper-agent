@@ -10,7 +10,7 @@ import { ProjectId, type ProjectAgentSummary, type ThreadId } from "@saint/contr
 import { LOCAL_HOST_ID, scopeThread, threadRouteParam, type HostId } from "@saint/shared/hostId";
 import { isSidechatThread } from "@saint/shared/sidechatThread";
 import { resolveThreadWorkspaceCwd } from "@saint/shared/threadEnvironment";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
 
@@ -25,7 +25,7 @@ import { useThreadHandoff } from "~/hooks/useThreadHandoff";
 import { apiFor, hostHandle } from "~/hosts/hostScope";
 import { hostStores } from "~/hosts/hostStores";
 import { updateHostThreadMeta } from "~/hosts/hostThreadCreate";
-import { followHostThread, isRemoteHostThreadFollowed } from "~/hosts/hostThreadDetail";
+import { holdHostThreadDetail } from "~/hosts/hostThreadDetail";
 import { deleteActiveThreadFromClient } from "~/lib/activeThreadDelete";
 import { releaseOrphanedWorktreeAfterArchive } from "~/lib/archiveThreadWorktreeCleanup";
 import { getActiveComposerSendThreadIds } from "~/lib/composerSendOwnership";
@@ -112,19 +112,17 @@ export async function confirmDialog(message: string): Promise<boolean> {
  * The thread's detail (messages), which Fork and Handoff need, and a stop function. A thread
  * that has not run has none to load; one that is open already has it and keeps its own stream.
  */
-async function loadThreadDetail(hostId: HostId, summary: SidebarThreadSummary) {
+async function loadThreadDetail(
+  queryClient: QueryClient,
+  hostId: HostId,
+  summary: SidebarThreadSummary,
+) {
   const store = hostHandle(hostId).store;
   const read = () => getThreadFromState(store.getState(), summary.id);
   const loaded = () => (read()?.messages.length ?? 0) > 0;
   const api = apiFor(hostId);
   if (loaded() || summary.latestTurn === null || !api) return { thread: read(), stop: () => {} };
-  const stop = followHostThread({
-    api: api.orchestration,
-    store,
-    threadId: summary.id,
-    // "Open path in terminal" opens the thread while the menu still follows it.
-    streamIsShared: () => isRemoteHostThreadFollowed(hostId, summary.id),
-  });
+  const stop = holdHostThreadDetail(queryClient, hostId, summary.id);
   await new Promise<void>((resolve) => {
     const timer = window.setTimeout(done, 1_500);
     const unsubscribe = store.subscribe(() => {
@@ -159,8 +157,9 @@ export function useRemoteThreadMenu(input: { hostId: HostId; host: string }): {
   const providerStatuses = useProviderStatusesForLocalConfig(hostId);
   const { continueThreadHandoff, createThreadHandoff, createTranscriptHandoff } =
     useThreadHandoff();
+  const queryClient = useQueryClient();
   const removeWorktreeMutation = useMutation(
-    gitRemoveWorktreeMutationOptions({ queryClient: useQueryClient(), hostId }),
+    gitRemoveWorktreeMutationOptions({ queryClient, hostId }),
   );
   const copyPath = useCopyPathToClipboard();
   const copyThreadId = useCopyThreadIdToClipboard();
@@ -373,7 +372,7 @@ export function useRemoteThreadMenu(input: { hostId: HostId; host: string }): {
     const extraItemIds = new Set(
       extraItems.flatMap((item) => item.children?.map((child) => child.id) ?? [item.id]),
     );
-    const detail = await loadThreadDetail(hostId, summary);
+    const detail = await loadThreadDetail(queryClient, hostId, summary);
     try {
       const { thread } = detail;
       const project = hostHandle(hostId)

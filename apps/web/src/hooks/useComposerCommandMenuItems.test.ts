@@ -5,6 +5,7 @@ import {
   buildThreadMentionComposerItems,
   resolveThreadMentionForThreadId,
   safeConnectorHost,
+  useComposerCommandMenuItems,
 } from "./useComposerCommandMenuItems";
 
 function project(id: string, kind: Project["kind"], name: string): Project {
@@ -244,5 +245,40 @@ describe("safeConnectorHost", () => {
     );
     expect(safeConnectorHost("not-a-url")).toBe("");
     expect(safeConnectorHost("")).toBe("");
+  });
+});
+
+describe("provider commands across keystrokes", () => {
+  it("keeps one menu item per command, so its row is not drawn again for every key", () => {
+    const providerNativeCommands = [
+      { name: "verify", description: "Check a change in the running app" },
+      { name: "scope", description: "Verify that an asset is in scope" },
+    ];
+    const itemsFor = (query: string) =>
+      useComposerCommandMenuItems({
+        composerTrigger: {
+          kind: "slash-command",
+          query,
+          rangeStart: 0,
+          rangeEnd: query.length + 1,
+        },
+        provider: "claudeAgent",
+        providerPlugins: [],
+        providerNativeCommands,
+        providerSkills: [],
+        workspaceEntries: [],
+        searchableModelOptions: [],
+        supportsFastSlashCommand: false,
+        canOfferCompactCommand: false,
+        canOfferReviewCommand: false,
+        canOfferForkCommand: false,
+        canOfferSideCommand: false,
+        canOfferExportCommand: false,
+        dynamicAgents: [],
+      }).filter((item) => item.type === "provider-native-command");
+    const [verify, scope] = itemsFor("ver");
+    expect([verify?.label, scope?.label]).toEqual(["/verify", "/scope"]);
+    expect(itemsFor("verify")[0]).toBe(verify);
+    expect(itemsFor("sco")[0]).toBe(scope);
   });
 });

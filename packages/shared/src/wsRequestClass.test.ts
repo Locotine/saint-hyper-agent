@@ -8,8 +8,28 @@ import {
 } from "./wsRequestClass";
 
 describe("wsRequestClass", () => {
-  it("keeps the per-connection budgets the server and client both enforce", () => {
-    expect(WS_REQUEST_CLASS_LIMITS).toEqual({ control: 16, standard: 12, "expensive-read": 2 });
+  it("never lets work that waits for a model take the place of a Git or chat read", () => {
+    for (const method of [
+      WS_METHODS.serverGenerateThreadRecap,
+      WS_METHODS.gitSummarizeDiff,
+      WS_METHODS.providerCompactThread,
+      WS_METHODS.serverListProviderUsage,
+    ]) {
+      expect(classifyWsRequest(method)).toBe("long-running");
+    }
+    expect(classifyWsRequest(WS_METHODS.gitReadWorkingTreeDiff)).toBe("expensive-read");
+    expect(classifyWsRequest(ORCHESTRATION_WS_METHODS.getThreadDetailSnapshot)).toBe(
+      "expensive-read",
+    );
+  });
+
+  it("keeps the per-connection budgets", () => {
+    expect(WS_REQUEST_CLASS_LIMITS).toEqual({
+      control: 16,
+      standard: 12,
+      "expensive-read": 8,
+      "long-running": 6,
+    });
     expect(classifyWsRequest(ORCHESTRATION_WS_METHODS.dispatchCommand)).toBe("control");
     expect(classifyWsRequest(ORCHESTRATION_WS_METHODS.replayEvents)).toBe("expensive-read");
     expect(classifyWsRequest(WS_METHODS.gitListBranches)).toBe("standard");

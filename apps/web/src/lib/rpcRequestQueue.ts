@@ -1,10 +1,8 @@
 // FILE: rpcRequestQueue.ts
-// Purpose: Client-side FIFO slots per unary RPC class, mirroring server admission.
+// Purpose: Client-side FIFO slots per unary RPC class.
 // Layer: Web transport helper
-// Why: The server rejects a request when its class budget is in use, and the
-//      transport used to re-send every 250 ms until a slot freed, so each waiting
-//      caller cost about four rejected round trips a second. Waiting here sends
-//      nothing, and slots are granted in arrival order.
+// Why: A burst of reads must not flood the server or the connection to a host.
+//      Waiting here sends nothing, and slots are granted in arrival order.
 //      Written from scratch: @tanstack/pacer's AsyncQueuer has no acquire/release
 //      or per-waiter abort, and Effect's Semaphore does not grant in FIFO order.
 

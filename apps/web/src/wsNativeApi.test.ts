@@ -194,6 +194,29 @@ describe("wsNativeApi", () => {
     expect(requestMock).not.toHaveBeenCalled();
   });
 
+  it("streams a host's automation events only while something listens", async () => {
+    const { createHostNativeApi } = await import("./wsNativeApi");
+    const { WsTransport } = await import("./wsTransport");
+    const api = createHostNativeApi(new WsTransport("ws://host"));
+    const automationSubscriptions = () =>
+      subscribeMock.mock.calls.filter(([channel]) => channel === WS_CHANNELS.automationEvent);
+    expect(automationSubscriptions()).toHaveLength(0);
+
+    const first = vi.fn();
+    const second = vi.fn();
+    const stopFirst = api.automation.onEvent(first);
+    const stopSecond = api.automation.onEvent(second);
+    expect(automationSubscriptions()).toHaveLength(1);
+    const event = { type: "definition-deleted", automationId: "automation-1" };
+    emitPush(WS_CHANNELS.automationEvent, event as never);
+    expect(first).toHaveBeenCalledWith(event);
+    expect(second).toHaveBeenCalledWith(event);
+
+    stopFirst();
+    stopSecond();
+    expect(channelListeners.get(WS_CHANNELS.automationEvent)?.size ?? 0).toBe(0);
+  });
+
   it("forwards exhausted shell failures and removes unsubscribed listeners", async () => {
     const { createWsNativeApi, onShellStreamFailure } = await import("./wsNativeApi");
     createWsNativeApi();

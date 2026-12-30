@@ -41,7 +41,6 @@ import {
   type LucideIcon,
   NewThreadIcon,
   PinIcon,
-  PlayIcon,
   SearchIcon,
   TrashCanIcon,
   TemporaryThreadIcon,
@@ -351,6 +350,7 @@ import {
 import { useProjectAgentSummaries } from "./chat/project/useProjectAgentSummaries";
 import { RenameDialog } from "./RenameDialog";
 import { EditProjectDialog, type EditProjectValue } from "./EditProjectDialog";
+import { ProjectRunDialog } from "./ProjectRunDialog";
 import { ProjectContextMenu, type ProjectContextMenuId } from "./ProjectContextMenu";
 import { ReactContextMenuHost, showReactContextMenu } from "./ReactContextMenu";
 import { RelocateProjectDialog } from "./RelocateProjectDialog";
@@ -393,16 +393,6 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
 import { Popover, PopoverPopup } from "./ui/popover";
 import { DisclosureChevron } from "./ui/DisclosureChevron";
-import { Input } from "./ui/input";
-import {
-  Dialog,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogPanel,
-  DialogPopup,
-  DialogTitle,
-} from "./ui/dialog";
 import { ShortcutKbd } from "./ui/kbd";
 import {
   Menu,
@@ -533,10 +523,8 @@ import { useThreadActionShortcuts } from "../hooks/useThreadActionShortcuts";
 import { usePinnedProjectAgentsStore } from "../pinnedProjectAgentsStore";
 import { usePinnedProjectsStore } from "../pinnedProjectsStore";
 import { reconcileOptimisticPinState } from "../pinning.logic";
-import {
-  createThreadDetailPrewarmController,
-  useThreadDetailPrewarm,
-} from "../threadDetailPrewarm";
+import { createThreadDetailPrewarmController } from "../threadDetailPrewarm";
+import { useThreadPrewarmIntent } from "../threadPrewarmIntent";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import {
   areSidebarSearchThreadListsEqual,
@@ -1200,6 +1188,7 @@ const SidebarPinnedThreadRow = memo(function SidebarPinnedThreadRow({
     hasPendingUserInput: thread.hasPendingUserInput,
     isPreparingWorktree,
   });
+  const threadPrewarm = useThreadPrewarmIntent();
   const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
   const hoverAnchorId = createSidebarThreadHoverAnchorId({
     scope: "pinned",
@@ -1249,6 +1238,8 @@ const SidebarPinnedThreadRow = memo(function SidebarPinnedThreadRow({
                   threadStatus?.label === "Reminder" && SIDEBAR_ROW_SNOOZE_REMINDER_CLASS_NAME,
                 ),
           )}
+          onPointerEnter={(event) => threadPrewarm.onPointerEnter(event, LOCAL_HOST_ID, thread.id)}
+          onPointerLeave={threadPrewarm.onPointerLeave}
           onPointerDown={(event) => actionsRef.current?.primeThreadActivation(event, thread.id)}
           onClick={(event) => actionsRef.current?.activateThreadRow(thread.id, event.currentTarget)}
           onDoubleClick={(event) => {
@@ -1416,6 +1407,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow({
       Boolean(thread.handoff?.sourceProvider),
     threadAutomations,
   });
+  const threadPrewarm = useThreadPrewarmIntent();
   const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
   const hoverAnchorId = createSidebarThreadHoverAnchorId({
     scope: topLevel ? "chat" : "project",
@@ -1475,6 +1467,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow({
               onClick={(event) => {
                 actionsRef.current?.handleThreadClick(event, thread.id, orderedProjectThreadIds);
               }}
+              onPointerEnter={(event) =>
+                threadPrewarm.onPointerEnter(event, LOCAL_HOST_ID, thread.id)
+              }
+              onPointerLeave={threadPrewarm.onPointerLeave}
               onPointerDown={(event) => actionsRef.current?.primeThreadActivation(event, thread.id)}
               onDoubleClick={(event) => {
                 event.preventDefault();
@@ -2389,28 +2385,20 @@ export default function Sidebar() {
     ],
   );
   const draftThreadIdSet = useThreadIdsWithPendingDraft();
-  const {
-    projectRunsByProjectId,
-    projectRunServerByProjectId,
-    projectRunDialogProjectId,
-    projectRunDialogProject,
-    projectRunDialogExistingRun,
-    projectRunDialogCommandDraft,
-    setProjectRunDialogCommandDraft,
-    projectRunDialogCommandIsValid,
-    projectRunDialogCommandIsPending,
-    openProjectRunDialog,
-    closeProjectRunDialog,
-    handleConfirmProjectRun,
-    handleStopProjectRun,
-    handleOpenProjectRunServer,
-  } = useSidebarProjectRunController({
+  const projectRunController = useSidebarProjectRunController({
     projects,
     projectById,
     homeDir,
     chatWorkspaceRoot,
     menuProjectId: projectContextMenuState?.projectId ?? null,
   });
+  const {
+    projectRunsByProjectId,
+    projectRunServerByProjectId,
+    openProjectRunDialog,
+    handleStopProjectRun,
+    handleOpenProjectRunServer,
+  } = projectRunController;
   // Resolve the active thread's project for real threads AND not-yet-persisted draft threads.
   // Without the draft fallback, opening a fresh group chat (a draft at /$threadId) would drop
   // out of the Groups surface and snap the segmented picker back to Projects.
@@ -3441,7 +3429,11 @@ export default function Sidebar() {
     [openRenameThreadDialog],
   );
 
-  const { prewarmThreadDetail: prewarmThreadDetailForIntent } = useThreadDetailPrewarm();
+  const threadPrewarm = useThreadPrewarmIntent();
+  const prewarmThreadDetailForIntent = useCallback(
+    (threadId: ThreadId) => threadPrewarm.prewarm(LOCAL_HOST_ID, threadId),
+    [threadPrewarm],
+  );
 
   const primeThreadActivation = useCallback(
     (event: ReactPointerEvent<HTMLElement>, threadId: ThreadId) => {
@@ -7695,9 +7687,11 @@ export default function Sidebar() {
           }
           pinLabel={pinActionLabel("project", projectContextMenuIsPinned)}
           hasThreads={projectContextMenuHasAnyThreads}
-          local={{
+          devServer={{
             isRunning: projectContextMenuIsRunning,
             hasOpenServer: projectContextMenuHasOpenServer,
+          }}
+          local={{
             hasArchivableThreads: projectContextMenuHasArchivableThreads,
             moveToSpace: (
               <MenuSub keepOpenOnFocusOut>
@@ -7825,71 +7819,7 @@ export default function Sidebar() {
         </Menu>
       ) : null}
 
-      <Dialog
-        open={projectRunDialogProjectId !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            closeProjectRunDialog();
-          }
-        }}
-      >
-        <DialogPopup className="max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base">
-              <PlayIcon className="size-4 text-emerald-500" />
-              Start dev
-            </DialogTitle>
-            <DialogDescription>
-              {projectRunDialogProject ? projectRunDialogProject.name : "Project"}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogPanel className="space-y-2">
-            <label
-              htmlFor="project-run-command-input"
-              className="block text-ui-xs font-medium text-[var(--color-text-foreground-secondary)]"
-            >
-              Command
-            </label>
-            <Input
-              id="project-run-command-input"
-              autoFocus
-              spellCheck={false}
-              autoComplete="off"
-              autoCapitalize="off"
-              autoCorrect="off"
-              placeholder="e.g. npm run dev"
-              value={projectRunDialogCommandDraft}
-              aria-invalid={
-                projectRunDialogCommandIsValid || projectRunDialogCommandIsPending
-                  ? undefined
-                  : true
-              }
-              onChange={(event) => setProjectRunDialogCommandDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  handleConfirmProjectRun();
-                }
-              }}
-            />
-            {projectRunDialogCommandIsValid || projectRunDialogCommandIsPending ? null : (
-              <p className="text-ui-sm text-destructive">Enter a command to run.</p>
-            )}
-          </DialogPanel>
-          <DialogFooter>
-            <Button variant="outline" onClick={closeProjectRunDialog}>
-              Cancel
-            </Button>
-            <Button
-              onClick={handleConfirmProjectRun}
-              disabled={!projectRunDialogCommandIsValid || Boolean(projectRunDialogExistingRun)}
-            >
-              <PlayIcon className="size-4" />
-              Run
-            </Button>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+      <ProjectRunDialog controller={projectRunController} />
 
       <SnoozeUntilDialog
         open={snoozeDialogThreadId !== null}

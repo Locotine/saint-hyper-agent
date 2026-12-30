@@ -382,6 +382,7 @@ import {
 } from "./chat/MessagesTimeline.logic";
 import { ProjectPicker } from "./chat/ProjectPicker";
 import { useHostThreadActions } from "../hooks/useHostThreadActions";
+import { serverConfigQueryOptions } from "../lib/serverReactQuery";
 import { useRemoteHostAlias } from "../hooks/useRemoteSshState";
 import {
   isRemoteForwardableLoopbackUrl,
@@ -1229,7 +1230,14 @@ export default function ChatView({
     composerDraft.interactionMode ?? activeThread?.interactionMode ?? DEFAULT_INTERACTION_MODE;
   const isServerThread = serverThread !== undefined;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
-  const canCheckoutPullRequestIntoThread = isLocalDraftThread;
+  // A new chat on a host is already on its server, where a new chat here is still a draft.
+  const isUnstartedHostThread =
+    isRemoteHost &&
+    serverThread !== undefined &&
+    serverThread.session === null &&
+    serverThread.latestTurn === null &&
+    serverThread.messages.length === 0;
+  const canCheckoutPullRequestIntoThread = isLocalDraftThread || isUnstartedHostThread;
   const diffOpen = rawSearch.panel === "diff";
   const browserOpen = rawSearch.panel === "browser";
   const resolvedDiffOpen = panelState ? panelState.panel === "diff" : diffOpen;
@@ -1446,6 +1454,20 @@ export default function ChatView({
         envMode: input.envMode,
         ...(input.lastKnownPr !== undefined ? { lastKnownPr: input.lastKnownPr } : {}),
       };
+      if (isUnstartedHostThread) {
+        await chatHost.requireApi().orchestration.dispatchCommand({
+          type: "thread.meta.update",
+          commandId: newCommandId(),
+          threadId,
+          ...draftThreadContext,
+        });
+        setStoreThreadWorkspace(threadId, {
+          branch: input.branch,
+          worktreePath: input.worktreePath,
+          envMode: input.envMode,
+        });
+        return;
+      }
       const storedDraftThread = getDraftThreadByProjectId(activeProject.id);
       if (storedDraftThread) {
         setDraftThreadContext(storedDraftThread.threadId, draftThreadContext);
@@ -1490,9 +1512,11 @@ export default function ChatView({
       getDraftThread,
       getDraftThreadByProjectId,
       isServerThread,
+      isUnstartedHostThread,
       navigate,
       setDraftThreadContext,
       setProjectDraftThreadId,
+      setStoreThreadWorkspace,
       threadId,
     ],
   );
@@ -2795,7 +2819,9 @@ export default function ChatView({
     );
     return new Set(nonPersistedComposerImageIds.filter((id) => !durableBlobIds.has(id)));
   }, [durablyPersistedComposerImageIds, nonPersistedComposerImageIds]);
-  const keybindings = serverConfigQuery.data?.keybindings ?? EMPTY_KEYBINDINGS;
+  // Shortcuts belong to this computer, whichever host the chat runs on.
+  const shortcutConfigQuery = useQuery(serverConfigQueryOptions());
+  const keybindings = shortcutConfigQuery.data?.keybindings ?? EMPTY_KEYBINDINGS;
   const availableEditors = serverConfigQuery.data?.availableEditors ?? EMPTY_AVAILABLE_EDITORS;
   const { rememberCustomBinaryPathForDispatch, providerStatuses } = useChatProviderStatus({
     activeThread,
@@ -5720,9 +5746,10 @@ export default function ChatView({
       void navigate({
         to: "/automations/$automationId",
         params: { automationId },
+        search: chatHost.hostId === LOCAL_HOST_ID ? {} : { host: chatHost.hostId },
       });
     },
-    [navigate],
+    [chatHost.hostId, navigate],
   );
   // The Overview row menu's "Open in split view" mirrors SingleChatSurface's
   // split helper: seed a split view off the thread, then swap the route to it.

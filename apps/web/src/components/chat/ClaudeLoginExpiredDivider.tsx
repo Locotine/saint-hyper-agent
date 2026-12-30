@@ -5,6 +5,8 @@
 //      login continues the stopped task.
 
 import type { ThreadId } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
+import { useQueryClient } from "@tanstack/react-query";
 import { lazy, memo, Suspense, useState } from "react";
 
 import {
@@ -14,6 +16,8 @@ import {
 } from "~/appSettings";
 import { useHostHandle } from "~/hosts/hostScope";
 import { PlayIcon } from "~/lib/icons";
+import { resolveProviderInstancesForHost } from "~/lib/providerAvailability";
+import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
 import { getThreadFromState } from "../../threadDerivation";
 import { ProviderIcon } from "../ProviderIcon";
 import { Button } from "../ui/button";
@@ -34,13 +38,21 @@ export const ClaudeLoginExpiredDivider = memo(function ClaudeLoginExpiredDivider
 }) {
   const { settings } = useAppSettings();
   const chatHost = useHostHandle();
+  const queryClient = useQueryClient();
   const [signInAccount, setSignInAccount] = useState<ProviderInstanceOption | null>(null);
 
   const startLogin = () => {
     const thread = threadId ? getThreadFromState(chatHost.store.getState(), threadId) : undefined;
-    const accounts = getProviderInstanceOptions(settings).filter(
-      (account) => account.provider === "claudeAgent",
-    );
+    // The accounts of the chat's machine: a host reports its own.
+    const accounts = resolveProviderInstancesForHost({
+      hostId: chatHost.hostId,
+      localProviderInstances: getProviderInstanceOptions(settings),
+      providerStatuses:
+        chatHost.hostId === LOCAL_HOST_ID
+          ? []
+          : (queryClient.getQueryData(serverConfigQueryOptions(chatHost.hostId).queryKey)
+              ?.providers ?? []),
+    }).filter((account) => account.provider === "claudeAgent");
     const accountById = (instanceId: string | null | undefined) =>
       accounts.find((account) => account.instanceId === instanceId);
     setSignInAccount(

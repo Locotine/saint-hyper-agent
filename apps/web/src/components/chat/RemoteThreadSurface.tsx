@@ -11,7 +11,6 @@ import { threadRouteParam, type HostId } from "@saint/shared/hostId";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
-import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
 import { HostScope } from "~/hosts/hostScope";
 import { hostStores } from "~/hosts/hostStores";
 import { useHostThreadDetail } from "~/hosts/hostThreadDetail";
@@ -20,14 +19,7 @@ import { isSplitRoute, resolveRouteChatSurface } from "~/splitViewRoute";
 import { selectSplitView, useSplitViewStore } from "~/splitViewStore";
 import { SingleChatSurface } from "./SingleChatSurface";
 import { SplitChatSurface } from "./SplitChatSurface";
-import { Alert, AlertDescription } from "../ui/alert";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
-
-const RECONNECT_HINT = "Reconnect it in Settings → Remote hosts.";
-
-function useHostAlias(hostId: HostId): string {
-  return useRemoteHostAlias(hostId) ?? "This host";
-}
+import { RemoteHostReadOnlyNote, RemoteHostUnavailable } from "../RemoteHostOffline";
 
 export function RemoteThreadSurface(props: {
   hostId: HostId;
@@ -73,33 +65,17 @@ export function RemoteThreadSurface(props: {
     hostStores.subscribe,
     () => hostStores.get(hostId).getState().threadDetailSyncById?.[threadId] === "synced",
   );
-  const alias = useHostAlias(hostId);
 
   if (surface === "hold") return null;
 
   if (!live && !loaded) {
-    return (
-      <Empty className="flex-1">
-        <EmptyHeader>
-          <EmptyTitle>{connecting ? `Connecting to ${alias}…` : `${alias} is offline`}</EmptyTitle>
-          <EmptyDescription>
-            {connecting
-              ? "Waiting for the remote host to finish connecting."
-              : `This chat has not loaded yet. ${RECONNECT_HINT}`}
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    );
+    return <RemoteHostUnavailable hostId={hostId} subject="chat" connecting={connecting} />;
   }
 
   return (
     <HostScope hostId={hostId}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {live || connecting ? null : (
-          <Alert variant="warning" size="sm" className="m-2 w-auto">
-            <AlertDescription>{`${alias} is offline, so this chat is read-only. ${RECONNECT_HINT}`}</AlertDescription>
-          </Alert>
-        )}
+        {live || connecting ? null : <RemoteHostReadOnlyNote hostId={hostId} subject="chat" />}
         {/* The same surfaces as this computer's chats: right dock, Explorer and Browser included. */}
         {surface === "split" && splitView ? (
           <SplitChatSurface splitViewId={splitView.id} routeThreadId={threadId} />

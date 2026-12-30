@@ -17,6 +17,7 @@ fn a_session_starts_within_its_budget() {
     let everything = HarnessCapabilities {
         gateway_control: true,
         workspace_write: true,
+        browser: true,
     };
     // An ordinary chat with full access, without Computer.
     let mut listed: Vec<Value> = tools()

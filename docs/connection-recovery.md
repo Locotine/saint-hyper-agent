@@ -60,3 +60,11 @@ query fallback alone does not prove the stream recovered.
 Exhaustion does not clear thread cursors or reconnect the whole transport. The
 server owns its bounded event buffers and resume/snapshot policy; this client
 change does not edit server handlers or their buffering hooks.
+
+A thread of a connected host has one stream, shared by every view of it
+(`holdHostThreadDetail` in `apps/web/src/hosts/hostThreadDetail.ts`). Opening it again
+on the same connection sends the last applied sequence, so the host replies with only
+the gap. The sequence counts only while the store still holds the messages it was
+recorded with; after an eviction, a stream failure or a reconnect the thread starts
+over with a snapshot. `useThreadPrewarmIntent` loads the one thread the pointer rests
+on, local or remote, and drops it after ten seconds if it is not opened.

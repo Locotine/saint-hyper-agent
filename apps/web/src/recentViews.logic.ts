@@ -4,11 +4,18 @@
 // Exports: recent view types plus MRU update, pruning, and display derivation helpers
 
 import type { ProjectId, ProviderKind, ThreadId } from "@saint/contracts";
-import { localThreadId, scopeLocalThread, type ScopedThreadId } from "@saint/shared/hostId";
+import {
+  LOCAL_HOST_ID,
+  hostIdOf,
+  scopeLocalThread,
+  unscopeThread,
+  type ScopedThreadId,
+} from "@saint/shared/hostId";
 import type {
   ResolvedTerminalVisualIdentity,
   TerminalIconKey,
 } from "@saint/shared/terminalThreads";
+import type { RemoteHostView } from "./hosts/hostStores";
 import type { Project, SidebarThreadSummary } from "./types";
 
 export const MAX_RECENT_VIEWS = 5;
@@ -153,6 +160,23 @@ export function pruneRecentViews(
   return nextViews;
 }
 
+/**
+ * True for a chat on a host that is out of reach. Such a view is left out of the switcher, where
+ * it could open nothing, but stays remembered for when the host is back. The chat being viewed
+ * still counts: its last known content is on screen.
+ */
+export function isAwayRecentView(
+  view: RecentView,
+  remoteHosts: readonly RemoteHostView[],
+  currentView: RecentView | null,
+): boolean {
+  if (view.kind !== "thread") return false;
+  const hostId = hostIdOf(view.threadId);
+  if (hostId === LOCAL_HOST_ID) return false;
+  if (currentView?.kind === "thread" && currentView.threadId === view.threadId) return false;
+  return !remoteHosts.some((host) => host.hostId === hostId && host.live);
+}
+
 function normalizeAvailableView(
   view: RecentView,
   availability: RecentViewAvailability,
@@ -218,22 +242,21 @@ export function buildRecentViewDisplayEntries(input: {
   recentViews: readonly RecentView[];
   currentView: RecentView | null;
   threadsById: Readonly<Record<string, SidebarThreadSummary | undefined>>;
+  /** Drafts of every host, by scoped id. */
   draftThreadsById?: Readonly<Record<string, RecentViewThreadDraftSummary | undefined>>;
   projects: readonly Project[];
+  /** The other hosts' chats and projects; `threadsById` and `projects` are this computer's. */
+  remoteHosts?: readonly RemoteHostView[];
   pinnedThreadIds: readonly ScopedThreadId[];
-  terminalVisualIdentityByThreadId?: ReadonlyMap<ThreadId, ResolvedTerminalVisualIdentity>;
+  terminalVisualIdentityByThreadId?: ReadonlyMap<ScopedThreadId, ResolvedTerminalVisualIdentity>;
 }): RecentViewDisplayEntry[] {
   const currentKey = input.currentView ? recentViewKey(input.currentView) : null;
-  const projectNameById = new Map(input.projects.map((project) => [project.id, project.name]));
   const pinnedThreadIds = new Set(input.pinnedThreadIds);
 
   return input.recentViews.map((view) => {
     const key = recentViewKey(view);
-    // Summaries, drafts and terminals are still keyed by this computer's raw ids.
-    const localId = view.kind === "thread" ? localThreadId(view.threadId) : null;
-    const terminalVisualIdentity = localId
-      ? input.terminalVisualIdentityByThreadId?.get(localId)
-      : null;
+    const terminalVisualIdentity =
+      view.kind === "thread" ? input.terminalVisualIdentityByThreadId?.get(view.threadId) : null;
     const base = {
       key,
       view,
@@ -247,9 +270,17 @@ export function buildRecentViewDisplayEntries(input: {
 
     switch (view.kind) {
       case "thread": {
-        const summary = localId ? input.threadsById[localId] : undefined;
-        const thread = summary ?? (localId ? input.draftThreadsById?.[localId] : undefined);
-        const projectName = thread ? projectNameById.get(thread.projectId) : null;
+        const { hostId, threadId } = unscopeThread(view.threadId);
+        // Raw ids repeat across hosts: look the chat and its project up on its own host only.
+        const host =
+          hostId === LOCAL_HOST_ID
+            ? input
+            : input.remoteHosts?.find((candidate) => candidate.hostId === hostId);
+        const summary = host?.threadsById[threadId];
+        const thread = summary ?? input.draftThreadsById?.[view.threadId];
+        const projectName = thread
+          ? host?.projects.find((project) => project.id === thread.projectId)?.name
+          : null;
         const provider = summary?.modelSelection.provider;
         const title = normalizeOptionalId(thread?.title) ?? "New chat";
         const subtitleParts = [

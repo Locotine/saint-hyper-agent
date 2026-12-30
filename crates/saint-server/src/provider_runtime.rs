@@ -1111,7 +1111,80 @@ pub fn build_spawn_command(bin_path: &Path) -> Command {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     strip_inherited_saint_env(&mut cmd);
+    if let Some(list) = loopback_no_proxy(|name| std::env::var(name).ok()) {
+        cmd.env("NO_PROXY", &list).env("no_proxy", list);
+    }
     cmd
+}
+
+/// `NO_PROXY` with this computer in it, when the environment has a proxy: an agent reaches Saint's
+/// tools on a local port, which no proxy can. `None` when nothing has to change.
+fn loopback_no_proxy(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let value = |names: &[&str]| {
+        let found = names.iter().filter_map(|name| read(name));
+        found.map(|v| v.trim().to_string()).find(|v| !v.is_empty())
+    };
+    value(&[
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ])?;
+    let current = value(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+    let has = |host: &str| {
+        current
+            .split(',')
+            .any(|entry| matches!(entry.trim(), "*") || entry.trim() == host)
+    };
+    let missing: Vec<&str> = ["127.0.0.1", "localhost"]
+        .into_iter()
+        .filter(|h| !has(h))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let kept = (!current.is_empty()).then_some(current.as_str());
+    Some(
+        kept.into_iter()
+            .chain(missing)
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::loopback_no_proxy;
+
+    #[test]
+    fn a_proxy_never_stands_between_an_agent_and_saints_tools() {
+        let with = |vars: &'static [(&str, &str)]| {
+            loopback_no_proxy(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            })
+        };
+        assert_eq!(with(&[("NO_PROXY", "corp")]), None);
+        assert_eq!(
+            with(&[("https_proxy", "http://proxy:3128")]).as_deref(),
+            Some("127.0.0.1,localhost")
+        );
+        assert_eq!(
+            with(&[
+                ("HTTP_PROXY", "http://proxy"),
+                ("NO_PROXY", "corp, localhost")
+            ])
+            .as_deref(),
+            Some("corp, localhost,127.0.0.1")
+        );
+        assert_eq!(
+            with(&[("HTTP_PROXY", "http://proxy"), ("no_proxy", "*")]),
+            None
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,18 +1,19 @@
 // FILE: wsRequestClass.ts
 // Purpose: Per-connection unary RPC classes and their concurrency budgets.
 // Layer: Shared server/web protocol policy
-// Why: The server admits at most this many unary requests per class and
-//      connection and rejects the rest; the web transport queues against the same
-//      budgets so it never sends a request the server would reject.
+// Why: The web transport sends at most this many unary requests per class at once
+//      and queues the rest. Work that takes minutes (a provider writing a summary)
+//      has a class of its own, so that Git, files and chats never wait for it.
 
 import { ORCHESTRATION_WS_METHODS, WS_METHODS, WsRpcError } from "@saint/contracts";
 
-export type WsRequestClass = "control" | "standard" | "expensive-read";
+export type WsRequestClass = "control" | "standard" | "expensive-read" | "long-running";
 
 export const WS_REQUEST_CLASS_LIMITS: Readonly<Record<WsRequestClass, number>> = {
   control: 16,
   standard: 12,
-  "expensive-read": 2,
+  "expensive-read": 8,
+  "long-running": 6,
 };
 
 const CONTROL_METHODS = new Set<string>([
@@ -56,20 +57,13 @@ const EXPENSIVE_READ_METHODS = new Set<string>([
   WS_METHODS.gitReadFileAtRev,
   WS_METHODS.gitListRecentCommits,
   WS_METHODS.gitWorkingTreeDiffStats,
-  WS_METHODS.gitSummarizeDiff,
-  WS_METHODS.gitPullRequestSnapshot,
-  WS_METHODS.serverGetProviderUsageSnapshot,
-  WS_METHODS.serverListProviderUsage,
   WS_METHODS.serverGetDiagnostics,
-  WS_METHODS.serverPrewarmVoice,
-  WS_METHODS.serverGenerateThreadRecap,
-  WS_METHODS.serverGenerateAutomationIntent,
-  WS_METHODS.serverTranscribeVoice,
+
   WS_METHODS.statsGetProfileStats,
   WS_METHODS.statsGetProfileTokenStats,
   WS_METHODS.statsGetRecap,
   WS_METHODS.statsGetProviderContributions,
-  WS_METHODS.providerCompactThread,
+
   WS_METHODS.providerGetContextUsage,
   WS_METHODS.providerGetMcpStatus,
   WS_METHODS.providerListCommands,
@@ -81,7 +75,22 @@ const EXPENSIVE_READ_METHODS = new Set<string>([
   WS_METHODS.providerListAgents,
 ]);
 
+/** Waits for a model or for a service on the internet, not for this server. */
+const LONG_RUNNING_METHODS = new Set<string>([
+  WS_METHODS.gitSummarizeDiff,
+  WS_METHODS.gitPullRequestSnapshot,
+  WS_METHODS.serverGetProviderUsageSnapshot,
+  WS_METHODS.serverListProviderUsage,
+  WS_METHODS.serverPrewarmVoice,
+  WS_METHODS.serverGenerateThreadRecap,
+  WS_METHODS.serverGenerateAutomationIntent,
+  WS_METHODS.serverTranscribeVoice,
+  WS_METHODS.providerCompactThread,
+]);
+
 export function classifyWsRequest(method: string): WsRequestClass {
+  if (LONG_RUNNING_METHODS.has(method)) return "long-running";
+
   if (CONTROL_METHODS.has(method)) return "control";
   if (EXPENSIVE_READ_METHODS.has(method)) return "expensive-read";
   return "standard";

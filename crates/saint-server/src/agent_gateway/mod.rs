@@ -25,7 +25,7 @@ pub(crate) use check_log::is_error_line;
 pub(crate) use hub_quota::HubQuota;
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
-mod browser_tools;
+pub(crate) mod browser_tools;
 pub(crate) mod computer_guidance;
 mod computer_tools;
 pub(crate) use computer_tools::{is_computer_tool, obvious_tab, ComputerMemory};
@@ -358,9 +358,11 @@ pub(crate) fn permitted_tools(
     caller: &GatewayCaller,
 ) -> Vec<&'static GatewayTool> {
     let capabilities = caller_capabilities(state, caller);
+    let browser = browser_tools::available();
     tools()
         .iter()
         .filter(|tool| capabilities.contains(&tool.required_capability.as_str()))
+        .filter(|tool| browser || tool.group != ToolGroup::Browser)
         .collect()
 }
 

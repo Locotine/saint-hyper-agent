@@ -16,9 +16,15 @@ import {
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
 } from "@saint/shared/model";
+import {
+  LOCAL_HOST_ID,
+  remoteHostFromSearch,
+  threadRouteParam,
+  type HostId,
+} from "@saint/shared/hostId";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { type ReactNode, useRef, useState, useSyncExternalStore } from "react";
 
 import { getProviderStartOptions, useAppSettings } from "~/appSettings";
 import {
@@ -59,7 +65,12 @@ import {
 import { CHAT_BACKGROUND_CLASS_NAME } from "~/components/chat/composerPickerStyles";
 import { Button } from "~/components/ui/button";
 import { StatusDot } from "~/components/ui/status-chip";
+import { RemoteHostReadOnlyNote, RemoteHostUnavailable } from "~/components/RemoteHostOffline";
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
+import { useHostAutomationEvents } from "~/hooks/useHostAutomations";
+import { HostScope, useHostId } from "~/hosts/hostScope";
+import { hostStores } from "~/hosts/hostStores";
+import { hostScopedQueryKey } from "~/hosts/viewedHost";
 import { automationApprovalGaps, buildAutomationDraftWarnings } from "~/lib/automationDraft";
 import {
   automationFailurePolicyOptions,
@@ -75,6 +86,7 @@ import { automationLifecycleState, canPauseAutomation } from "~/lib/automationSt
 import { useDesktopTopBarWindowControlsGutterClassName } from "~/hooks/useDesktopTopBarGutter";
 import { RouteSurfaceHeader } from "~/components/RouteSurface";
 import { CentralIcon } from "~/lib/central-icons";
+import { projectApiFor } from "~/lib/projectReactQuery";
 import { cn } from "~/lib/utils";
 import {
   buildModelSelection,
@@ -105,8 +117,22 @@ import {
 import { resolveThreadPickerTitle } from "./-chatThreadRoute.logic";
 
 export const Route = createFileRoute("/_chat/automations/$automationId")({
-  component: AutomationDetailView,
+  validateSearch: (raw: Record<string, unknown>): { host?: HostId } => {
+    const host = remoteHostFromSearch(raw.host);
+    return host ? { host } : {};
+  },
+  component: AutomationDetailRouteView,
 });
+
+/** `host` names the connected host that owns the automation; absent for this computer. */
+function AutomationDetailRouteView() {
+  const hostId = Route.useSearch().host ?? LOCAL_HOST_ID;
+  return (
+    <HostScope key={hostId} hostId={hostId}>
+      <AutomationDetailView />
+    </HostScope>
+  );
+}
 
 // Sidebar summaries carry every field these surfaces read (id, projectId, title,
 // sidechatSourceThreadId) and do not rebuild on streamed message/activity deltas
@@ -161,6 +187,14 @@ function automationStoppedExplanation(definition: AutomationDefinition): string 
 function AutomationDetailView() {
   const { automationId } = Route.useParams();
   const navigate = useNavigate();
+  const hostId = useHostId();
+  const hostStatus = useSyncExternalStore(hostStores.subscribe, () =>
+    hostId === LOCAL_HOST_ID ? "live" : hostStores.status(hostId).status,
+  );
+  const online = hostStatus === "live";
+  useHostAutomationEvents(hostId);
+  const openThread = (threadId: ThreadId) =>
+    void navigate({ to: "/$threadId", params: { threadId: threadRouteParam(hostId, threadId) } });
   const { settings } = useAppSettings();
   const desktopTopBarWindowControlsGutterClassName =
     useDesktopTopBarWindowControlsGutterClassName();
@@ -181,6 +215,8 @@ function AutomationDetailView() {
 
   const {
     data,
+    isLoading,
+    error,
     updateMutation,
     deleteMutation,
     runNowMutation,
@@ -195,11 +231,11 @@ function AutomationDetailView() {
   const definition = data.definitions.find((candidate) => candidate.id === automationId) ?? null;
   const runs = runsByAutomationId.get(automationId) ?? [];
   const memoryQuery = useQuery({
-    queryKey: ["automation-memory", automationId],
-    queryFn: () =>
+    queryKey: hostScopedQueryKey(["automation-memory", automationId], hostId),
+    queryFn: async () =>
       definition
-        ? ensureLocalNativeApi().automation.getMemory({ automationId: definition.id })
-        : Promise.resolve(null),
+        ? projectApiFor(hostId).automation.getMemory({ automationId: definition.id })
+        : null,
     enabled: definition !== null,
   });
   const streamedMemory =
@@ -213,6 +249,22 @@ function AutomationDetailView() {
   );
 
   if (!definition) {
+    let missingContent: ReactNode = "Automation not found.";
+    if (!online) {
+      missingContent = (
+        <div>
+          <RemoteHostUnavailable
+            hostId={hostId}
+            subject="automation"
+            connecting={hostStatus === "connecting"}
+          />
+        </div>
+      );
+    } else if (hostId !== LOCAL_HOST_ID && isLoading) {
+      missingContent = "Loading automations…";
+    } else if (hostId !== LOCAL_HOST_ID && error) {
+      missingContent = error.message;
+    }
     return (
       <RouteInsetSurface>
         <div
@@ -225,7 +277,7 @@ function AutomationDetailView() {
             <h1 className="truncate font-heading text-ui-lg font-medium">Automations</h1>
           </RouteSurfaceHeader>
           <main className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-ui leading-snug text-muted-foreground">
-            Automation not found.
+            {missingContent}
             <Button
               type="button"
               size="sm"
@@ -260,8 +312,10 @@ function AutomationDetailView() {
   const stoppedAfterFailures = !definition.enabled && definition.disabledReason === "failures";
   // A pending proposal must be accepted before the server allows any update, so every
   // inline control is read-only until then instead of erroring on each interaction.
-  const editable = !pendingProposal;
-  const editDisabledTitle = editable ? undefined : "Accept the automation proposal first";
+  // An offline host's last loaded automation stays readable.
+  const editable = !pendingProposal && online;
+  const offlineTitle = online ? undefined : "This host is not connected";
+  const editDisabledTitle = pendingProposal ? "Accept the automation proposal first" : offlineTitle;
 
   const patch = (input: Omit<AutomationUpdateInput, "id">) =>
     updateMutation.mutate({ id: definition.id, ...input });
@@ -296,7 +350,7 @@ function AutomationDetailView() {
     }
     runNowMutation.mutate(definition);
   };
-  const approvalBusy = updateMutation.isPending || runNowMutation.isPending;
+  const approvalBusy = !online || updateMutation.isPending || runNowMutation.isPending;
 
   // Applying a new model selection (model swap or a capability tweak) refreshes the saved
   // provider start options the same way the model picker does, then patches both at once.
@@ -304,10 +358,13 @@ function AutomationDetailView() {
     const providerOptions = providerOptionsForAutomationModelSelection(
       definition,
       nextModelSelection,
-      getProviderStartOptions(
-        settings,
-        nextModelSelection.instanceId ?? nextModelSelection.provider,
-      ),
+      // Binary paths, homes and accounts in settings name files on this computer.
+      hostId === LOCAL_HOST_ID
+        ? getProviderStartOptions(
+            settings,
+            nextModelSelection.instanceId ?? nextModelSelection.provider,
+          )
+        : undefined,
     );
     patch({
       modelSelection: nextModelSelection,
@@ -418,6 +475,9 @@ function AutomationDetailView() {
               <span className="truncate font-heading font-medium">{definition.name}</span>
             </div>
           </RouteSurfaceHeader>
+          {hostStatus === "stale" ? (
+            <RemoteHostReadOnlyNote hostId={hostId} subject="automation" />
+          ) : null}
 
           <main className="min-h-0 flex-1 overflow-y-auto px-6 pt-12 pb-8 sm:px-8">
             <div className="max-w-3xl space-y-4">
@@ -445,14 +505,16 @@ function AutomationDetailView() {
                       Accept it before it can run, or dismiss it to archive the suggestion.
                     </p>
                   </div>
-                  <AutomationProposalActions
-                    automationId={definition.id}
-                    onResolved={(resolution) => {
-                      if (resolution === "dismissed") {
-                        void navigate({ to: "/automations" });
-                      }
-                    }}
-                  />
+                  {online ? (
+                    <AutomationProposalActions
+                      automationId={definition.id}
+                      onResolved={(resolution) => {
+                        if (resolution === "dismissed") {
+                          void navigate({ to: "/automations" });
+                        }
+                      }}
+                    />
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -485,7 +547,8 @@ function AutomationDetailView() {
                     size="icon-sm"
                     variant="ghost"
                     aria-label={definition.enabled ? "Pause" : "Resume"}
-                    title={definition.enabled ? "Pause" : "Resume"}
+                    title={offlineTitle ?? (definition.enabled ? "Pause" : "Resume")}
+                    disabled={!online}
                     onClick={togglePause}
                   >
                     <CentralIcon name={definition.enabled ? "pause" : "play"} className="size-4" />
@@ -496,7 +559,8 @@ function AutomationDetailView() {
                   size="icon-sm"
                   variant="ghost"
                   aria-label="Delete"
-                  title="Delete"
+                  title={offlineTitle ?? "Delete"}
+                  disabled={!online}
                   onClick={() => void deleteDefinition()}
                 >
                   <CentralIcon name="trash-can-simple" className="size-4" />
@@ -506,6 +570,7 @@ function AutomationDetailView() {
                   size="sm"
                   className="ml-1.5"
                   disabled={
+                    !online ||
                     runNowMutation.isPending ||
                     pendingProposal ||
                     stoppedAfterFailures ||
@@ -522,7 +587,7 @@ function AutomationDetailView() {
                         ? "Re-enable the automation first"
                         : approvalGaps.runBlockingWarnings.length > 0
                           ? "Approve the automation first"
-                          : undefined
+                          : offlineTitle
                   }
                   onClick={() => runNowMutation.mutate(definition)}
                 >
@@ -656,12 +721,7 @@ function AutomationDetailView() {
                     {sourceThread ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          void navigate({
-                            to: "/$threadId",
-                            params: { threadId: sourceThread.id },
-                          })
-                        }
+                        onClick={() => openThread(sourceThread.id)}
                         className="min-w-0 truncate text-right text-foreground transition-colors hover:text-primary"
                       >
                         {resolveThreadPickerTitle(sourceThread.title)}
@@ -921,12 +981,7 @@ function AutomationDetailView() {
                           variant="ghost"
                           size="xs"
                           className="h-5 shrink-0 px-1.5 text-ui-xs text-muted-foreground/70"
-                          onClick={() =>
-                            void navigate({
-                              to: "/$threadId",
-                              params: { threadId: continuedThread.id },
-                            })
-                          }
+                          onClick={() => openThread(continuedThread.id)}
                         >
                           Open
                         </Button>
@@ -948,12 +1003,7 @@ function AutomationDetailView() {
                     {continuedThread ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          void navigate({
-                            to: "/$threadId",
-                            params: { threadId: continuedThread.id },
-                          })
-                        }
+                        onClick={() => openThread(continuedThread.id)}
                         className="min-w-0 truncate text-right text-foreground transition-colors hover:text-primary"
                       >
                         {resolveThreadPickerTitle(continuedThread.title)}
@@ -991,9 +1041,7 @@ function AutomationDetailView() {
                             !threadAvailable &&
                             (run.status === "failed" || run.status === "interrupted")
                           }
-                          onOpen={(threadId) =>
-                            void navigate({ to: "/$threadId", params: { threadId } })
-                          }
+                          onOpen={openThread}
                           onCancel={() => cancelRunMutation.mutate(run)}
                           onMarkRead={(unread) => markRunReadMutation.mutate({ run, unread })}
                           onArchive={(archived) => archiveRunMutation.mutate({ run, archived })}

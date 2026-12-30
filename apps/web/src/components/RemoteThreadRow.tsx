@@ -31,6 +31,7 @@ import { beginThreadDrag, endThreadDrag } from "~/lib/threadDrag";
 import { cn, isMacNavigatorPlatform } from "~/lib/utils";
 import { usePinnedThreadsStore } from "~/pinnedThreadsStore";
 import { useStore } from "~/store";
+import { useThreadPrewarmIntent } from "~/threadPrewarmIntent";
 import { selectThreadTerminalState, useTerminalStateStore } from "~/terminalStateStore";
 import { useThreadSelectionStore } from "~/threadSelectionStore";
 import type { SidebarThreadSummary } from "~/types";
@@ -138,6 +139,7 @@ function RemoteThreadRowBody(props: {
   const scopedId = scopeThread(hostId, threadId);
   const summary = useHostThreadSummary(hostId, entry.id);
   const openHostThread = useOpenHostThread();
+  const threadPrewarm = useThreadPrewarmIntent();
   const threadJumpLabel = useContext(RemoteThreadJumpLabels).get(scopedId) ?? null;
   const threadAutomations = useHostAutomationsByThread(hostId)?.get(threadId);
   const { settings } = useAppSettings();
@@ -254,6 +256,12 @@ function RemoteThreadRowBody(props: {
                 draggable
                 onDragStart={(event) => beginThreadDrag(event, threadId, hostId)}
                 onDragEnd={endThreadDrag}
+                onPointerEnter={(event) => threadPrewarm.onPointerEnter(event, hostId, threadId)}
+                onPointerLeave={threadPrewarm.onPointerLeave}
+                onPointerDown={(event) => {
+                  const plain = !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+                  if (event.button === 0 && plain) threadPrewarm.prewarm(hostId, threadId);
+                }}
                 onClick={onClick}
                 onDoubleClick={(event) => {
                   event.preventDefault();

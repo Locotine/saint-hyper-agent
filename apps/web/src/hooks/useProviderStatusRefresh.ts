@@ -65,6 +65,8 @@ export function useRefreshProviderStatusesNow(
 }
 
 type ProviderStatusRefreshOptions = {
+  /** Whose providers are checked; this computer by default. */
+  readonly hostId?: HostId;
   readonly enabled?: boolean;
   readonly initialDelayMs?: number;
   readonly intervalMs?: number;
@@ -75,6 +77,7 @@ type ProviderStatusRefreshOptions = {
 
 export function useProviderStatusRefresh(options: ProviderStatusRefreshOptions): void {
   const queryClient = useQueryClient();
+  const hostId = options.hostId ?? LOCAL_HOST_ID;
   const enabled = options.enabled ?? true;
   const initialDelayMs = options.initialDelayMs;
   const intervalMs = options.intervalMs;
@@ -109,7 +112,7 @@ export function useProviderStatusRefresh(options: ProviderStatusRefreshOptions):
       ) {
         return Promise.resolve(false);
       }
-      const api = readLocalNativeApi();
+      const api = hostId === LOCAL_HOST_ID ? readLocalNativeApi() : apiFor(hostId);
       if (!api) {
         return Promise.resolve(false);
       }
@@ -120,7 +123,7 @@ export function useProviderStatusRefresh(options: ProviderStatusRefreshOptions):
           if (disposed) {
             return false;
           }
-          await writeProviderStatusesToConfigCache(queryClient, result.providers);
+          await writeProviderStatusesToConfigCache(queryClient, result.providers, hostId);
           if (!disposed) {
             hasSuccessfulRefresh = true;
             startupRefreshPending = false;
@@ -181,6 +184,7 @@ export function useProviderStatusRefresh(options: ProviderStatusRefreshOptions):
     };
   }, [
     enabled,
+    hostId,
     initialDelayMs,
     intervalMs,
     minIntervalMs,

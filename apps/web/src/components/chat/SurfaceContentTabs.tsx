@@ -66,6 +66,7 @@ export interface SurfaceContentTab<Key extends string> {
   onTitleDoubleClick?: (() => void) | undefined;
   /** Opens the tab's context menu at the pointer. Omitted, the tab has none. */
   onContextMenu?: ((position: { x: number; y: number }) => void) | undefined;
+  onHoverChange?: ComponentProps<typeof SurfaceTabChip>["onHoverChange"];
 }
 
 function SortableSurfaceTabChip({
@@ -227,6 +228,7 @@ export function SurfaceContentTabs<Key extends string>(props: {
             : undefined,
           onLabelDoubleClick: tab.onTitleDoubleClick,
           onContextMenu: tab.onContextMenu,
+          onHoverChange: tab.onHoverChange,
         } satisfies ComponentProps<typeof SurfaceTabChip>;
         return onMove ? (
           <SortableSurfaceTabChip key={tab.key} sortableId={tab.key} {...chipProps} />

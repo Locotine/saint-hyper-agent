@@ -1,9 +1,18 @@
 // FILE: projectRunStore.ts
-// Purpose: Client-side projection of the server-owned dev-server registry, keyed by project id.
+// Purpose: Client-side projection of each host's server-owned dev-server registry, keyed by
+//          host-qualified project id.
 // Layer: Web UI state
-// Exports: useProjectRunStore plus helpers for syncing dev-server lifecycle events.
+// Exports: useProjectRunStore, projectRunsOfHost, applyProjectRunEvent
 
-import type { ProjectDevServer, ProjectId } from "@saint/contracts";
+import type { ProjectDevServer, ProjectDevServerEvent, ProjectId } from "@saint/contracts";
+import {
+  LOCAL_HOST_ID,
+  hostIdOf,
+  scopeProject,
+  type HostId,
+  type ScopedProjectId,
+} from "@saint/shared/hostId";
+import { create } from "zustand";
 
 /**
  * A tracked dev server as projected from the server. This mirrors the
@@ -13,47 +22,63 @@ import type { ProjectDevServer, ProjectId } from "@saint/contracts";
 export type ProjectRunState = ProjectDevServer;
 
 interface ProjectRunStoreState {
-  runsByProjectId: Record<ProjectId, ProjectRunState>;
-  /** Replace the entire registry from an authoritative server snapshot. */
-  replaceAll: (servers: ReadonlyArray<ProjectDevServer>) => void;
+  runsByProjectId: Record<ScopedProjectId, ProjectRunState>;
+  // Every action is about one host's registry: this computer's unless `hostId` says otherwise.
+  /** Replace the host's entire registry from an authoritative server snapshot. */
+  replaceAll: (servers: ReadonlyArray<ProjectDevServer>, hostId?: HostId) => void;
   /** Insert or update a single tracked dev server. */
-  upsertRun: (server: ProjectDevServer) => void;
+  upsertRun: (server: ProjectDevServer, hostId?: HostId) => void;
   /** Drop a tracked dev server by project id. */
-  removeRun: (projectId: ProjectId) => void;
+  removeRun: (projectId: ProjectId, hostId?: HostId) => void;
 }
 
-import { create } from "zustand";
-
-function indexByProjectId(
-  servers: ReadonlyArray<ProjectDevServer>,
+/** One host's runs by its own project ids. */
+export function projectRunsOfHost(
+  runsByProjectId: Readonly<Record<ScopedProjectId, ProjectRunState>>,
+  hostId: HostId,
 ): Record<ProjectId, ProjectRunState> {
-  const next: Record<ProjectId, ProjectRunState> = {};
-  for (const server of servers) {
-    next[server.projectId] = server;
+  const runs: Record<ProjectId, ProjectRunState> = {};
+  for (const [key, run] of Object.entries(runsByProjectId)) {
+    if (hostIdOf(key as ScopedProjectId) === hostId) runs[run.projectId] = run;
   }
-  return next;
+  return runs;
 }
 
 export const useProjectRunStore = create<ProjectRunStoreState>((set) => ({
   runsByProjectId: {},
-  replaceAll: (servers) =>
-    set(() => ({
-      runsByProjectId: indexByProjectId(servers),
-    })),
-  upsertRun: (server) =>
+  replaceAll: (servers, hostId = LOCAL_HOST_ID) =>
+    set((state) => {
+      const next: Record<ScopedProjectId, ProjectRunState> = {};
+      for (const [key, run] of Object.entries(state.runsByProjectId)) {
+        const scopedId = key as ScopedProjectId;
+        if (hostIdOf(scopedId) !== hostId) next[scopedId] = run;
+      }
+      for (const server of servers) next[scopeProject(hostId, server.projectId)] = server;
+      return { runsByProjectId: next };
+    }),
+  upsertRun: (server, hostId = LOCAL_HOST_ID) =>
     set((state) => ({
       runsByProjectId: {
         ...state.runsByProjectId,
-        [server.projectId]: server,
+        [scopeProject(hostId, server.projectId)]: server,
       },
     })),
-  removeRun: (projectId) =>
+  removeRun: (projectId, hostId = LOCAL_HOST_ID) =>
     set((state) => {
-      if (!state.runsByProjectId[projectId]) {
+      const scopedId = scopeProject(hostId, projectId);
+      if (!state.runsByProjectId[scopedId]) {
         return state;
       }
       const nextRunsByProjectId = { ...state.runsByProjectId };
-      delete nextRunsByProjectId[projectId];
+      delete nextRunsByProjectId[scopedId];
       return { runsByProjectId: nextRunsByProjectId };
     }),
 }));
+
+/** Applies one event of a host's dev-server stream. */
+export function applyProjectRunEvent(event: ProjectDevServerEvent, hostId: HostId): void {
+  const store = useProjectRunStore.getState();
+  if (event.type === "snapshot") store.replaceAll(event.servers, hostId);
+  else if (event.type === "upserted") store.upsertRun(event.server, hostId);
+  else store.removeRun(event.projectId, hostId);
+}

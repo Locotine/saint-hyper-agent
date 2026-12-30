@@ -575,7 +575,8 @@ export function createWsNativeApi(): NativeApi {
 
 /**
  * The API of another host's server, over that host's transport. Streams that only this
- * computer serves (automations, tasks, devices, computer use, project agents) stay closed.
+ * computer serves (tasks, devices, computer use, project agents) stay closed, and automation
+ * events stream only while something listens.
  */
 export function createHostNativeApi(transport: WsTransport): NativeApi {
   return buildNativeApi(transport, createChannels(), { local: false });
@@ -612,6 +613,7 @@ function buildNativeApi(
   } = channels;
   let unsubscribeDomainEventTransport: (() => void) | null = null;
   let unsubscribeUiSyncTransport: (() => void) | null = null;
+  let unsubscribeHostAutomationTransport: (() => void) | null = null;
   // Multiple consumers (Group panel, settings dialog, future surfaces) subscribe to the
   // same project-agent event stream; the transport stream stays open until the last one
   // detaches, so a closed panel can never tear down a dialog's subscription.
@@ -1209,7 +1211,22 @@ function buildNativeApi(
       markRunRead: (input) => transport.request(WS_METHODS.automationMarkRunRead, input),
       archiveRun: (input) => transport.request(WS_METHODS.automationArchiveRun, input),
       resolveProposal: (input) => transport.request(WS_METHODS.automationResolveProposal, input),
-      onEvent: automationEventListeners.subscribe,
+      onEvent: (callback) => {
+        const unsubscribe = automationEventListeners.subscribe(callback);
+        if (!options.local && !unsubscribeHostAutomationTransport) {
+          unsubscribeHostAutomationTransport = transport.subscribe(
+            WS_CHANNELS.automationEvent,
+            (message) => automationEventListeners.emit(message.data),
+          );
+        }
+        return () => {
+          unsubscribe();
+          if (automationEventListeners.size === 0) {
+            unsubscribeHostAutomationTransport?.();
+            unsubscribeHostAutomationTransport = null;
+          }
+        };
+      },
     },
     todo: {
       list: () => transport.request(WS_METHODS.todoList, {}),

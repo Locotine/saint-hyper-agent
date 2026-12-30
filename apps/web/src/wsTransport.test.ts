@@ -295,7 +295,8 @@ function makeBareTransport(): {
         }),
     }),
     reconnect: vi.fn(async () => ({})),
-    unaryRequestQueue: new RpcRequestQueue(WS_REQUEST_CLASS_LIMITS),
+    // Two read slots keep the queueing cases short.
+    unaryRequestQueue: new RpcRequestQueue({ ...WS_REQUEST_CLASS_LIMITS, "expensive-read": 2 }),
   });
   return { transport, internals };
 }

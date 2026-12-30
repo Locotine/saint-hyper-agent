@@ -221,7 +221,11 @@ pub async fn run() -> i32 {
             .filter(|v| !v.is_empty()),
     ) {
         (Some(url), Some(token)) => Some(Arc::new(Gateway {
-            client: reqwest::Client::new(),
+            // The gateway is on this computer; a proxy from the environment cannot reach it.
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("an HTTP client without a proxy"),
             url,
             token,
         })),

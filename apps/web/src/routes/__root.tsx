@@ -17,7 +17,6 @@ import {
   type ServerSettingsView,
   type WsCompatibilityError,
 } from "@saint/contracts";
-import { defaultTerminalTitleForCliKind } from "@saint/shared/terminalThreads";
 import { BrowserVaultDialog } from "~/components/BrowserVault";
 import { isThreadDetailEventFor } from "@saint/shared/threadDetailEvents";
 import {
@@ -84,7 +83,8 @@ import { useStore } from "../store";
 import { EMPTY_THREAD_IDS } from "../storeState";
 import { selectNeedsDesktopProjectBootstrap } from "../storeSelectors";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
-import { terminalActivityFromEvent } from "../terminalActivity";
+import { recordTerminalActivity } from "../lib/recordTerminalActivity";
+import { useViewedHostId } from "../hosts/viewedHost";
 import {
   onServerConfigUpdated,
   onServerProviderStatusesUpdated,
@@ -467,6 +467,12 @@ function ProviderStatusRefreshCoordinator() {
   // auth-only loop for the setting-off case so enabling update checks never
   // launches duplicate provider probes on focus.
   useProviderAuthRefreshOnFocus({ enabled: !providerUpdateChecksEnabled });
+  // A sign-in on the host whose chat is open shows up the same way.
+  const viewedHostId = useViewedHostId();
+  useProviderAuthRefreshOnFocus({
+    enabled: viewedHostId !== LOCAL_HOST_ID,
+    hostId: viewedHostId,
+  });
   useEffect(
     () =>
       addWsTransportStateListener(
@@ -2541,31 +2547,7 @@ function EventRouter() {
       void refreshThreadSnapshot(threadId);
     });
     const unsubTerminalEvent = api.terminal.onEvent((event) => {
-      const terminalThreadId = ThreadId.makeUnsafe(event.threadId);
-      if (event.type === "activity") {
-        const terminalStore = useTerminalStateStore.getState();
-        const currentCliKind =
-          selectThreadTerminalState(
-            terminalStore.terminalStateByThreadId,
-            scopeLocalThread(terminalThreadId),
-          ).terminalCliKindsById[event.terminalId] ?? null;
-        if (event.cliKind || currentCliKind !== null) {
-          terminalStore.setTerminalMetadata(scopeLocalThread(terminalThreadId), event.terminalId, {
-            cliKind: event.cliKind,
-            label: event.cliKind ? defaultTerminalTitleForCliKind(event.cliKind) : "Terminal",
-          });
-        }
-      }
-      const activity = terminalActivityFromEvent(event);
-      if (activity === null) {
-        return;
-      }
-      useTerminalStateStore
-        .getState()
-        .setTerminalActivity(scopeLocalThread(terminalThreadId), event.terminalId, {
-          hasRunningSubprocess: activity.hasRunningSubprocess,
-          agentState: activity.agentState,
-        });
+      recordTerminalActivity(LOCAL_HOST_ID, event);
     });
     // Dev servers are first-class server processes; mirror their lifecycle into the
     // client store so the sidebar indicator survives reconnects and stays consistent

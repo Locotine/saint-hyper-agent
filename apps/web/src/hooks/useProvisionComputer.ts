@@ -14,6 +14,7 @@
 // the same helper.
 
 import type { ComputerPermission, ComputerProvisionResult } from "@saint/contracts";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { toastManager } from "~/components/ui/toast";
@@ -24,9 +25,11 @@ import {
   computerProvisionResultToast,
   computerProvisionStartToast,
 } from "~/lib/computerProvisioning";
-import { provisionComputer, serverQueryKeys } from "~/lib/serverReactQuery";
+import { computerStatusQueryOptions, provisionComputer } from "~/lib/serverReactQuery";
 
 const COMPUTER_PROVISION_MUTATION_KEY = ["computer", "provision"] as const;
+
+const provisionMutationKey = (hostId: HostId) => [...COMPUTER_PROVISION_MUTATION_KEY, hostId];
 
 export interface UseProvisionComputerResult {
   /** Starts a provision, or does nothing while one is already running. */
@@ -37,6 +40,8 @@ export interface UseProvisionComputerResult {
 }
 
 export function useProvisionComputer(options?: {
+  /** The computer to set up: the host of the chat that asked. This computer by default. */
+  readonly hostId?: HostId;
   /**
    * The grants the OS is currently withholding, so the opening toast can name
    * them. Optional: a surface that does not know yet gets the general wording.
@@ -50,27 +55,30 @@ export function useProvisionComputer(options?: {
   /** Ran once, after a provision that left nothing to set up. */
   readonly onReady?: (result: ComputerProvisionResult) => void;
 }): UseProvisionComputerResult {
+  const hostId = options?.hostId ?? LOCAL_HOST_ID;
+  const mutationKey = provisionMutationKey(hostId);
+  const statusKey = computerStatusQueryOptions(hostId).queryKey;
+  // The native setup guide belongs to this computer's desktop app.
+  const hasNativeGuide =
+    hostId === LOCAL_HOST_ID && Boolean(globalThis.window?.desktopBridge?.appSnap);
   const notify = options?.notify ?? false;
   const missing = options?.missing;
   const onReady = options?.onReady;
   const queryClient = useQueryClient();
 
   const mutation = useMutation({
-    mutationKey: COMPUTER_PROVISION_MUTATION_KEY,
-    mutationFn: provisionComputer,
+    mutationKey,
+    mutationFn: () => provisionComputer(hostId),
     onSuccess: (result) => {
       // Legacy setup returns its final status; the native guide also pushes later grants.
-      if (globalThis.window?.desktopBridge?.appSnap) {
+      if (hasNativeGuide) {
         // Native setup can advance while the initiating RPC is returning.
         // Do not overwrite a newer grant push with its earlier status snapshot.
-        void queryClient.invalidateQueries({ queryKey: serverQueryKeys.computerStatus() });
+        void queryClient.invalidateQueries({ queryKey: statusKey });
       } else {
-        queryClient.setQueryData(serverQueryKeys.computerStatus(), result.status);
+        queryClient.setQueryData(statusKey, result.status);
       }
-      if (
-        notify &&
-        (!globalThis.window?.desktopBridge?.appSnap || computerProvisionOutcome(result) === "ready")
-      )
+      if (notify && (!hasNativeGuide || computerProvisionOutcome(result) === "ready"))
         toastManager.add(computerProvisionResultToast(result));
       if (computerProvisionOutcome(result) === "ready") onReady?.(result);
     },
@@ -79,13 +87,13 @@ export function useProvisionComputer(options?: {
     },
   });
 
-  const isPending = useIsMutating({ mutationKey: COMPUTER_PROVISION_MUTATION_KEY }) > 0;
+  const isPending = useIsMutating({ mutationKey }) > 0;
   const { mutate } = mutation;
   const provision = () => {
     // React Query happily runs a second mutation over the first; a second
     // provision would re-enter the installer and re-arm the permission prompt
     // behind the dialog the user is already looking at.
-    if (queryClient.isMutating({ mutationKey: COMPUTER_PROVISION_MUTATION_KEY }) > 0) return;
+    if (queryClient.isMutating({ mutationKey }) > 0) return;
     if (notify) toastManager.add(computerProvisionStartToast(missing));
     mutate();
   };
@@ -97,7 +105,7 @@ export function useProvisionComputer(options?: {
       isPending,
       ...(missing ? { missing } : {}),
       error: mutation.error,
-      result: globalThis.window?.desktopBridge?.appSnap ? undefined : mutation.data,
+      result: hasNativeGuide ? undefined : mutation.data,
     }),
   };
 }

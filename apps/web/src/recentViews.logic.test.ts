@@ -4,11 +4,17 @@
 
 import { describe, expect, it } from "vitest";
 import { ProjectId, ThreadId } from "@saint/contracts";
-import { scopeLocalThread, type ScopedThreadId } from "@saint/shared/hostId";
+import {
+  scopeLocalThread,
+  scopeThread,
+  type HostId,
+  type ScopedThreadId,
+} from "@saint/shared/hostId";
 import type { ResolvedTerminalVisualIdentity } from "@saint/shared/terminalThreads";
 import {
   buildRecentViewDisplayEntries,
   deriveCurrentRecentView,
+  isAwayRecentView,
   pruneRecentViews,
   recentViewKey,
   resolveRecentViewNavigationIndex,
@@ -149,9 +155,9 @@ describe("recent view MRU logic", () => {
       threadsById: { [terminalThreadId]: threadSummary },
       projects: [project],
       pinnedThreadIds: [],
-      terminalVisualIdentityByThreadId: new Map<ThreadId, ResolvedTerminalVisualIdentity>([
+      terminalVisualIdentityByThreadId: new Map<ScopedThreadId, ResolvedTerminalVisualIdentity>([
         [
-          terminalThreadId,
+          scopeLocalThread(terminalThreadId),
           {
             cliKind: null,
             iconKey: "terminal",
@@ -174,5 +180,61 @@ describe("recent view MRU logic", () => {
         title: "bun dev",
       },
     });
+  });
+
+  it("titles a host's chat like a local one and keeps equal raw ids on two hosts apart", () => {
+    const host = "ssh:0a1b2c3d" as HostId;
+    const id = threadId("thread-1");
+    const summary = (title: string) =>
+      ({
+        id,
+        projectId: projectId("project-1"),
+        title,
+        modelSelection: { provider: "codex", model: "gpt-5" },
+      }) as SidebarThreadSummary;
+    const project = (name: string) => ({ id: projectId("project-1"), name }) as Project;
+
+    const entries = buildRecentViewDisplayEntries({
+      recentViews: [
+        { kind: "thread", threadId: scopeThread(host, id) },
+        { kind: "thread", threadId: scopeLocalThread(id) },
+      ],
+      currentView: null,
+      threadsById: { [id]: summary("Local chat") },
+      projects: [project("Local project")],
+      remoteHosts: [
+        {
+          hostId: host,
+          live: true,
+          threadsById: { [id]: summary("Host chat") },
+          projects: [project("Host project")],
+        },
+      ],
+      pinnedThreadIds: [scopeThread(host, id)],
+    });
+
+    expect(
+      entries.map(({ title, subtitle, provider, isPinned }) => ({
+        title,
+        subtitle,
+        provider,
+        isPinned,
+      })),
+    ).toEqual([
+      { title: "Host chat", subtitle: "Host project · Chat", provider: "codex", isPinned: true },
+      { title: "Local chat", subtitle: "Local project · Chat", provider: "codex", isPinned: false },
+    ]);
+  });
+
+  it("treats a chat on an unreachable host as away unless it is the one being viewed", () => {
+    const host = "ssh:0a1b2c3d" as HostId;
+    const view: RecentView = { kind: "thread", threadId: scopeThread(host, threadId("t")) };
+    const entry = (live: boolean) => [{ hostId: host, live, threadsById: {}, projects: [] }];
+
+    expect(isAwayRecentView(view, entry(true), null)).toBe(false);
+    expect(isAwayRecentView(view, entry(false), null)).toBe(true);
+    expect(isAwayRecentView(view, [], null)).toBe(true);
+    expect(isAwayRecentView(view, entry(false), view)).toBe(false);
+    expect(isAwayRecentView({ kind: "thread", threadId: scoped("t") }, [], null)).toBe(false);
   });
 });

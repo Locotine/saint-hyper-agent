@@ -4,22 +4,28 @@
 // Exports: useRecentViewSwitcher
 
 import {
-  localThreadId,
-  localThreadIdFromKey,
+  LOCAL_HOST_ID,
+  hostIdOf,
   localThreadIds,
+  parseScopedThreadId,
   scopeLocalThread,
+  scopeThread,
+  threadRouteParam,
+  unscopeThread,
   type ScopedThreadId,
 } from "@saint/shared/hostId";
 import { ThreadId } from "@saint/contracts";
 import type { ResolvedTerminalVisualIdentity } from "@saint/shared/terminalThreads";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useComposerDraftStore } from "../composerDraftStore";
+import { hostStores, readRemoteHosts, type RemoteHostView } from "../hosts/hostStores";
 import { usePinnedThreadsStore } from "../pinnedThreadsStore";
 import {
   buildRecentViewDisplayEntries,
   deriveCurrentRecentView,
+  isAwayRecentView,
   pruneRecentViews,
   recentViewKey,
   resolveRecentViewNavigationIndex,
@@ -34,6 +40,7 @@ import { collectLeaves } from "../splitView.logic";
 import { useSplitViewStore } from "../splitViewStore";
 import { useStore } from "../store";
 import { useThreadDetailPrewarm } from "../threadDetailPrewarm";
+import { useThreadPrewarmIntent } from "../threadPrewarmIntent";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
 import {
   resolveTerminalVisualIdentityMap,
@@ -46,6 +53,8 @@ import { isSidechatThread } from "@saint/shared/sidechatThread";
 type NewThreadContext = ReturnType<typeof useHandleNewThread>;
 
 const EMPTY_RECENT_VIEW_ENTRIES: RecentViewDisplayEntry[] = [];
+const NO_REMOTE_HOSTS: readonly RemoteHostView[] = [];
+const readNoRemoteHosts = () => NO_REMOTE_HOSTS;
 
 interface RecentViewSwitcherState {
   selectedIndex: number;
@@ -73,7 +82,8 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
   const recentViews = useRecentViewsStore((state) => state.recentViews);
   const recordRecentView = useRecentViewsStore((state) => state.recordRecentView);
   const pruneRecentViewsStore = useRecentViewsStore((state) => state.pruneRecentViews);
-  const { prewarmThreadDetail, prewarmThreadDetails } = useThreadDetailPrewarm();
+  const { prewarmThreadDetails } = useThreadDetailPrewarm();
+  const threadPrewarm = useThreadPrewarmIntent();
   const persistedPinnedThreadIds = usePinnedThreadsStore((state) => state.pinnedThreadIds);
   const draftThreadsByThreadId = useComposerDraftStore((state) => state.draftThreadsByThreadId);
   const sidebarThreadSummaryById = useStore((state) => state.sidebarThreadSummaryById);
@@ -96,13 +106,20 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
     recentViews.flatMap((view) => (view.kind === "thread" ? [view.threadId] : [])),
   );
   const switcherOpen = recentSwitcherState !== null;
+  // Followed only while the switcher shows, so a host's streaming does not re-render the shell.
+  const remoteHosts = useSyncExternalStore(
+    hostStores.subscribe,
+    switcherOpen ? readRemoteHosts : readNoRemoteHosts,
+    readNoRemoteHosts,
+  );
   let recentViewEntries: RecentViewDisplayEntry[] = EMPTY_RECENT_VIEW_ENTRIES;
   if (switcherOpen) {
-    const terminalVisualIdentityByThreadId = new Map<ThreadId, ResolvedTerminalVisualIdentity>();
+    const terminalVisualIdentityByThreadId = new Map<
+      ScopedThreadId,
+      ResolvedTerminalVisualIdentity
+    >();
     for (const view of recentViews) {
       if (view.kind !== "thread") continue;
-      const threadId = localThreadId(view.threadId);
-      if (threadId === null) continue;
       const terminalState = selectThreadTerminalState(terminalStateByThreadId, view.threadId);
       if (terminalState.entryPoint === "terminal") {
         const terminalVisualIdentityById = resolveTerminalVisualIdentityMap({
@@ -119,31 +136,34 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
           terminalVisualIdentityById,
         });
         if (representativeIdentity) {
-          terminalVisualIdentityByThreadId.set(threadId, representativeIdentity.identity);
+          terminalVisualIdentityByThreadId.set(view.threadId, representativeIdentity.identity);
         }
       }
     }
     const draftThreadsById: Record<string, RecentViewThreadDraftSummary> = {};
     for (const [key, draftThread] of Object.entries(draftThreadsByThreadId)) {
-      const threadId = localThreadIdFromKey(key);
-      if (threadId === null) continue;
-      draftThreadsById[threadId] = {
-        id: threadId,
+      const scopedId = parseScopedThreadId(key);
+      if (scopedId === null) continue;
+      draftThreadsById[scopedId] = {
+        id: unscopeThread(scopedId).threadId,
         projectId: draftThread.projectId,
       };
     }
     if (input.activeDraftThread && input.activeContextThreadId) {
-      draftThreadsById[input.activeContextThreadId] = {
+      draftThreadsById[scopeLocalThread(input.activeContextThreadId)] = {
         id: input.activeContextThreadId,
         projectId: input.activeDraftThread.projectId,
       };
     }
     recentViewEntries = buildRecentViewDisplayEntries({
-      recentViews,
+      recentViews: recentViews.filter(
+        (view) => !isAwayRecentView(view, remoteHosts, currentRecentView),
+      ),
       currentView: currentRecentView,
       threadsById: sidebarThreadSummaryById,
       draftThreadsById,
       projects: input.projects,
+      remoteHosts,
       pinnedThreadIds: persistedPinnedThreadIds,
       terminalVisualIdentityByThreadId,
     });
@@ -188,6 +208,23 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
         availableThreadIds.add(scopeLocalThread(ThreadId.makeUnsafe(threadId)));
       }
     }
+    const remoteHosts = readRemoteHosts().filter((host) => host.live);
+    for (const host of remoteHosts) {
+      for (const [threadId, thread] of Object.entries(host.threadsById)) {
+        if (!thread || !isSidechatThread(thread)) {
+          availableThreadIds.add(scopeThread(host.hostId, ThreadId.makeUnsafe(threadId)));
+        }
+      }
+    }
+    // A host that is away (or not connected yet) cannot say which of its chats still exist, so
+    // its views are kept until it can; `isAwayRecentView` keeps them out of sight.
+    for (const view of recentViewsRef.current) {
+      if (view.kind !== "thread") continue;
+      const hostId = hostIdOf(view.threadId);
+      if (hostId !== LOCAL_HOST_ID && !remoteHosts.some((host) => host.hostId === hostId)) {
+        availableThreadIds.add(view.threadId);
+      }
+    }
     for (const key of Object.keys(draftThreadsByThreadId)) {
       availableThreadIds.add(key as ScopedThreadId);
     }
@@ -204,7 +241,7 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
       const threadIds = new Set<ScopedThreadId>();
       for (const leaf of collectLeaves(splitView.root)) {
         if (leaf.threadId) {
-          threadIds.add(scopeLocalThread(leaf.threadId));
+          threadIds.add(scopeThread(splitView.hostId, leaf.threadId));
         }
       }
       threadIdsBySplitViewId.set(splitViewId, threadIds);
@@ -215,6 +252,14 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
       availableSplitViewIds,
       threadIdsBySplitViewId,
     };
+  };
+
+  // What the switcher may open now. A chat on a host that is away is skipped, not forgotten.
+  const readReachableRecentViews = (): RecentView[] => {
+    const hosts = readRemoteHosts();
+    return pruneRecentViews(recentViewsRef.current, buildRecentViewAvailability()).filter(
+      (view) => !isAwayRecentView(view, hosts, currentRecentViewRef.current),
+    );
   };
 
   useEffect(() => {
@@ -235,15 +280,8 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
   const activateRecentView = (view: RecentView) => {
     switch (view.kind) {
       case "thread": {
-        // Only this computer's threads open here until remote threads get a UI.
-        const threadId = localThreadId(view.threadId);
-        if (
-          threadId === null ||
-          !buildRecentViewAvailability().availableThreadIds.has(view.threadId)
-        ) {
-          return;
-        }
-        prewarmThreadDetail(threadId);
+        const { hostId, threadId } = unscopeThread(view.threadId);
+        threadPrewarm.prewarm(hostId, threadId);
         const splitActivation = resolveRecentThreadSplitActivation({
           view,
           splitViewsById: useSplitViewStore.getState().splitViewsById,
@@ -264,7 +302,7 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
         }
         void navigate({
           to: "/$threadId",
-          params: { threadId },
+          params: { threadId: threadRouteParam(hostId, threadId) },
           search: () => (splitActivation ? { splitViewId: splitActivation.splitViewId } : {}),
         });
         return;
@@ -284,7 +322,7 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
   const commitRecentSwitcherSelection = () => {
     const state = recentSwitcherStateRef.current;
     if (!state) return;
-    const views = recentViewsRef.current;
+    const views = readReachableRecentViews();
     const view =
       views.find((candidate) => recentViewKey(candidate) === state.selectedKey) ??
       views[state.selectedIndex];
@@ -299,12 +337,8 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
 
   const openOrAdvanceRecentSwitcher = (direction: "next" | "previous") => {
     const currentState = recentSwitcherStateRef.current;
-    let views = recentViewsRef.current;
-    if (currentState === null) {
-      const availability = buildRecentViewAvailability();
-      pruneRecentViewsStore(availability);
-      views = pruneRecentViews(views, availability);
-    }
+    if (currentState === null) pruneRecentViewsStore(buildRecentViewAvailability());
+    const views = readReachableRecentViews();
     const selectedIndex = resolveRecentViewNavigationIndex({
       recentViews: views,
       currentView: currentRecentViewRef.current,
@@ -321,10 +355,9 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
       return false;
     }
 
-    const selectedThreadId =
-      selectedView.kind === "thread" ? localThreadId(selectedView.threadId) : null;
-    if (selectedThreadId !== null) {
-      prewarmThreadDetail(selectedThreadId);
+    if (selectedView.kind === "thread") {
+      const { hostId, threadId } = unscopeThread(selectedView.threadId);
+      threadPrewarm.prewarm(hostId, threadId);
     }
 
     setRecentSwitcherState({
@@ -355,8 +388,15 @@ export function useRecentViewSwitcher(input: UseRecentViewSwitcherInput) {
     };
   }, [commitRecentSwitcherSelection]);
 
+  // The list can shrink while it is open (a host drops): keep the highlight on its own row.
+  const selectedEntryIndex = recentViewEntries.findIndex(
+    (entry) => entry.key === recentSwitcherState?.selectedKey,
+  );
   return {
-    recentSwitcherState,
+    recentSwitcherState:
+      recentSwitcherState && selectedEntryIndex >= 0
+        ? { ...recentSwitcherState, selectedIndex: selectedEntryIndex }
+        : recentSwitcherState,
     recentViewEntries,
     openOrAdvanceRecentSwitcher,
     commitRecentSwitcherSelection,

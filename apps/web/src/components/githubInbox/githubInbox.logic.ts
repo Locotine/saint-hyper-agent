@@ -20,7 +20,7 @@ import {
   coalescePullRequestListEntries,
   isValidGitHubRepositoryNameWithOwner,
 } from "@saint/shared/githubRepository";
-import { LOCAL_HOST_ID, parseHostId, type HostId } from "@saint/shared/hostId";
+import { remoteHostFromSearch, type HostId } from "@saint/shared/hostId";
 
 import type {
   AppSettings,
@@ -105,9 +105,8 @@ export function parseGitHubInboxSearch(raw: Record<string, unknown>): GitHubInbo
     typeof raw.number === "number" && Number.isInteger(raw.number) && raw.number > 0
       ? raw.number
       : undefined;
-  const host = parseHostId(nonEmptyString(raw.host) ?? "");
   return compactGitHubInboxSearch({
-    host: host && host !== LOCAL_HOST_ID ? host : undefined,
+    host: remoteHostFromSearch(raw.host),
     type,
     state,
     involvement,

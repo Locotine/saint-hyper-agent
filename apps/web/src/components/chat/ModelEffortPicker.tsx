@@ -20,6 +20,7 @@ import { Menu, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "~/components/u
 import { useProviderModelCatalog } from "~/hooks/useProviderModelCatalog";
 import { CentralIcon } from "~/lib/central-icons";
 import { resolveProviderDiscoveryCwd } from "~/lib/providerDiscovery";
+import { useHostId } from "~/hosts/hostScope";
 import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
 import { cn } from "~/lib/utils";
 import {
@@ -35,7 +36,7 @@ function useResolvedRuntimeModel(input: {
   readonly pickerOpen: boolean;
 }): { readonly runtimeModel: ProviderModelDescriptor | undefined; readonly loading: boolean } {
   const { settings } = useAppSettings();
-  const serverConfigQuery = useQuery(serverConfigQueryOptions());
+  const serverConfigQuery = useQuery(serverConfigQueryOptions(useHostId()));
   const selectedProviderInstanceId = useMemo(
     () =>
       resolveSelectableProviderInstanceId(

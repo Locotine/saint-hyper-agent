@@ -3,7 +3,7 @@
 //          forward (Tauri only), and detects remote loopback URLs typed or clicked in the UI.
 // Layer: Web platform bridge
 // Exports: remoteServerForwarder, isRemoteForwardableLoopbackUrl, resolveRemoteBrowserUrl,
-//          resetForwardedLocalOriginsForTests
+//          forwardRemoteHostUrl, resetForwardedLocalOriginsForTests
 
 import type { DesktopBridge } from "@saint/contracts";
 
@@ -86,4 +86,16 @@ export function remoteServerForwarder(
     forwardedLocalOrigins.add(target.origin);
     return target.toString();
   };
+}
+
+/**
+ * The address that opens SSH host `host`'s `rawUrl` on this computer. Rejects when the port cannot
+ * be forwarded: the unchanged loopback URL would open whatever listens there on this machine.
+ */
+export async function forwardRemoteHostUrl(rawUrl: string, host: string | null): Promise<string> {
+  const forwarder = remoteServerForwarder(host);
+  if (!forwarder && isRemoteForwardableLoopbackUrl(rawUrl)) {
+    throw new Error("SSH port forwarding is unavailable in this window.");
+  }
+  return resolveRemoteBrowserUrl(rawUrl, forwarder);
 }

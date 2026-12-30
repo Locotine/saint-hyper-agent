@@ -159,6 +159,10 @@ const SSH_BASE_OPTIONS: [&str; 10] = [
     "-o",
     "ServerAliveCountMax=6",
 ];
+/// Chats and diffs cross the tunnel as JSON, which packs to a fraction of its size. Only for the
+/// shared connection: an ssh built without zlib, possible on Windows, refuses to start with it.
+
+const TUNNEL_COMPRESSION: &str = "Compression=yes";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -650,7 +654,10 @@ fn decide_running_server_for_root(
     if is_isolated_client_root(remote_root) {
         if let Some(server) = running {
             let order = scripts::compare_install_versions(&server.version, my_version);
-            if order < 0 {
+            // Replacing it would end the turns and terminals that run on it. An older server that
+            // speaks this protocol is kept until a later connection finds it idle.
+            let keep = server.busy && server.compatible == Some(true);
+            if order < 0 && !keep {
                 return RunningServerDecision::StartMine;
             }
         }
@@ -2539,7 +2546,9 @@ impl RemoteSshManager {
     fn master_args(entry: &DesktopRemoteSshSavedHost, control_path: &Path) -> Vec<String> {
         let mut args: Vec<String> = SSH_BASE_OPTIONS.iter().map(|s| s.to_string()).collect();
         args.extend(Self::ssh_connection_option_args(entry));
-        args.extend([
+                args.extend([
+            "-o".to_string(),
+            TUNNEL_COMPRESSION.to_string(),
             "-o".to_string(),
             "ClearAllForwardings=yes".to_string(),
             "-o".to_string(),
@@ -2567,9 +2576,9 @@ impl RemoteSshManager {
     ) -> Vec<String> {
         let mut args: Vec<String> = SSH_BASE_OPTIONS.iter().map(|s| s.to_string()).collect();
         args.extend(Self::ssh_connection_option_args(entry));
-        args.extend([
+                args.extend([
             "-o".to_string(),
-            "ControlMaster=no".to_string(),
+                        "ControlMaster=no".to_string(),
             "-o".to_string(),
             "ControlPath=none".to_string(),
             "-o".to_string(),
@@ -5090,7 +5099,8 @@ mod tests {
             "ControlPath=/home/u/.saint/userdata/ssh/0123abcd"
         ));
         assert!(has_option("ControlMaster=yes"));
-        assert!(has_option("ControlPersist=no"));
+                assert!(has_option("ControlPersist=no"));
+        assert!(has_option("Compression=yes"));
         assert!(has_option("BatchMode=yes"));
         assert!(args.contains(&"-N".to_string()));
         assert!(!args.iter().any(|a| a == "-L" || a.contains("%C")));
@@ -5318,6 +5328,7 @@ mod tests {
             token: "tok-live".to_string(),
             reachable,
             compatible,
+            busy: false,
             compatibility_action: action.map(str::to_string),
             compatibility_message: message.map(str::to_string),
         }
@@ -5465,6 +5476,18 @@ mod tests {
             ),
             RunningServerDecision::StartMine
         );
+
+        // Not while something runs on it, unless this desktop cannot talk to it at all.
+        let decide = |compatible| {
+            let busy = scripts::ProbeServer {
+                busy: true,
+                ..probe_server("1.6.1", Some(true), compatible, None, None)
+            };
+            let root = ".saint-remote/clients/dev-client-1";
+            decide_running_server_for_root("ac-ubuntu-7", Some(&busy), "1.6.2", true, root)
+        };
+        assert!(matches!(decide(Some(true)), RunningServerDecision::Reuse { .. }));
+        assert_eq!(decide(Some(false)), RunningServerDecision::StartMine);
     }
 
     #[test]

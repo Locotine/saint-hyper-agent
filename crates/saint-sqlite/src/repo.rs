@@ -1164,6 +1164,56 @@ impl SqliteStore {
         &self,
         thread_id: &str,
     ) -> Result<Vec<Value>, SqliteStoreError> {
+        self.thread_activities_json(thread_id, None)
+    }
+
+    /// Where the web client's activity window starts, in list order, or `None` when it keeps
+    /// everything. Same rule as `capThreadActivities` in `storeNormalization.ts`: the newest
+    /// [`CLIENT_ACTIVITY_WINDOW`] rows, without the rest of a turn that the cut would split.
+    fn client_activity_window_start(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(i64, i64)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(sequence, 0), rowid, turn_id FROM projection_thread_activities
+             WHERE thread_id = ?1 ORDER BY COALESCE(sequence, 0) ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let minimum = rows.len().saturating_sub(CLIENT_ACTIVITY_WINDOW);
+        if minimum == 0 {
+            return Ok(None);
+        }
+        let split_turn = &rows[minimum - 1].2;
+        let aligned = minimum
+            + rows[minimum..]
+                .iter()
+                .take_while(|row| row.2 == *split_turn)
+                .count();
+        // One turn larger than the window: a part of it is better than nothing.
+        let start = if aligned == rows.len() {
+            minimum
+        } else {
+            aligned
+        };
+        Ok(Some((rows[start].0, rows[start].1)))
+    }
+
+    /// With `tools_from`, tool calls before that place are left out; every other kind stays,
+    /// because the client keeps task state and requests from outside its window.
+    fn thread_activities_json(
+        &self,
+        thread_id: &str,
+        tools_from: Option<(i64, i64)>,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let (from_sequence, from_rowid) = tools_from.unzip();
         let mut stmt = self.conn.prepare(
             "SELECT activity_id, tone, kind, summary, payload_json, turn_id, sequence, created_at,
                     -- Server-created activities store the orchestration event sequence of
@@ -1176,11 +1226,13 @@ impl SqliteStore {
                         AND json_extract(appended.payload_json, '$.activity.sequence') IS NULL
                     ) THEN 1 ELSE 0 END
              FROM projection_thread_activities AS activity
-             WHERE thread_id = ?1
+                          WHERE thread_id = ?1
+               AND (?2 IS NULL OR kind NOT LIKE 'tool.%'
+                    OR (COALESCE(sequence, 0), rowid) >= (?2, ?3))
              ORDER BY COALESCE(sequence, 0) ASC, rowid ASC",
         )?;
         let rows = stmt
-            .query_map(params![thread_id], |r| {
+            .query_map(params![thread_id, from_sequence, from_rowid], |r| {
                 let payload: Value =
                     serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
                 let tone_raw = r.get::<_, String>(1)?;
@@ -1435,6 +1487,7 @@ impl SqliteStore {
         &self,
         thread_id: &str,
         include_details: bool,
+        for_client: bool,
     ) -> Result<Option<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT thread_id, project_id, title, branch, worktree_path, latest_turn_id, created_at, updated_at,
@@ -1603,7 +1656,16 @@ impl SqliteStore {
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let activities = self.list_thread_activities_json(thread_id)?;
+            let activities = if for_client {
+                let start = self.client_activity_window_start(thread_id)?;
+                let mut activities = self.thread_activities_json(thread_id, start)?;
+                for activity in &mut activities {
+                    drop_repeated_tool_output(&mut activity["payload"]);
+                }
+                activities
+            } else {
+                self.list_thread_activities_json(thread_id)?
+            };
             // An absent field enables activity replay in clients with pre-settlement history.
             if !interactions.is_empty() || !activities.iter().any(|activity| {
                 matches!(activity["kind"].as_str(), Some("approval.requested" | "user-input.requested"))
@@ -1646,7 +1708,7 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(row) = self.build_thread_json_row(&id, false)? {
+            if let Some(row) = self.build_thread_json_row(&id, false, false)? {
                 out.push(row);
             }
         }
@@ -1682,7 +1744,7 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(row) = self.build_thread_json_row(&id, true)? {
+            if let Some(row) = self.build_thread_json_row(&id, true, false)? {
                 out.push(row);
             }
         }
@@ -1693,7 +1755,7 @@ impl SqliteStore {
         &self,
         thread_id: &str,
     ) -> Result<Option<Value>, SqliteStoreError> {
-        self.build_thread_json_row(thread_id, false)
+        self.build_thread_json_row(thread_id, false, false)
     }
 
     /// Message-content search over live threads: one row per thread (its best user hit,
@@ -1950,8 +2012,17 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
+    /// The thread as the web client shows it: without the tool calls that it would drop and
+    /// without tool output that is there twice.
+    pub fn get_thread_client_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        self.build_thread_json_row(thread_id, true, true)
+    }
+
     pub fn get_thread_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
-        self.build_thread_json_row(thread_id, true)
+        self.build_thread_json_row(thread_id, true, false)
     }
 
     pub fn insert_thread_message(
@@ -4060,6 +4131,35 @@ pub struct StatsSessionRow {
 const TODO_COLUMNS: &str = "todo_id, title, notes, priority, project_id, due_date, thread_id,
     delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id";
 
+/// How many activities of a thread the web client keeps (`MAX_THREAD_ACTIVITIES`).
+const CLIENT_ACTIVITY_WINDOW: usize = 2_000;
+
+/// ACP tools report their output as `rawOutput.output` and again as one text block in
+/// `content`. Views read the first, so the second only makes the payload twice as large.
+fn drop_repeated_tool_output(payload: &mut Value) {
+    let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let repeated = match (
+        data.get("rawOutput")
+            .and_then(|raw| raw.get("output"))
+            .and_then(Value::as_str),
+        data.get("content")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+    ) {
+        (Some(output), Some([block])) => {
+            block["type"] == "content"
+                && block["content"]["type"] == "text"
+                && block["content"]["text"].as_str() == Some(output)
+        }
+        _ => false,
+    };
+    if repeated {
+        data.remove("content");
+    }
+}
+
 fn todo_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, String>(0)?,
@@ -4099,6 +4199,61 @@ mod subagent_thread_tests {
         let legacy = db.get_thread_json("t").unwrap().unwrap();
         assert!(legacy.get("pendingInteractions").is_none());
         assert_eq!(legacy["activities"][0]["payload"]["requestId"], "r");
+    }
+
+    #[test]
+    fn the_client_gets_whole_recent_turns_and_every_request_of_a_long_thread() {
+        let db = store_with_thread("t");
+        let add = |n: i64, turn: &str, kind: &str, payload: &str| {
+            db.insert_thread_activity(
+                &format!("a{n}"),
+                "t",
+                Some(turn),
+                "tool",
+                kind,
+                "x",
+                payload,
+                Some(n),
+                "2026-12-20T00:00:00Z",
+            )
+            .unwrap();
+        };
+        add(0, "old", "approval.requested", r#"{"requestId":"r"}"#);
+        for n in 1..1_000 {
+            add(n, "old", "tool.completed", "{}");
+        }
+        let twice = r#"{"data":{"rawOutput":{"output":"o"},"content":[{"type":"content","content":{"type":"text","text":"o"}}]}}"#;
+        for n in 1_000..2_500 {
+            add(n, "new", "tool.completed", twice);
+        }
+        let ids = |thread: serde_json::Value| -> Vec<String> {
+            thread["activities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let client = db.get_thread_client_json("t").unwrap().unwrap();
+        // The newest 2,000 begin inside "old", so that turn goes; its request stays.
+        assert!(client["activities"][1]["payload"]["data"]
+            .get("content")
+            .is_none());
+        assert_eq!(
+            client["activities"][1]["payload"]["data"]["rawOutput"]["output"],
+            "o"
+        );
+        let kept = ids(client);
+        assert_eq!(
+            (kept.len(), kept[0].as_str(), kept[1].as_str()),
+            (1_501, "a0", "a1000")
+        );
+        // Everyone else still reads the whole thread.
+        let full = db.get_thread_json("t").unwrap().unwrap();
+        assert!(full["activities"][2_000]["payload"]["data"]
+            .get("content")
+            .is_some());
+        assert_eq!(ids(full).len(), 2_500);
     }
 
     #[test]

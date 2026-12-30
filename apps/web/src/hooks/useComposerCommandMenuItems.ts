@@ -17,6 +17,7 @@ import {
   buildSkillSearchFields,
   isInstalledProviderPlugin,
   normalizeProviderDiscoveryText,
+  type ProviderDiscoverySearchField,
   rankProviderDiscoveryItems,
 } from "~/lib/providerDiscovery";
 import {
@@ -86,6 +87,52 @@ function skillMenuItem(skill: ProviderSkillDescriptor): ComposerCommandItem {
   }
   return item;
 }
+
+interface ProviderCommandEntry {
+  readonly provider: ProviderKind;
+  readonly command: ProviderNativeCommandDescriptor;
+  readonly artifacts: ProviderArtifactsState | undefined;
+  readonly searchFields: readonly ProviderDiscoverySearchField[];
+  readonly item: ComposerCommandItem;
+}
+
+// The same for provider commands, which is where Claude lists its skills: one entry per command
+// object, so a key only scores the names instead of normalizing every description again.
+const providerCommandEntries = new WeakMap<ProviderNativeCommandDescriptor, ProviderCommandEntry>();
+
+function providerCommandEntry(
+  provider: ProviderKind,
+  command: ProviderNativeCommandDescriptor,
+  artifacts: ProviderArtifactsState | undefined,
+): ProviderCommandEntry {
+  let entry = providerCommandEntries.get(command);
+  if (!entry || entry.provider !== provider || entry.artifacts !== artifacts) {
+    entry = {
+      provider,
+      command,
+      artifacts,
+      searchFields: [
+        ...getProviderNativeSlashCommandSearchTerms(provider, command.name).map((term) => ({
+          value: term,
+        })),
+        ...buildCommandSearchFields(command),
+      ],
+      item: {
+        id: `provider-command:${provider}:${command.name}`,
+        type: "provider-native-command",
+        provider,
+        command: command.name,
+        label: `/${command.name}`,
+        description: command.description ?? `Run ${provider} native command`,
+        notice: getClaudeArtifactCommandNotice({ provider, command: command.name, artifacts }),
+      },
+    };
+    providerCommandEntries.set(command, entry);
+  }
+  return entry;
+}
+
+const providerCommandSearchFields = (entry: ProviderCommandEntry) => entry.searchFields;
 
 function threadSuggestionTitle(title: string): string {
   return title.trim() || "Untitled thread";
@@ -489,31 +536,12 @@ export function useComposerCommandMenuItems(input: {
             availableAppCommands: visibleAppCommandSet,
           }),
       )
-      .map((command) => ({
-        command,
-        aliasFields: getProviderNativeSlashCommandSearchTerms(provider, command.name).map(
-          (term) => ({
-            value: term,
-          }),
-        ),
-      }));
+      .map((command) => providerCommandEntry(provider, command, providerArtifacts));
     const rankedProviderCommandItems = rankProviderDiscoveryItems(
       providerCommandItems,
       query,
-      ({ command, aliasFields }) => [...aliasFields, ...buildCommandSearchFields(command)],
-    ).map(({ command }) => ({
-      id: `provider-command:${provider}:${command.name}`,
-      type: "provider-native-command" as const,
-      provider,
-      command: command.name,
-      label: `/${command.name}`,
-      description: command.description ?? `Run ${provider} native command`,
-      notice: getClaudeArtifactCommandNotice({
-        provider,
-        command: command.name,
-        artifacts: providerArtifacts,
-      }),
-    }));
+      providerCommandSearchFields,
+    ).map(({ item }) => item);
     // `/` is the universal picker surface; provider dispatch can adapt the
     // visible slash token to backend-specific skill syntax when needed.
     const skillItems: ComposerCommandItem[] = rankProviderDiscoveryItems(

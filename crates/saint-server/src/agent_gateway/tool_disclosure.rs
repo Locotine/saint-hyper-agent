@@ -27,6 +27,15 @@ const SAINT_TOOL_GROUPS: [&str; 11] = [
     "e2e",
 ];
 
+/// The groups this server has tools for.
+fn served_groups() -> Vec<&'static str> {
+    let browser = super::browser_tools::available();
+    SAINT_TOOL_GROUPS
+        .into_iter()
+        .filter(|group| browser || !matches!(*group, "browser" | "e2e"))
+        .collect()
+}
+
 fn group_summary(group: &str) -> &'static str {
     match group {
         "browser" => {
@@ -142,12 +151,12 @@ pub(super) fn index_definition() -> Value {
         "name": SAINT_TOOLS_INDEX_TOOL,
         "description": format!(
             "List Saint tools that are not loaded directly ({}). Without arguments returns each group and its tool names; with group returns each tool's exact description and input schema; with name returns one tool's. Call them with {SAINT_TOOL_DISPATCH_TOOL}.",
-            SAINT_TOOL_GROUPS.join(", ")
+            served_groups().join(", ")
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "group": { "type": "string", "enum": SAINT_TOOL_GROUPS, "description": "Group to describe." },
+                "group": { "type": "string", "enum": served_groups(), "description": "Group to describe." },
                 "name": { "type": "string", "description": "Exact name of one tool to describe, instead of a group." },
             },
             "additionalProperties": false,
@@ -266,10 +275,15 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
         }
         return error_result(&format!(
             "Unknown group. Use one of: {}. To look up one tool, pass its exact name as \"name\". Tools for threads, projects, files, and code are in no group: call them directly.",
-            SAINT_TOOL_GROUPS.join(", ")
+            served_groups().join(", ")
         ));
     };
     let tools: Vec<Value> = in_group(group).map(describe).collect();
+    if tools.is_empty() {
+        return error_result(&format!(
+            "This thread has no \"{group}\" tools here. Do not retry."
+        ));
+    }
     text_result(&json!({ "group": group, "tools": tools }))
 }
 

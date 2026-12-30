@@ -4,11 +4,13 @@ import { page } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
-import { ProjectContextMenu, type LocalProjectMenuRows } from "./ProjectContextMenu";
+import {
+  ProjectContextMenu,
+  type LocalProjectMenuRows,
+  type ProjectMenuDevServer,
+} from "./ProjectContextMenu";
 
 const LOCAL_ROWS: LocalProjectMenuRows = {
-  isRunning: false,
-  hasOpenServer: false,
   moveToSpace: <div role="menuitem">Move to space</div>,
   coordinator: null,
   hasArchivableThreads: true,
@@ -16,7 +18,10 @@ const LOCAL_ROWS: LocalProjectMenuRows = {
 
 const screens: Awaited<ReturnType<typeof render>>[] = [];
 
-async function mountMenu(local?: LocalProjectMenuRows) {
+async function mountMenu(
+  local?: LocalProjectMenuRows,
+  devServer: ProjectMenuDevServer = { isRunning: false, hasOpenServer: false },
+) {
   const onAction = vi.fn();
   screens.push(
     await render(
@@ -26,6 +31,7 @@ async function mountMenu(local?: LocalProjectMenuRows) {
         onAction={onAction}
         pinLabel="Pin project"
         hasThreads
+        devServer={devServer}
         {...(local ? { local } : {})}
       />,
     ),
@@ -47,6 +53,7 @@ describe("ProjectContextMenu", () => {
     );
     expect(labels).toEqual([
       "Copy Path",
+      "Start dev",
       "Edit project",
       "Change project path…",
       "Pin project",
@@ -58,7 +65,15 @@ describe("ProjectContextMenu", () => {
     expect(onAction).toHaveBeenCalledWith("delete");
   });
 
-  it("keeps Finder, Kanban, dev runs and spaces for this computer's projects", async () => {
+  it("stops and opens a remote host's running dev server", async () => {
+    const onAction = await mountMenu(undefined, { isRunning: true, hasOpenServer: true });
+    await expect.element(page.getByRole("menuitem", { name: "Stop dev" })).toBeVisible();
+    expect(page.getByRole("menuitem", { name: "Start dev" }).query()).toBeNull();
+    await page.getByRole("menuitem", { name: "Open dev server" }).click();
+    expect(onAction).toHaveBeenCalledWith("open-dev-server");
+  });
+
+  it("keeps Finder, Kanban and spaces for this computer's projects", async () => {
     await mountMenu(LOCAL_ROWS);
     await expect.element(page.getByRole("menuitem", { name: "Open in Finder" })).toBeVisible();
     const labels = Array.from(document.querySelectorAll('[role="menuitem"]')).map((item) =>

@@ -5,7 +5,7 @@ import { hostBehaviorSettings, pushHostBehaviorSettings } from "./hostBehaviorSe
 
 describe("pushHostBehaviorSettings", () => {
   const host = (saved: object) => {
-    const updateSettings = vi.fn(async () => DEFAULT_SERVER_SETTINGS_VIEW);
+    const updateSettings = vi.fn(async (_patch: object) => DEFAULT_SERVER_SETTINGS_VIEW);
     const getSettings = async () => ({ ...DEFAULT_SERVER_SETTINGS_VIEW, ...saved });
     const api = { server: { getSettings, updateSettings } } as unknown as Pick<NativeApi, "server">;
     return { api, updateSettings };
@@ -18,11 +18,42 @@ describe("pushHostBehaviorSettings", () => {
     });
     const { api, updateSettings } = host({});
     await pushHostBehaviorSettings(api, wanted);
-    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({
-      backgroundCompactionEnabled: false,
-      idleCompactionEnabled: true,
-      claudeUsageChecksEnabled: true,
+    expect(updateSettings).toHaveBeenCalledExactlyOnceWith({ idleCompactionEnabled: true });
+  });
+
+  it("passes on every setting the host's server acts on, and no path or account", async () => {
+    const claudeAgent = {
+      ...DEFAULT_SERVER_SETTINGS_VIEW.providers.claudeAgent,
+      confirmColdCacheResume: false,
+      binaryPath: "/home/me/bin/claude",
+    };
+    const wanted = hostBehaviorSettings({
+      ...DEFAULT_SERVER_SETTINGS_VIEW,
+      sidechatExpiry: "never",
+      sourceControlCustomInstructions: "Write in Vietnamese",
+      addProjectBaseDirectory: "/home/me/code",
+      providers: { ...DEFAULT_SERVER_SETTINGS_VIEW.providers, claudeAgent },
+      skills: { disabled: ["deploy"] },
     });
+    const { api, updateSettings } = host({});
+    await pushHostBehaviorSettings(api, wanted);
+    expect(updateSettings.mock.calls).toEqual([
+      [
+        {
+          sidechatExpiry: "never",
+          sourceControlCustomInstructions: "Write in Vietnamese",
+          skills: { disabled: ["deploy"] },
+        },
+      ],
+      [{ providers: { claudeAgent: { confirmColdCacheResume: false } } }],
+    ]);
+  });
+
+  it("leaves out a setting an older host does not know", async () => {
+    const { api, updateSettings } = host({ sidechatExpiry: undefined });
+    const wanted = hostBehaviorSettings({ ...DEFAULT_SERVER_SETTINGS_VIEW, sidechatExpiry: "24h" });
+    await pushHostBehaviorSettings(api, wanted);
+    expect(updateSettings).not.toHaveBeenCalled();
   });
 
   it("switches Claude usage checks off there too", async () => {
@@ -36,11 +67,8 @@ describe("pushHostBehaviorSettings", () => {
 
   it("leaves a host alone that agrees", async () => {
     const { api, updateSettings } = host({ idleCompactionEnabled: true });
-    await pushHostBehaviorSettings(api, {
-      backgroundCompactionEnabled: false,
-      idleCompactionEnabled: true,
-      claudeUsageChecksEnabled: true,
-    });
+    const wanted = { ...DEFAULT_SERVER_SETTINGS_VIEW, idleCompactionEnabled: true };
+    await pushHostBehaviorSettings(api, hostBehaviorSettings(wanted));
     expect(updateSettings).not.toHaveBeenCalled();
   });
 });

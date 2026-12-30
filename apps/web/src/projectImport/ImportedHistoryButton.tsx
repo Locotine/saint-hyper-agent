@@ -2,7 +2,7 @@ import { ThreadId, type LoadProjectImportHistoryResult } from "@saint/contracts"
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { expensiveReadErrorRefetchInterval } from "~/lib/expensiveReadRetry";
-import { ensureLocalNativeApi } from "~/nativeApi";
+import { useHostHandle } from "~/hosts/hostScope";
 
 type HistoryState = LoadProjectImportHistoryResult & {
   threadId: string;
@@ -13,6 +13,7 @@ type HistoryState = LoadProjectImportHistoryResult & {
 const EMPTY_MESSAGES: LoadProjectImportHistoryResult["messages"] = [];
 
 export function useImportedHistory(threadId: string, enabled: boolean) {
+  const host = useHostHandle();
   const [state, setState] = useState<HistoryState | null>(null);
   const generation = useRef(0);
   const requestPending = useRef(false);
@@ -30,7 +31,7 @@ export function useImportedHistory(threadId: string, enabled: boolean) {
         failureCount: previous?.threadId === threadId ? previous.failureCount : 0,
       }));
       try {
-        const result = await ensureLocalNativeApi().orchestration.loadProjectImportHistory({
+        const result = await host.requireApi().orchestration.loadProjectImportHistory({
           threadId: ThreadId.makeUnsafe(threadId),
           ...(cursor ? { cursor } : {}),
         });
@@ -64,7 +65,7 @@ export function useImportedHistory(threadId: string, enabled: boolean) {
         if (generation.current === requestGeneration) requestPending.current = false;
       }
     },
-    [threadId, enabled],
+    [host, threadId, enabled],
   );
 
   useEffect(() => {

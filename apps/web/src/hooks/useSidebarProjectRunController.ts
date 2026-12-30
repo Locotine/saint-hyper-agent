@@ -4,18 +4,21 @@
 // Exports: useSidebarProjectRunController
 
 import { type ProjectId, type ServerLocalServerProcess } from "@saint/contracts";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { localServerAddressLabel, localServerMatchesRun } from "@saint/shared/localServers";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { findDeepestWorkspaceRootMatch } from "../components/Sidebar.logic";
 import { toastManager } from "../components/ui/toast";
+import { apiFor } from "../hosts/hostApi";
 import { isHomeChatContainerProject } from "../lib/chatProjects";
-import { projectDiscoverScriptsQueryOptions } from "../lib/projectReactQuery";
+import { projectDiscoverScriptsQueryOptions, withHostKey } from "../lib/projectReactQuery";
+import { forwardRemoteHostUrl } from "../lib/remoteServerForward";
 import { serverQueryKeys, sidebarLocalServersQueryOptions } from "../lib/serverReactQuery";
 import { newCommandId } from "../lib/utils";
 import { readLocalNativeApi } from "../nativeApi";
-import { useProjectRunStore, type ProjectRunState } from "../projectRunStore";
+import { projectRunsOfHost, useProjectRunStore, type ProjectRunState } from "../projectRunStore";
 import {
   selectPrimaryProjectRunCommand,
   upsertProjectRunCommandScripts,
@@ -44,9 +47,17 @@ export function useSidebarProjectRunController(input: {
   readonly chatWorkspaceRoot: string | null;
   /** Project whose context menu is open: its scripts load early, so the dialog opens filled in. */
   readonly menuProjectId?: ProjectId | null;
+  /** The SSH host the projects are on, with its alias; this computer when omitted. */
+  readonly remote?: { readonly hostId: HostId; readonly alias: string } | undefined;
 }) {
+  const hostId = input.remote?.hostId ?? LOCAL_HOST_ID;
+  const remoteAlias = input.remote?.alias ?? null;
   const queryClient = useQueryClient();
-  const projectRunsByProjectId = useProjectRunStore((state) => state.runsByProjectId);
+  const runsOfAllHosts = useProjectRunStore((state) => state.runsByProjectId);
+  const projectRunsByProjectId = useMemo(
+    () => projectRunsOfHost(runsOfAllHosts, hostId),
+    [hostId, runsOfAllHosts],
+  );
   const storeUpsertProjectRun = useProjectRunStore((state) => state.upsertRun);
   const storeRemoveProjectRun = useProjectRunStore((state) => state.removeRun);
   const [dialogProjectId, setDialogProjectId] = useState<ProjectId | null>(null);
@@ -76,6 +87,7 @@ export function useSidebarProjectRunController(input: {
     projectDiscoverScriptsQueryOptions({
       cwd: targetProject?.cwd ?? null,
       enabled: discoveryEnabled,
+      hostId,
     }),
   );
   const runCommand = targetProject
@@ -102,6 +114,7 @@ export function useSidebarProjectRunController(input: {
     sidebarLocalServersQueryOptions({
       hasActiveProjectRun,
       hasProjects: runnableProjects.length > 0,
+      hostId,
     }),
   );
   const serverByProjectId = useMemo(() => {
@@ -132,11 +145,29 @@ export function useSidebarProjectRunController(input: {
     serverByProjectIdRef.current = serverByProjectId;
   }, [serverByProjectId]);
 
+  const invalidateLocalServers = useCallback(
+    () =>
+      void queryClient.invalidateQueries({
+        queryKey: withHostKey(serverQueryKeys.localServers(), hostId),
+      }),
+    [hostId, queryClient],
+  );
+
   const startProjectRun = useCallback(
     async (projectId: ProjectId, command: string, cwd: string) => {
-      const api = readLocalNativeApi();
+      const api = apiFor(hostId);
       const project = input.projectById.get(projectId);
-      if (!api || !project || projectRunsByProjectId[projectId]) {
+      if (!project || projectRunsByProjectId[projectId]) {
+        return;
+      }
+      if (!api) {
+        if (hostId !== LOCAL_HOST_ID) {
+          toastManager.add({
+            type: "error",
+            title: `Failed to run "${project.name}"`,
+            description: "This host is not connected.",
+          });
+        }
         return;
       }
       const env = projectScriptRuntimeEnv({
@@ -144,14 +175,17 @@ export function useSidebarProjectRunController(input: {
         worktreePath: null,
       });
 
-      storeUpsertProjectRun({
-        projectId,
-        command,
-        cwd,
-        pid: null,
-        startedAt: new Date().toISOString(),
-        status: "starting",
-      });
+      storeUpsertProjectRun(
+        {
+          projectId,
+          command,
+          cwd,
+          pid: null,
+          startedAt: new Date().toISOString(),
+          status: "starting",
+        },
+        hostId,
+      );
       try {
         const { server } = await api.projects.runDevServer({
           projectId,
@@ -159,10 +193,10 @@ export function useSidebarProjectRunController(input: {
           cwd,
           env,
         });
-        storeUpsertProjectRun(server);
-        void queryClient.invalidateQueries({ queryKey: serverQueryKeys.localServers() });
+        storeUpsertProjectRun(server, hostId);
+        invalidateLocalServers();
       } catch (error) {
-        storeRemoveProjectRun(projectId);
+        storeRemoveProjectRun(projectId, hostId);
         toastManager.add({
           type: "error",
           title: `Failed to run "${project.name}"`,
@@ -171,9 +205,10 @@ export function useSidebarProjectRunController(input: {
       }
     },
     [
+      hostId,
       input.projectById,
+      invalidateLocalServers,
       projectRunsByProjectId,
-      queryClient,
       storeRemoveProjectRun,
       storeUpsertProjectRun,
     ],
@@ -181,18 +216,18 @@ export function useSidebarProjectRunController(input: {
 
   const stopProjectRun = useCallback(
     async (projectId: ProjectId) => {
-      const api = readLocalNativeApi();
+      const api = apiFor(hostId);
       if (!api) {
-        storeRemoveProjectRun(projectId);
+        storeRemoveProjectRun(projectId, hostId);
         return;
       }
-      storeRemoveProjectRun(projectId);
+      storeRemoveProjectRun(projectId, hostId);
       try {
         await api.projects.stopDevServer({ projectId });
       } catch (error) {
         try {
           const { servers } = await api.projects.listDevServers();
-          useProjectRunStore.getState().replaceAll(servers);
+          useProjectRunStore.getState().replaceAll(servers, hostId);
         } catch {
           // The dev-server event stream remains the final reconciliation path.
         }
@@ -202,31 +237,37 @@ export function useSidebarProjectRunController(input: {
           description: error instanceof Error ? error.message : "Unable to stop the dev server.",
         });
       } finally {
-        void queryClient.invalidateQueries({ queryKey: serverQueryKeys.localServers() });
+        invalidateLocalServers();
       }
     },
-    [queryClient, storeRemoveProjectRun],
+    [hostId, invalidateLocalServers, storeRemoveProjectRun],
   );
 
-  const openProjectRunServer = useCallback(async (projectId: ProjectId) => {
-    const api = readLocalNativeApi();
-    const server = serverByProjectIdRef.current.get(projectId);
-    const url = server ? firstLocalServerUrl(server) : null;
-    if (!api || !server || !url) return;
-    try {
-      await api.shell.openExternal(url);
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: `Unable to open ${localServerAddressLabel(server)}`,
-        description: error instanceof Error ? error.message : "Unable to open the local server.",
-      });
-    }
-  }, []);
+  const openProjectRunServer = useCallback(
+    async (projectId: ProjectId) => {
+      // The page opens in this computer's browser, whichever host serves it.
+      const api = readLocalNativeApi();
+      const server = serverByProjectIdRef.current.get(projectId);
+      const url = server ? firstLocalServerUrl(server) : null;
+      if (!api || !server || !url) return;
+      try {
+        await api.shell.openExternal(
+          hostId === LOCAL_HOST_ID ? url : await forwardRemoteHostUrl(url, remoteAlias),
+        );
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: `Unable to open ${localServerAddressLabel(server)}`,
+          description: error instanceof Error ? error.message : "Unable to open the local server.",
+        });
+      }
+    },
+    [hostId, remoteAlias],
+  );
 
   const persistProjectRunCommand = useCallback(
     async (projectId: ProjectId, command: string) => {
-      const api = readLocalNativeApi();
+      const api = apiFor(hostId);
       const project = input.projectById.get(projectId);
       if (!api || !project) return;
       const nextScripts = upsertProjectRunCommandScripts({ scripts: project.scripts, command });
@@ -242,7 +283,7 @@ export function useSidebarProjectRunController(input: {
         console.error("Failed to save project run command", { projectId, error });
       }
     },
-    [input.projectById],
+    [hostId, input.projectById],
   );
 
   const openProjectRunDialog = useCallback((projectId: ProjectId) => {

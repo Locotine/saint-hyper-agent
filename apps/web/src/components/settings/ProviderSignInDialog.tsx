@@ -1,14 +1,19 @@
 // FILE: ProviderSignInDialog.tsx
-// Purpose: Human-in-the-loop provider authentication in the shared isolated terminal.
+// Purpose: Human-in-the-loop provider authentication in the shared isolated terminal, on the
+//          host it renders for (this computer outside a `HostScope`).
 // Layer: Settings UI
 
 import { ThreadId, type ProviderKind } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { PROVIDER_AUTHENTICATION } from "@saint/shared/providerCliProfiles";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
+import { apiFor, useHostId } from "~/hosts/hostScope";
+import { hostStores } from "~/hosts/hostStores";
+import { projectApiFor } from "~/lib/projectReactQuery";
 import { serverConfigQueryOptions, serverQueryKeys } from "~/lib/serverReactQuery";
-import { ensureLocalNativeApi, readLocalNativeApi } from "~/nativeApi";
+import { terminalEventDispatcher } from "../terminal/terminalEventDispatcher";
 import TerminalViewport from "../terminal/TerminalViewport";
 import type { TerminalRuntimeStatus } from "../terminal/terminalRuntimeTypes";
 import { disposeAndCloseTerminalSession } from "../terminal/terminalSession";
@@ -39,9 +44,10 @@ export default function ProviderSignInDialog(props: {
     threadId: ThreadId.makeUnsafe(`provider-auth-${crypto.randomUUID()}`),
     terminalId: "sign-in",
   }));
-  const config = useQuery(serverConfigQueryOptions());
+  const hostId = useHostId();
+  const config = useQuery(serverConfigQueryOptions(hostId));
   const queryClient = useQueryClient();
-  const refresh = useRefreshProviderStatusesNow();
+  const refresh = useRefreshProviderStatusesNow(hostId);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   const [runtimeStatus, setRuntimeStatus] = useState<TerminalRuntimeStatus>("connecting");
@@ -80,19 +86,24 @@ export default function ProviderSignInDialog(props: {
     );
     // Native account preparation can save its isolated roots server-side.
     void queryClient.invalidateQueries({ queryKey: serverQueryKeys.settings() });
-    void queryClient.invalidateQueries({ queryKey: serverQueryKeys.allProviderUsage() });
-  }, [props.instanceId, props.provider, queryClient, savedLoginExpired]);
+    void queryClient.invalidateQueries({ queryKey: serverQueryKeys.allProviderUsage(hostId) });
+  }, [hostId, props.instanceId, props.provider, queryClient, savedLoginExpired]);
 
   useEffect(() => {
     if (!savedLoginExpired) return;
-    return ensureLocalNativeApi().terminal.onEvent((event) => {
-      if (event.threadId !== session.threadId || event.terminalId !== session.terminalId) return;
-      if (event.type !== "exited") return;
-      signedIn.current = event.exitCode === 0;
-      if (signedIn.current) void checkStatus();
-      else setResult("The sign-in stopped before it finished. Close this window and try again.");
-    });
-  }, [checkStatus, savedLoginExpired, session]);
+    // Follows a host across reconnects, which bring it a new connection.
+    return terminalEventDispatcher.subscribe(
+      hostId,
+      session.threadId,
+      session.terminalId,
+      (event) => {
+        if (event.type !== "exited") return;
+        signedIn.current = event.exitCode === 0;
+        if (signedIn.current) void checkStatus();
+        else setResult("The sign-in stopped before it finished. Close this window and try again.");
+      },
+    );
+  }, [checkStatus, hostId, savedLoginExpired, session]);
 
   useEffect(() => {
     alive.current = true;
@@ -103,29 +114,35 @@ export default function ProviderSignInDialog(props: {
       queueMicrotask(() => {
         if (alive.current) return;
         void disposeAndCloseTerminalSession({
-          api: readLocalNativeApi(),
+          api: apiFor(hostId),
+          hostId,
           ...session,
           requireStructuredClose: true,
         })
           .catch(() => undefined)
           .then(() => {
             void queryClient.invalidateQueries({ queryKey: serverQueryKeys.settings() });
-            void queryClient.invalidateQueries({ queryKey: serverQueryKeys.allProviderUsage() });
+            void queryClient.invalidateQueries({
+              queryKey: serverQueryKeys.allProviderUsage(hostId),
+            });
             void refreshRef.current({ silent: true });
           });
       });
     };
-  }, [session, queryClient]);
+  }, [hostId, session, queryClient]);
 
   const close = async () => {
     if (closingRef.current) return;
     closingRef.current = true;
     setClosing(true);
     try {
+      // A host out of reach cannot confirm the close; its window must still go away.
+      const reachable = hostId === LOCAL_HOST_ID || hostStores.status(hostId).status === "live";
       await disposeAndCloseTerminalSession({
-        api: readLocalNativeApi(),
+        api: reachable ? apiFor(hostId) : undefined,
+        hostId,
         ...session,
-        requireStructuredClose: true,
+        requireStructuredClose: reachable,
       });
       await queryClient.invalidateQueries({ queryKey: serverQueryKeys.settings() });
       if (alive.current) props.onClose(signedIn.current);
@@ -146,7 +163,7 @@ export default function ProviderSignInDialog(props: {
     if (!interactiveCommand || optionsSent) return;
     setOptionsSent(true);
     try {
-      await ensureLocalNativeApi().terminal.write({ ...session, data: `${interactiveCommand}\r` });
+      await projectApiFor(hostId).terminal.write({ ...session, data: `${interactiveCommand}\r` });
     } catch (error) {
       if (!alive.current) return;
       setOptionsSent(false);

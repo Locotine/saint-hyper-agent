@@ -40,6 +40,7 @@ import {
   resolveOpenThreadTabsInCloseScope,
 } from "~/openThreadTabs.logic";
 import { useOpenThreadTabsStore } from "~/openThreadTabsStore";
+import { useThreadPrewarmIntent } from "~/threadPrewarmIntent";
 
 import { ProviderIcon } from "../ProviderIcon";
 import { getNextVisibleSidebarThreadId } from "../Sidebar.logic";
@@ -81,6 +82,7 @@ export function OpenThreadTabStrip(props: {
   const pruneThreadTabs = useOpenThreadTabsStore((state) => state.pruneThreadTabs);
   const moveThreadTab = useOpenThreadTabsStore((state) => state.moveThreadTab);
   const activateThreadTab = useActivateThreadTab();
+  const threadPrewarm = useThreadPrewarmIntent();
   const { handleNewThread, projects } = useHandleNewThread();
   const readRouteThreadId = useReadRouteThreadId();
   const [enqueueClose] = useState(createOpenThreadTabCloseQueue);
@@ -281,6 +283,10 @@ export function OpenThreadTabStrip(props: {
             onTitleDoubleClick:
               tab.threadId === activeThreadId ? props.onRenameActiveThread : undefined,
             onContextMenu: (position) => openTabContextMenu(tab, position),
+            onHoverChange: (event) => {
+              if (event && !active) threadPrewarm.onPointerEnter(event, hostId, tab.threadId);
+              else threadPrewarm.onPointerLeave();
+            },
           };
         })}
         trailing={

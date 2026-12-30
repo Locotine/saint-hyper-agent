@@ -398,6 +398,17 @@ const PYTHON3_WORKS_FUNCTION: &str = r#"python3_works() {
   python3 -c 'import json, socket, urllib.request' </dev/null >/dev/null 2>&1
 }"#;
 
+/// What a server's `/health` says, with whatever the host has to ask it; empty without an answer.
+const HEALTH_BODY_FUNCTION: &str = r#"health_body() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:$1/health"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 3 -t 1 -O - "http://127.0.0.1:$1/health"
+  elif python3_works; then
+    python3 -c 'import sys,urllib.request as u; print(u.build_opener(u.ProxyHandler({})).open("http://127.0.0.1:"+sys.argv[1]+"/health",timeout=3).read().decode())' "$1" </dev/null
+  fi
+}"#;
+
 /// Whether a server answers on this port, for hosts with curl or wget.
 const HEALTH_FUNCTIONS: &str = r#"has_http_client() {
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1
@@ -509,6 +520,7 @@ pub fn probe_script(t: &Target) -> Result<String, String> {
 {SERVER_ALIVE_FUNCTION}
 {LIFECYCLE_LOCK_FUNCTIONS}
 {PYTHON3_WORKS_FUNCTION}
+{HEALTH_BODY_FUNCTION}
 pick_install_dir
 wait_lifecycle_lock
 tar_ok=false
@@ -620,7 +632,12 @@ PY
   fi
   [ -n "$server" ] || server=null
 fi
-report "{{\"kind\":\"probe\",\"node\":\"rust\",\"tar\":$tar_ok,\"installed\":$installed,\"deps\":true,\"platform\":\"$host_platform\",\"scanners\":true,\"server\":$server}}"
+busy=false
+if [ "$server" != null ]; then
+  _p=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$run_dir/server.json" 2>/dev/null | head -n 1)
+  case "$(health_body "$_p" 2>/dev/null || true)" in *'"busy":true'*) busy=true ;; esac
+fi
+report "{{\"kind\":\"probe\",\"node\":\"rust\",\"tar\":$tar_ok,\"installed\":$installed,\"deps\":true,\"platform\":\"$host_platform\",\"scanners\":true,\"busy\":$busy,\"server\":$server}}"
 "#,
             preamble = preamble(t)?,
             probe_js = quote_shell(PROBE_RUNNING_SERVER_JS),
@@ -1236,6 +1253,8 @@ pub struct ProbeServer {
     pub token: String,
     pub reachable: Option<bool>,
     pub compatible: Option<bool>,
+    /// A turn, terminal or dev server runs there. False when a server is too old to say.
+    pub busy: bool,
     pub compatibility_action: Option<String>,
     pub compatibility_message: Option<String>,
 }
@@ -1282,6 +1301,7 @@ pub fn parse_probe(stdout: &str) -> Option<ProbeReport> {
                 .to_string(),
             reachable: s.get("reachable").and_then(|v| v.as_bool()),
             compatible: s.get("compatible").and_then(|v| v.as_bool()),
+            busy: r.get("busy").and_then(|v| v.as_bool()).unwrap_or(false),
             compatibility_action: s
                 .get("compatibilityAction")
                 .and_then(|v| v.as_str())
@@ -2140,6 +2160,39 @@ mod tests {
 
     #[cfg(unix)]
     const RUNNING_SERVER: &str = "while :; do sleep 1; done";
+
+    /// The probe asks a running server whether it has work, with the tools a plain host has.
+    #[cfg(unix)]
+    #[test]
+    fn health_body_reads_a_server_with_curl_wget_or_python() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                let body = r#"{"status":"ok","busy":true}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        for tool in ["curl", "wget", "python3"] {
+            if find_program(tool).is_none() {
+                continue;
+            }
+            // Hides the tools before it in the order `health_body` tries them.
+            let script = format!(
+                "{PYTHON3_WORKS_FUNCTION}\n{HEALTH_BODY_FUNCTION}\ncommand() {{ case \"$2\" in curl|wget) [ \"$2\" = {tool} ];; *) builtin command \"$@\";; esac; }}\nhealth_body {port}"
+            );
+            let out = std::process::Command::new("bash").args(["-c", &script]).output().unwrap();
+            let body = String::from_utf8_lossy(&out.stdout);
+            assert!(body.contains(r#""busy":true"#), "{tool}: {out:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

@@ -690,7 +690,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   contentInsetBottomClearancePx,
   findHighlight: findHighlightProp,
 }: MessagesTimelineProps) {
-  const hostId = useHostId();
   // Prop defaults are resolved in the body rather than in the destructuring pattern:
   // an `AssignmentPattern` in the parameter list makes React Compiler bail out on the
   // entire component (silently, since `panicThreshold` is unset), which would drop
@@ -1823,7 +1822,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         row.groupedEntries.map((entry) =>
           entry.turnFailure ? (
             <div key={entry.id} data-turn-failure={entry.turnId ?? entry.id}>
-              {entry.turnFailure.loginExpired && hostId === LOCAL_HOST_ID ? (
+              {entry.turnFailure.loginExpired ? (
                 <ClaudeLoginExpiredDivider
                   threadId={threadId ? ThreadId.makeUnsafe(threadId) : null}
                   {...(entry.turnId && entry.turnId === recoverableTurnId && onContinueFailedTurn

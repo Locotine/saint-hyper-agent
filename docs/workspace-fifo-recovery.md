@@ -10,7 +10,7 @@ Use a disposable home, empty Git repository/worktree, unused server and browser 
 
 1. Create a regular `healthy.txt` and four named pipes with `mkfifo pipe-0.txt pipe-1.txt pipe-2.txt pipe-3.txt` inside the disposable worktree.
 2. Connect the real browser `WsTransport` to the full authenticated application server, with its browser origin explicitly configured as the development origin. Verify `projects.readFile` reads the regular file first.
-3. Use two real connections to send two `projects.readFile` requests per connection for the four pipes. After 300 ms, abort the four client requests. This exercises both per-connection expensive-request slots.
+3. Use two real connections to send two `projects.readFile` requests per connection for the four pipes. After 300 ms, abort the four client requests.
 4. On the established connection request `server.getRuntimeStatus` with a 4-second deadline, then read `healthy.txt` again. Cancellation alone must not leave either operation blocked.
 5. Always release baseline readers during cleanup by opening each synthetic pipe with `O_RDWR | O_NONBLOCK` and closing that descriptor; stop only the isolated server.
 

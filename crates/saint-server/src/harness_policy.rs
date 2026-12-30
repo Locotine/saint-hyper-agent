@@ -24,6 +24,8 @@ pub struct HarnessCapabilities {
     pub gateway_control: bool,
     /// The session has `workspace:write`, so the Saint patch tools are advertised.
     pub workspace_write: bool,
+    /// The desktop app's browser is within reach, so `browser_*` and the E2E workflow are served.
+    pub browser: bool,
 }
 
 impl HarnessCapabilities {
@@ -33,13 +35,14 @@ impl HarnessCapabilities {
             gateway_control: gateway_mounted
                 && crate::provider_instances::PROVIDER_KINDS.contains(&provider),
             workspace_write,
+            browser: crate::agent_gateway::browser_tools::available(),
         }
     }
 }
 
 /// The gateway-control rules of TypeScript `renderSaintHarnessPolicy`, limited to the tools
 /// this server serves.
-fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
+fn gateway_control_lines(workspace_write: bool, browser: bool) -> Vec<&'static str> {
     let mut lines = vec![
         "Use saint_* tools for Saint threads, projects, automations, and coordination; each tool's description holds its rules.",
     ];
@@ -47,12 +50,27 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
         lines.push(WORKSPACE_FILE_RULE);
     }
     // Every session gets grouped tool disclosure (TypeScript's default).
-    lines.push("Unlisted tools (browser_*, saint_show_visual): read saint_tools {group}, then saint_tool_call {name, arguments}.");
+    lines.push(if browser {
+        "Unlisted tools (browser_*, saint_show_visual): read saint_tools {group}, then saint_tool_call {name, arguments}."
+    } else {
+        "Unlisted tools (saint_show_visual): read saint_tools {group}, then saint_tool_call {name, arguments}."
+    });
     lines.extend([
         "For multi-step queries, joins, or api.connectors.*, call saint_api_execute; saint_api_search only for what its index does not list.",
-        "Report completion briefly: outcome, checks, limitations. Embed generated images, and an inspected browser_screenshot({kind:'proof'}) of a completed flow, as ![Result description](/absolute/path.png). No secrets or invented proof.",
-        "Call saint_e2e_review only when explicitly asked for E2E tests.",
-        "For Saint's integrated, embedded, or in-app browser, named in any language, use browser_* on your own; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",
+    ]);
+    if browser {
+        lines.extend([
+            "Report completion briefly: outcome, checks, limitations. Embed generated images, and an inspected browser_screenshot({kind:'proof'}) of a completed flow, as ![Result description](/absolute/path.png). No secrets or invented proof.",
+            "Call saint_e2e_review only when explicitly asked for E2E tests.",
+            "For Saint's integrated, embedded, or in-app browser, named in any language, use browser_* on your own; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",
+        ]);
+    } else {
+        lines.extend([
+            "Report completion briefly: outcome, checks, limitations. Embed generated images as ![Result description](/absolute/path.png). No secrets or invented proof.",
+            "Saint's in-app browser is out of this session's reach, because the session does not run on the computer of the Saint desktop app. If the user asks for it, say so.",
+        ]);
+    }
+    lines.extend([
         "Diagnose threads with saint_diagnose_thread and the saint_read_thread* tools before SQLite or process logs.",
         "After creating a pull request for this thread's own deliverable, call saint_set_thread_pull_request.",
         "Provider-native subagent or Task tools do not create Saint threads; never substitute them when the user asks for Saint threads.",
@@ -79,7 +97,7 @@ pub fn render_saint_harness_policy(capabilities: HarnessCapabilities) -> String 
     ];
     if capabilities.gateway_control {
         lines.extend(
-            gateway_control_lines(capabilities.workspace_write)
+            gateway_control_lines(capabilities.workspace_write, capabilities.browser)
                 .into_iter()
                 .map(str::to_string),
         );
@@ -115,8 +133,23 @@ pub(crate) fn codex_harness_instructions(capabilities: HarnessCapabilities) -> S
     if !capabilities.gateway_control {
         return policy;
     }
-    let writes = if capabilities.workspace_write { CODEX_WRITE_ARGUMENTS } else { "" };
-    format!("{CODEX_TOOL_ROUTING} {writes}\n\n{policy}")
+    let writes = if capabilities.workspace_write {
+        CODEX_WRITE_ARGUMENTS
+    } else {
+        ""
+    };
+    let routing = if capabilities.browser {
+        CODEX_TOOL_ROUTING.to_string()
+    } else {
+        CODEX_TOOL_ROUTING
+            .replace("browser_*, ", "")
+            .replace(", visual, e2e)", ", visual)")
+            .replace(
+                "{name: \"browser_open\", arguments: {url: \"https://example.com\"}}",
+                "{name: \"saint_list_automations\", arguments: {}}",
+            )
+    };
+    format!("{routing} {writes}\n\n{policy}")
 }
 
 const CODEX_TOOL_ROUTING: &str = "## Saint tool routing\n\nEvery saint_* tool named below is already callable on the MCP server `saint`. Inside `functions.exec` each one is `tools.mcp__saint__<name>`, for example `const r = await tools.mcp__saint__saint_code_read({path: \"src/a.ts\", mode: \"lines\"}); text(r.structuredContent ?? r);`. Tools of a hidden group (browser_*, automations, kanban, to-dos, flows, diagnostics, debug, visual, e2e) run through the dispatcher: `await tools.mcp__saint__saint_tool_call({name: \"browser_open\", arguments: {url: \"https://example.com\"}})`. Their schemas are not shown to you, so use exactly these argument names: saint_repo_map({}); saint_code_read({path, mode: \"lines\"|\"outline\"|\"symbol\", start?, end?, symbol?}) returns lines such as `42#a3|code`; saint_code_search({query}). For any other tool read saint_tools({name}) first. Never report a Saint tool as unavailable before one of these calls failed. Print one representation; errors may only have `content` and `isError`. Forward screenshots with `image(block)`, never as base64 text.";
@@ -447,7 +480,11 @@ mod tests {
         assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));
 
-        let read_only = HarnessCapabilities::for_provider("codex", true, false);
+        let with_browser = |provider, writable| HarnessCapabilities {
+            browser: true,
+            ..HarnessCapabilities::for_provider(provider, true, writable)
+        };
+        let read_only = with_browser("codex", false);
         let policy = render_saint_harness_policy(read_only);
         assert!(!policy.contains("Saint MCP control is unavailable"));
         assert!(policy.contains("saint_create_threads plan"));
@@ -457,7 +494,7 @@ mod tests {
         assert!(!policy.contains("device_"));
         assert!(policy.contains("browser_*") && policy.contains("saint_e2e_review"));
 
-        let writable = HarnessCapabilities::for_provider("claudeAgent", true, true);
+        let writable = with_browser("claudeAgent", true);
         let policy = render_saint_harness_policy(writable);
         assert!(policy.contains("saint_patch_symbol") && policy.contains("saint_run_check"));
         assert!(claude_system_prompt_append(writable).ends_with(CLAUDE_SHELL_NOTE));
@@ -466,6 +503,18 @@ mod tests {
         assert!(codex.contains("tools.mcp__saint__saint_tool_call(") && codex.ends_with(&policy));
         assert!(codex.contains("saint_patch_lines({path"));
         assert!(!codex_harness_instructions(read_only).contains("saint_patch_lines"));
+        // A connected host has no desktop app: nothing there may send an agent to its browser.
+        let on_a_host = HarnessCapabilities {
+            browser: false,
+            ..writable
+        };
+        let text = codex_harness_instructions(on_a_host);
+        assert!(
+            !text.contains("browser_") && !text.contains("e2e"),
+            "{text}"
+        );
+        assert!(text.contains("in-app browser is out of this session's reach"));
+        assert!(text.contains("saint_list_automations") && text.contains("saint_create_threads"));
         let without = codex_harness_instructions(HarnessCapabilities::default());
         assert!(!without.contains("mcp__saint__"));
         assert!(!HarnessCapabilities::for_provider("gemini", true, true).gateway_control);

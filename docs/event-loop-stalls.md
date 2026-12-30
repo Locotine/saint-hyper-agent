@@ -78,7 +78,9 @@ before retrying; reads can be retried once the server responds.
 During parallel work, live events suppress redundant replay polls until the stream goes quiet;
 pending dispatches still poll. Activity-driven Git and workspace-file refreshes share a
 2-second leading/trailing throttle per checkout. Turn-end invalidation remains immediate.
-Unary requests wait in FIFO client queues using the server's existing per-class limits.
+Unary requests wait in FIFO client queues with a limit per class (`wsRequestClass.ts`). Work that
+waits for a model or an internet service has its own class, so it cannot hold up Git or chat reads.
+
 The capacity wait budget is 30 seconds after the transport has been open for a full window;
 cancellation removes waiters, disposal rejects them, and stream-backed actions bypass the queue.
 A request whose deadline expires before sending reports capacity rather than uncertain delivery.

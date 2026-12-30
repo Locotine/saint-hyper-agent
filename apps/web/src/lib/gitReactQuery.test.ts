@@ -372,6 +372,40 @@ describe("git query invalidation", () => {
     for (const unsubscribe of unsubscribes) unsubscribe();
   });
 
+  it("does not let a host that hangs hold up Git on this computer", async () => {
+    const queryClient = new QueryClient();
+    const cwd = "/repo/two-hosts";
+    const remote = sshHostId("a1b2c3d4");
+    const gate = deferredVoid();
+    const local = vi.fn(async () => ({}));
+    const observe = (queryKey: readonly unknown[], queryFn: () => Promise<unknown>) => {
+      queryClient.setQueryData(queryKey, {});
+      return new QueryObserver(queryClient, {
+        queryKey,
+        queryFn,
+        staleTime: Number.POSITIVE_INFINITY,
+      }).subscribe(() => undefined);
+    };
+    const unsubscribes = [
+      observe([...gitQueryKeys.status(cwd), remote], () => gate.promise.then(() => ({}))),
+      observe(gitQueryKeys.status(cwd), local),
+    ];
+
+    const remoteRefresh = refreshGitQueriesForCwd(
+      queryClient,
+      cwd,
+      "availability",
+      "local",
+      remote,
+    );
+    await refreshGitQueriesForCwd(queryClient, cwd, "availability", "local", LOCAL_HOST_ID);
+    expect(local).toHaveBeenCalledTimes(1);
+
+    gate.resolve();
+    await remoteRefresh;
+    for (const unsubscribe of unsubscribes) unsubscribe();
+  });
+
   it("refetches mounted blame and base-blob reads after a repository change", async () => {
     const queryClient = new QueryClient();
     const cwd = "/repo/revision-dependent";

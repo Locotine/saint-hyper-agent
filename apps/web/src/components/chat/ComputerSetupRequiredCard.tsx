@@ -3,6 +3,7 @@
 // Layer: Chat transcript UI
 
 import { useQuery } from "@tanstack/react-query";
+import { useHostId } from "~/hosts/hostScope";
 import { useProvisionComputer } from "~/hooks/useProvisionComputer";
 import { useRefreshOnWindowReturn } from "~/hooks/useRefreshOnWindowReturn";
 import {
@@ -134,12 +135,13 @@ export function ComputerSetupRequiredCard({
   );
 }
 
-/** The desktop is shared, so setup status is independent of the selected chat. */
+/** Chats of one computer share its desktop, so setup status depends on the chat's host only. */
 export function ConnectedComputerSetupRequiredCard(
   props: Parameters<typeof ComputerSetupRequiredCard>[0],
 ) {
+  const hostId = useHostId();
   const statusQuery = useQuery({
-    ...computerStatusQueryOptions(),
+    ...computerStatusQueryOptions(hostId),
     refetchInterval: COMPUTER_STATUS_VISIBLE_REFETCH_INTERVAL_MS,
   });
   const status = statusQuery.data;
@@ -150,6 +152,7 @@ export function ConnectedComputerSetupRequiredCard(
       : []
     : props.missing;
   const setup = useProvisionComputer({
+    hostId,
     ...(missing ? { missing } : {}),
     notify: true,
   });

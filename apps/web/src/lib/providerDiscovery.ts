@@ -106,8 +106,9 @@ function scoreTokenCoverage(value: string, query: string): number | null {
 }
 
 function scoreNormalizedDiscoveryText(
-  value: string,
+  { value, compactValue }: NormalizedSearchField,
   query: string,
+  compactQuery: string,
   options?: { allowFuzzy?: boolean },
 ): number | null {
   if (!query) {
@@ -117,21 +118,20 @@ function scoreNormalizedDiscoveryText(
     return null;
   }
 
-  const compactValue = compactNormalizedText(value);
-  const compactQuery = compactNormalizedText(query);
-
   if (value === query || compactValue === compactQuery) return 0;
   if (value.startsWith(query) || compactValue.startsWith(compactQuery)) return 10;
 
-  const words = value.split(" ").filter((word) => word.length > 0);
-  const wordPrefixIndex = words.findIndex((word) => word.startsWith(query));
-  if (wordPrefixIndex !== -1) return 20 + wordPrefixIndex;
-
-  const boundaryIndex = value.indexOf(` ${query}`);
-  if (boundaryIndex !== -1) return 30 + boundaryIndex;
-
   const phraseIndex = value.indexOf(query);
-  if (phraseIndex !== -1) return 40 + phraseIndex;
+  if (phraseIndex !== -1) {
+    // Long descriptions are only split into words once they are known to hold the query.
+    const wordPrefixIndex = value.split(" ").findIndex((word) => word.startsWith(query));
+    if (wordPrefixIndex !== -1) return 20 + wordPrefixIndex;
+
+    const boundaryIndex = value.indexOf(` ${query}`);
+    if (boundaryIndex !== -1) return 30 + boundaryIndex;
+
+    return 40 + phraseIndex;
+  }
 
   const tokenCoverageScore = scoreTokenCoverage(value, query);
   if (tokenCoverageScore !== null) return 80 + tokenCoverageScore;
@@ -148,6 +148,8 @@ function scoreNormalizedDiscoveryText(
 
 interface NormalizedSearchField {
   value: string;
+  /** `value` without spaces, so "codereview" finds "code review". */
+  compactValue: string;
   weight: number;
 }
 
@@ -162,10 +164,10 @@ const normalizedFieldCache = new WeakMap<
 function normalizeFields(
   fields: readonly ProviderDiscoverySearchField[],
 ): readonly NormalizedSearchField[] {
-  return fields.map((field) => ({
-    value: normalizeProviderDiscoveryText(field.value ?? undefined),
-    weight: field.weight ?? 0,
-  }));
+  return fields.map((field) => {
+    const value = normalizeProviderDiscoveryText(field.value ?? undefined);
+    return { value, compactValue: compactNormalizedText(value), weight: field.weight ?? 0 };
+  });
 }
 
 function normalizedFieldsFor<T>(
@@ -193,9 +195,10 @@ function scoreNormalizedFields(
   normalizedQuery: string,
   fields: readonly NormalizedSearchField[],
 ): number | null {
+  const compactQuery = compactNormalizedText(normalizedQuery);
   let bestScore: number | null = null;
   for (const field of fields) {
-    const fieldScore = scoreNormalizedDiscoveryText(field.value, normalizedQuery, {
+    const fieldScore = scoreNormalizedDiscoveryText(field, normalizedQuery, compactQuery, {
       allowFuzzy: field.weight === 0,
     });
     if (fieldScore === null) continue;

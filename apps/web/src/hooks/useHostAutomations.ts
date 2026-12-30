@@ -2,19 +2,23 @@
 // Purpose: The automations attached to a connected host's threads, for the clock chip its rows
 //          share with this computer's.
 // Layer: Hook
-// Exports: useHostAutomationsByThread
+// Exports: useHostAutomationsByThread, useHostAutomationEvents
 
 import type { AutomationDefinition, AutomationListResult, ThreadId } from "@saint/contracts";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { apiFor } from "~/hosts/hostApi";
+import { hostConnections } from "~/hosts/hostConnectionRegistry";
+import { hostStores } from "~/hosts/hostStores";
 import {
+  applyAutomationEvent,
   automationQueryKey,
   groupAutomationsByContinuedThread,
 } from "~/routes/-automations.shared";
 
-/** A host pushes no automation events to this window, so its list is read again on this clock. */
+/** A host pushes automation events only to its open automation page, so elsewhere this clock reads. */
 const HOST_AUTOMATIONS_REFRESH_MS = 60_000;
 
 // Module-level, so React Query reuses the grouping until the list changes.
@@ -41,4 +45,32 @@ export function useHostAutomationsByThread(
     refetchInterval: HOST_AUTOMATIONS_REFRESH_MS,
     refetchIntervalInBackground: false,
   }).data;
+}
+
+/**
+ * Keeps a host's automation list current while its page is open, reading it again after a
+ * reconnect. This computer's events are applied by the sidebar.
+ */
+export function useHostAutomationEvents(hostId: HostId): void {
+  const queryClient = useQueryClient();
+  const live = useSyncExternalStore(
+    hostStores.subscribe,
+    () => hostId !== LOCAL_HOST_ID && hostStores.status(hostId).status === "live",
+  );
+  // A reconnect can bring a new transport without the status leaving "live".
+  const transport = useSyncExternalStore(hostConnections.subscribe, () =>
+    hostConnections.peek(hostId),
+  );
+  useEffect(() => {
+    if (!live) return;
+    const queryKey = [...automationQueryKey, hostId];
+    const unsubscribe = apiFor(hostId)?.automation.onEvent((event) => {
+      queryClient.setQueryData<AutomationListResult>(queryKey, (prev) =>
+        // One change is not the whole list; the first read brings that.
+        prev || event.type === "snapshot" ? applyAutomationEvent(prev, event) : prev,
+      );
+    });
+    void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+    return unsubscribe;
+  }, [hostId, live, queryClient, transport]);
 }

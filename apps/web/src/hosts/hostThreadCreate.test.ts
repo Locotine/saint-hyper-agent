@@ -4,7 +4,7 @@ import {
   type ServerConfig,
   type ServerProviderStatus,
 } from "@saint/contracts";
-import { sshHostId } from "@saint/shared/hostId";
+import { scopeProject, sshHostId } from "@saint/shared/hostId";
 import { QueryClient } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -14,12 +14,19 @@ let refreshedHostProviders: unknown[] | null = null;
 const refreshProviders = vi.fn(async () => ({
   providers: refreshedHostProviders ?? hostProviders,
 }));
-let storedSettings = {
+const getConfig = vi.fn(async () => ({ providers: hostProviders }));
+let hostThread: Record<string, unknown> | null = null;
+vi.mock("../threadDerivation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../threadDerivation")>()),
+  getThreadFromState: () => hostThread,
+}));
+let storedSettings: Record<string, unknown> = {
   defaultProvider: "claudeAgent" as const as string,
   defaultModel: "claude-opus-5-5",
   defaultEffort: "medium",
   providerOrder: [] as string[],
   hiddenProviders: [] as string[],
+  defaultThreadEnvMode: "local",
 };
 vi.mock("./hostScope", () => ({
   hostHandle: () => ({
@@ -39,16 +46,21 @@ vi.mock("./hostScope", () => ({
         }),
       },
       server: {
-        getConfig: async () => ({ providers: hostProviders }),
+        getConfig,
+
         refreshProviders,
       },
     }),
     store: {
       getState: () => ({
         projects: [
-          { id: "project-1", defaultModelSelection: { provider: "codex", model: "gpt-5" } },
+          {
+            id: "project-1",
+            kind: "project",
+            defaultModelSelection: { provider: "codex", model: "gpt-5" },
+          },
         ],
-        threadIds: [],
+        threadIds: hostThread ? ["thread-1"] : [],
       }),
     },
   }),
@@ -58,10 +70,12 @@ vi.mock("../appSettings", async (importOriginal) => ({
   readStoredAppSettings: () => storedSettings,
 }));
 
+import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { refreshRemoteHostProviderStatuses } from "../lib/serverReactQuery";
 import {
   addHostProjectAtPath,
   createHostThread,
+  defaultHostEnvMode,
   renameHostProject,
   setHostProjectPinned,
   updateHostThreadMeta,
@@ -84,7 +98,11 @@ const projectId = ProjectId.makeUnsafe("project-1");
 
 beforeEach(() => {
   dispatchCommand.mockClear();
+  useProjectEnvironmentStore.setState({ envModeByProjectId: {} });
   refreshProviders.mockClear();
+  getConfig.mockClear();
+  hostThread = null;
+
   hostProviders = [];
   refreshedHostProviders = null;
   storedSettings = {
@@ -94,6 +112,19 @@ beforeEach(() => {
     providerOrder: [],
     hiddenProviders: [],
   };
+});
+
+describe("defaultHostEnvMode", () => {
+  it("follows Settings, then the mode last used in the project; terminals stay local", () => {
+    storedSettings = { ...storedSettings, defaultThreadEnvMode: "local" };
+    expect(defaultHostEnvMode(hostId, projectId)).toBe("local");
+    storedSettings = { ...storedSettings, defaultThreadEnvMode: "worktree" };
+    expect(defaultHostEnvMode(hostId, projectId)).toBe("worktree");
+    expect(defaultHostEnvMode(hostId, projectId, "terminal")).toBe("local");
+    const scoped = scopeProject(hostId, projectId);
+    useProjectEnvironmentStore.getState().setProjectEnvMode(scoped, "local");
+    expect(defaultHostEnvMode(hostId, projectId)).toBe("local");
+  });
 });
 
 describe("host project commands", () => {
@@ -133,6 +164,28 @@ describe("createHostThread", () => {
     expect(dispatchCommand).toHaveBeenLastCalledWith(
       expect.objectContaining({ envMode: "worktree", worktreePath: null }),
     );
+  });
+
+  it("asks the host nothing when its last chat already ran the default provider", async () => {
+    hostThread = {
+      projectId,
+      updatedAt: "2026-12-30T00:00:00.000Z",
+      modelSelection: { provider: "claudeAgent", model: "claude-opus-5-5" },
+      latestTurn: { state: "completed" },
+    };
+    await createHostThread(hostId, projectId);
+    expect(getConfig).not.toHaveBeenCalled();
+    expect(dispatchCommand).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        modelSelection: expect.objectContaining({ provider: "claudeAgent" }),
+      }),
+    );
+
+    // A chat that never got an answer proves nothing about what the host has.
+    hostThread = { ...hostThread, latestTurn: { state: "error" } };
+    hostProviders = [status("claudeAgent", true)];
+    await createHostThread(hostId, projectId);
+    expect(getConfig).toHaveBeenCalledTimes(1);
   });
 
   it("starts with Settings' default provider when the host has it", async () => {

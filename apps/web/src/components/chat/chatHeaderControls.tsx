@@ -17,6 +17,7 @@ import {
   type ComponentProps,
   type CSSProperties,
   type MouseEvent,
+  type PointerEvent,
   type RefObject,
   type ReactNode,
   useEffect,
@@ -266,6 +267,7 @@ export function SurfaceTabChip({
   onClose,
   onLabelDoubleClick,
   onContextMenu,
+  onHoverChange,
   sortable,
 }: {
   icon: ReactNode;
@@ -286,6 +288,8 @@ export function SurfaceTabChip({
   onLabelDoubleClick?: (() => void) | undefined;
   /** Opens the tab's own menu at the pointer, in place of the default context menu. */
   onContextMenu?: ((position: { x: number; y: number }) => void) | undefined;
+  /** The pointer came onto the tab, or left it (null): what it opens can load ahead. */
+  onHoverChange?: ((event: PointerEvent | null) => void) | undefined;
   // Pointer activators only: dnd-kit's `attributes` would put a second role and tab stop
   // on a chip whose buttons already carry them, and advertise a keyboard drag.
   sortable?:
@@ -336,6 +340,8 @@ export function SurfaceTabChip({
       ref={sortable?.setNodeRef}
       style={sortable?.style}
       {...sortable?.listeners}
+      onPointerEnter={onHoverChange}
+      onPointerLeave={onHoverChange && (() => onHoverChange(null))}
       data-surface-tab=""
       data-surface-tab-active={active ? "" : undefined}
       className={cn(

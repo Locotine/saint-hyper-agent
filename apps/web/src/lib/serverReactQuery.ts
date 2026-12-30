@@ -87,11 +87,11 @@ export function serverConfigQueryOptions(hostId: HostId = LOCAL_HOST_ID) {
 /** Polled while the Computer use settings panel is visible, so keep it refetchable. */
 export const COMPUTER_STATUS_VISIBLE_REFETCH_INTERVAL_MS = 10_000;
 
-export function computerStatusQueryOptions() {
+export function computerStatusQueryOptions(hostId: HostId = LOCAL_HOST_ID) {
   return queryOptions({
-    queryKey: serverQueryKeys.computerStatus(),
+    queryKey: withHostKey(serverQueryKeys.computerStatus(), hostId),
     queryFn: async () => {
-      const api = ensureLocalNativeApi();
+      const api = projectApiFor(hostId);
       // Desktop-bridge NativeApi implementations update out of band and may
       // predate the computer namespace.
       if (!api.computer) {
@@ -104,16 +104,20 @@ export function computerStatusQueryOptions() {
 }
 
 /** Share one setup request across the settings panel and transcript cards. */
-let computerProvisionInFlight: Promise<ComputerProvisionResult> | undefined;
-export function provisionComputer(): Promise<ComputerProvisionResult> {
-  if (computerProvisionInFlight) return computerProvisionInFlight;
-  const api = ensureLocalNativeApi();
+const computerProvisionInFlight = new Map<HostId, Promise<ComputerProvisionResult>>();
+export function provisionComputer(
+  hostId: HostId = LOCAL_HOST_ID,
+): Promise<ComputerProvisionResult> {
+  const running = computerProvisionInFlight.get(hostId);
+  if (running) return running;
+  const api = projectApiFor(hostId);
   if (!api.computer?.provision)
     return Promise.reject(new Error("This app build cannot set up computer control."));
-  computerProvisionInFlight = api.computer.provision({}).finally(() => {
-    computerProvisionInFlight = undefined;
+  const request = api.computer.provision({}).finally(() => {
+    computerProvisionInFlight.delete(hostId);
   });
-  return computerProvisionInFlight;
+  computerProvisionInFlight.set(hostId, request);
+  return request;
 }
 
 interface ProviderStatusSnapshot {
@@ -623,11 +627,13 @@ export function serverLocalServersQueryOptions(
 export function sidebarLocalServersQueryOptions(input: {
   hasActiveProjectRun: boolean;
   hasProjects: boolean;
+  hostId?: HostId;
 }) {
   const enabled = input.hasProjects || input.hasActiveProjectRun;
   return serverLocalServersQueryOptions({
     enabled,
     refetchInterval: input.hasActiveProjectRun ? LOCAL_SERVERS_VISIBLE_REFETCH_INTERVAL_MS : false,
+    ...(input.hostId ? { hostId: input.hostId } : {}),
   });
 }
 

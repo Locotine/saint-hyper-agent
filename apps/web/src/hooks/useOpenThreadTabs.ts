@@ -36,7 +36,7 @@ import { useHostHandle, useHostId } from "../hosts/hostScope";
 import { useStore } from "../store";
 import { selectThreadActivities } from "../threadDerivation";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
-import { useThreadDetailPrewarm } from "../threadDetailPrewarm";
+import { useThreadPrewarmIntent } from "../threadPrewarmIntent";
 
 /**
  * Open threads as display tabs, in tab order. `projectId` scopes them to one project
@@ -162,13 +162,12 @@ export function useRecordOpenThreadTab(threadId: ThreadId | null): void {
 export function useActivateThreadTab(): (threadId: ThreadId) => Promise<void> {
   const hostId = useHostId();
   const navigate = useNavigate();
-  const { prewarmThreadDetail } = useThreadDetailPrewarm();
+  const threadPrewarm = useThreadPrewarmIntent();
   const openChatThreadPage = useTerminalStateStore((state) => state.openChatThreadPage);
   const openTerminalThreadPage = useTerminalStateStore((state) => state.openTerminalThreadPage);
 
   return (threadId) => {
-    // The prewarm reads this computer's server; a remote thread loads through its host surface.
-    if (hostId === LOCAL_HOST_ID) prewarmThreadDetail(threadId);
+    threadPrewarm.prewarm(hostId, threadId);
     const scoped = scopeThread(hostId, threadId);
     const { entryPoint } = selectThreadTerminalState(
       useTerminalStateStore.getState().terminalStateByThreadId,

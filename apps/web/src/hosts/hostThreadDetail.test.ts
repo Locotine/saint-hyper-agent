@@ -4,8 +4,10 @@ import {
   type OrchestrationThreadStreamItem,
 } from "@saint/contracts";
 import { LOCAL_HOST_ID, sshHostId } from "@saint/shared/hostId";
+import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 
+import { providerQueryKeys } from "../lib/providerReactQuery";
 import { runIdleCacheReclaimers } from "../lib/rendererIdleCacheRegistry";
 import { makeReadModelThread } from "../storeTestFixtures";
 import { registerThreadDetailSyncRetry, retryThreadDetailSync } from "../threadDetailSyncRetry";
@@ -13,10 +15,18 @@ import { hostStores } from "./hostStores";
 import {
   clearRemoteHostThreadDetailTracking,
   followHostThread,
+  holdHostThreadDetail,
   MAX_REMOTE_HOST_RETAINED_THREAD_DETAILS,
+  refreshQueriesForHostEvents,
   releaseRemoteHostThreadDetail,
   retainRemoteHostThreadDetail,
 } from "./hostThreadDetail";
+
+const apiForHost = vi.hoisted(() => ({ current: undefined as unknown }));
+vi.mock("./hostScope", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./hostScope")>()),
+  apiFor: () => apiForHost.current,
+}));
 
 const threadId = ThreadId.makeUnsafe("thread-1");
 
@@ -59,6 +69,7 @@ function setup() {
     api,
     state,
     store,
+    input: { api, store, threadId },
     emit,
     emitFailure,
     event,
@@ -119,17 +130,65 @@ describe("followHostThread", () => {
     expect(t.api.unsubscribeThread).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves the stream to a view that opened the thread meanwhile", () => {
-    const t = setup();
-    const stop = followHostThread({
-      api: t.api,
-      store: t.store,
-      threadId,
-      streamIsShared: () => true,
+  describe("opening a thread again", () => {
+    const opened = () => {
+      const t = setup();
+      const state = t.state as typeof t.state & { messageIdsByThreadId?: unknown };
+      state.messageIdsByThreadId = { [threadId]: ["m1"] };
+      const stop = followHostThread({ api: t.api, store: t.store, threadId });
+      t.emit(t.snapshot(5));
+      t.emit(t.event(6));
+      return { ...t, state, stop, reopen: () => followHostThread(t.input) };
+    };
+
+    it("asks the host only for what happened since", () => {
+      const t = opened();
+      t.stop();
+      t.reopen();
+      expect(t.api.subscribeThread).toHaveBeenLastCalledWith({
+        threadId,
+        afterSequence: 6,
+        batchReplay: true,
+      });
+      t.emit({ kind: "replay", events: [t.event(6).event, t.event(7).event] });
+      expect(sequences(t.state.applyOrchestrationEvents)).toEqual([[6], [7]]);
     });
-    stop();
-    expect(t.listening()).toBe(false);
-    expect(t.api.unsubscribeThread).not.toHaveBeenCalled();
+
+    it("asks for all of it once the stored messages were evicted or replaced", () => {
+      const t = opened();
+      t.stop();
+      t.state.messageIdsByThreadId = { [threadId]: ["m1"] };
+      t.reopen();
+      expect(t.api.subscribeThread).toHaveBeenLastCalledWith({ threadId });
+    });
+
+    it("asks for all of it after the stream failed", () => {
+      const t = opened();
+      t.emitFailure({ threadId, code: "ORCHESTRATION_STREAM_OVERFLOW", error: new Error("lost") });
+      t.stop();
+      t.reopen();
+      expect(t.api.subscribeThread).toHaveBeenLastCalledWith({ threadId });
+    });
+  });
+
+  it("applies an event once when a replay repeats what still waits in the live queue", () => {
+    vi.useFakeTimers();
+    try {
+      const t = setup();
+      followHostThread(t.input);
+      t.emit(t.snapshot(5));
+      const activity = (sequence: number) => ({
+        sequence,
+        aggregateId: threadId,
+        type: "thread.activity-appended",
+        payload: { threadId, activity: { id: `a${sequence}`, kind: "tool.started" } },
+      });
+      t.emit({ kind: "event", event: activity(6) });
+      t.emit({ kind: "replay", events: [activity(6), activity(7)] });
+      expect(sequences(t.state.applyOrchestrationEvents)).toEqual([[6, 7]]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports terminal thread stream failures for the matching thread only", () => {
@@ -256,6 +315,53 @@ describe("followHostThread", () => {
   });
 });
 
+describe("holdHostThreadDetail", () => {
+  const hostId = sshHostId("e5f6a7b8");
+  const queryClient = new QueryClient();
+
+  it("shares one stream between holders and ends it with the last", () => {
+    const t = setup();
+    apiForHost.current = { orchestration: t.api };
+    const releasePrewarm = holdHostThreadDetail(queryClient, hostId, threadId);
+    const releaseView = holdHostThreadDetail(queryClient, hostId, threadId);
+    expect(t.api.subscribeThread).toHaveBeenCalledTimes(1);
+    releasePrewarm();
+    releasePrewarm();
+    expect(t.api.unsubscribeThread).not.toHaveBeenCalled();
+    releaseView();
+    expect(t.api.unsubscribeThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts over on a new connection, and an old holder does not end that stream", () => {
+    const before = setup();
+    apiForHost.current = { orchestration: before.api };
+    const releaseOld = holdHostThreadDetail(queryClient, hostId, threadId);
+    const after = setup();
+    apiForHost.current = { orchestration: after.api };
+    const releaseNew = holdHostThreadDetail(queryClient, hostId, threadId);
+    expect(after.api.subscribeThread).toHaveBeenCalledWith({ threadId });
+    releaseOld();
+    expect(after.api.unsubscribeThread).not.toHaveBeenCalled();
+    releaseNew();
+    expect(after.api.unsubscribeThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("tries again when a chat is opened after loading it ahead failed", () => {
+    const t = setup();
+    apiForHost.current = { orchestration: t.api };
+    const releasePrewarm = holdHostThreadDetail(queryClient, hostId, threadId);
+    t.emitFailure({
+      threadId,
+      code: "ORCHESTRATION_SNAPSHOT_STALLED",
+      error: new Error("stalled"),
+    });
+    const releaseView = holdHostThreadDetail(queryClient, hostId, threadId);
+    expect(t.api.subscribeThread).toHaveBeenCalledTimes(2);
+    releasePrewarm();
+    releaseView();
+  });
+});
+
 describe("retryThreadDetailSync host routing", () => {
   it("routes remote retries to the matching (hostId, threadId) without invoking local retry", async () => {
     const localRetry = vi.fn(async () => undefined);
@@ -365,5 +471,32 @@ describe("remote host thread detail LRU eviction", () => {
       clearRemoteHostThreadDetailTracking(remoteHostId);
       hostStores.remove(remoteHostId);
     }
+  });
+});
+
+describe("refreshQueriesForHostEvents", () => {
+  const applied = (events: unknown[]) => {
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries").mockResolvedValue(undefined);
+    refreshQueriesForHostEvents(
+      queryClient,
+      hostStores.get(sshHostId("a1b2c3d4")).getState(),
+      ThreadId.makeUnsafe("thread-1"),
+      events as never,
+    );
+    return invalidate.mock.calls.map(([filters]) => JSON.stringify(filters?.queryKey));
+  };
+
+  it("refreshes a host chat's checkpoint diffs and Output list after a turn", () => {
+    const keys = applied([
+      { type: "thread.turn-diff-completed", payload: { threadId: "thread-1" } },
+    ]);
+    expect(keys).toContainEqual(expect.stringContaining('"checkpointDiff","thread-1"'));
+    expect(keys).toContainEqual(expect.stringContaining('"studioThreadOutputs","thread-1"'));
+  });
+
+  it("drops every checkpoint diff after a revert", () => {
+    const keys = applied([{ type: "thread.reverted", payload: { threadId: "thread-1" } }]);
+    expect(keys).toContain(JSON.stringify(providerQueryKeys.all));
   });
 });

@@ -4,13 +4,13 @@
 //          pairs them with a host.
 // Layer: Web host stores
 // Exports: createHostStoreRegistry, hostStores, collectHostProjects, useAllHostProjects,
-//          useRemoteHostIds
+//          useRemoteHostIds, readRemoteHosts
 
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useSyncExternalStore } from "react";
 
 import { createHostStore, useStore, type HostStore } from "../store";
-import type { Project } from "../types";
+import type { Project, SidebarThreadSummary } from "../types";
 import type { HostShellStatus } from "./hostShellPump";
 
 export interface HostProject {
@@ -157,6 +157,38 @@ function remoteHostIdsSnapshot(): readonly HostId[] {
 /** Connected (or remembered) hosts, for surfaces that run once per host. */
 export function useRemoteHostIds(): readonly HostId[] {
   return useSyncExternalStore(hostStores.subscribe, remoteHostIdsSnapshot);
+}
+
+/** A remote host's listed data, and whether the host can be reached right now. */
+export interface RemoteHostView {
+  readonly hostId: HostId;
+  readonly live: boolean;
+  readonly threadsById: Readonly<Record<string, SidebarThreadSummary | undefined>>;
+  readonly projects: readonly Project[];
+}
+
+let remoteHosts: readonly RemoteHostView[] = [];
+
+/** Every remote host with a store, stable until something in it changes. */
+export function readRemoteHosts(): readonly RemoteHostView[] {
+  const next = remoteHostIdsSnapshot().map((hostId): RemoteHostView => {
+    const { sidebarThreadSummaryById: threadsById, projects } = hostStores.get(hostId).getState();
+    const live = hostStores.status(hostId).status === "live";
+    const current = remoteHosts.find((host) => host.hostId === hostId);
+    return current &&
+      current.live === live &&
+      current.threadsById === threadsById &&
+      current.projects === projects
+      ? current
+      : { hostId, live, threadsById, projects };
+  });
+  if (
+    next.length !== remoteHosts.length ||
+    next.some((host, index) => host !== remoteHosts[index])
+  ) {
+    remoteHosts = next;
+  }
+  return remoteHosts;
 }
 
 /** Projects of this computer and every connected host, for lists that mix them. */

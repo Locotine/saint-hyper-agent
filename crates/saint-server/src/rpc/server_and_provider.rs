@@ -4112,6 +4112,14 @@ fn claude_probe_cache() -> &'static tokio::sync::Mutex<ClaudeProbeCache> {
     CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
+async fn cached_claude_probe(key: &str) -> Option<Value> {
+    let cache = claude_probe_cache().lock().await;
+    cache
+        .get(key)
+        .filter(|(at, _)| at.elapsed() < CLAUDE_PROBE_TTL)
+        .map(|(_, value)| value.clone())
+}
+
 /// Runs (or reuses) the Claude `initialize` handshake for one instance/cwd. Probes are
 /// serialized: one temporary Claude process at a time, like the TS discovery queue.
 /// Returns `(initialize response, cached)`.
@@ -4144,20 +4152,29 @@ async fn claude_initialize(
     ])
     .to_string();
 
-    let mut cache = claude_probe_cache().lock().await;
+    // The cache is not held during a probe: what is known already must not wait for the probe of
+    // another folder or account.
+    static PROBES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     if !force {
-        if let Some((at, value)) = cache.get(&key) {
-            if at.elapsed() < CLAUDE_PROBE_TTL {
-                return Ok((value.clone(), true));
-            }
+        if let Some(value) = cached_claude_probe(&key).await {
+            return Ok((value, true));
         }
     }
+    let _probe = PROBES.lock().await;
+    if !force {
+        // The probe this one waited for may have been for the same key.
+        if let Some(value) = cached_claude_probe(&key).await {
+            return Ok((value, true));
+        }
+    }
+
     let cmd = claude_probe_command(state, instance, &bin, cwd);
     let mut value =
         saint_providers::claude_discovery::run_initialize_probe(cmd, CLAUDE_PROBE_TIMEOUT).await?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("__saintArtifactsEnabled".into(), json!(enable_artifacts));
     }
+    let mut cache = claude_probe_cache().lock().await;
     cache.insert(key, (std::time::Instant::now(), value.clone()));
     if cache.len() > 32 {
         cache.retain(|_, (at, _)| at.elapsed() < CLAUDE_PROBE_TTL);

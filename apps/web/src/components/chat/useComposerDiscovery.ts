@@ -10,10 +10,11 @@ import {
   ThreadId,
 } from "@saint/contracts";
 import { useDebouncedValue } from "@tanstack/react-pacer";
-import { useQuery } from "@tanstack/react-query";
+import { hashKey, type QueryKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useHostId } from "~/hosts/hostScope";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { isLocalFolderMentionQuery } from "~/lib/localFolderMentions";
 import { projectSearchEntriesQueryOptions } from "~/lib/projectReactQuery";
 import {
@@ -54,6 +55,19 @@ interface ComposerDiscoveryInput {
   discoverNativeCompaction?: boolean;
 }
 
+/** Fetches ahead once the chat has settled, so that opening it never waits for this. */
+const PREFETCH_DELAY_MS = 250;
+
+function usePrefetchWhenIdle(queryKey: QueryKey, enabled: boolean, prefetch: () => void): void {
+  const run = useStableCallback(prefetch);
+  const key = hashKey(queryKey);
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = setTimeout(run, PREFETCH_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [enabled, key, run]);
+}
+
 export function useComposerDiscovery({
   threadId,
   selectedProvider,
@@ -66,6 +80,7 @@ export function useComposerDiscovery({
   discoverNativeCompaction,
 }: ComposerDiscoveryInput) {
   const hostId = useHostId();
+  const queryClient = useQueryClient();
   const composerTriggerKind = composerTrigger?.kind ?? null;
   const mentionTriggerQuery = composerTrigger?.kind === "mention" ? composerTrigger.query : "";
   const isMentionTrigger = composerTriggerKind === "mention";
@@ -87,46 +102,55 @@ export function useComposerDiscovery({
   const providerComposerCapabilitiesQuery = useQuery(
     providerComposerCapabilitiesQueryOptions(selectedProvider, selectedProviderInstanceId, hostId),
   );
-  const providerCommandsQuery = useQuery(
-    providerCommandsQueryOptions({
-      hostId,
-      provider: selectedProvider,
-      instanceId: selectedProviderInstanceId,
-      cwd: composerSkillCwd,
-      threadId,
-      binaryPath:
-        (selectedProvider === "opencode"
-          ? providerOptionsForDispatch?.opencode?.binaryPath
-          : null) ?? null,
-      serverUrl:
-        (selectedProvider === "opencode"
-          ? providerOptionsForDispatch?.opencode?.serverUrl
-          : null) ?? null,
-      experimentalWebSockets:
-        selectedProvider === "opencode"
-          ? providerOptionsForDispatch?.opencode?.experimentalWebSockets
-          : undefined,
-      enabled:
-        (composerTriggerKind === "slash-command" ||
-          composerTriggerKind === "slash-model" ||
-          discoverNativeCompaction === true) &&
-        supportsNativeSlashCommandDiscovery(providerComposerCapabilitiesQuery.data) &&
-        composerSkillCwd !== null,
-    }),
-  );
+  const commandsOptions = providerCommandsQueryOptions({
+    hostId,
+    provider: selectedProvider,
+    instanceId: selectedProviderInstanceId,
+    cwd: composerSkillCwd,
+    threadId,
+    binaryPath:
+      (selectedProvider === "opencode" ? providerOptionsForDispatch?.opencode?.binaryPath : null) ??
+      null,
+    serverUrl:
+      (selectedProvider === "opencode" ? providerOptionsForDispatch?.opencode?.serverUrl : null) ??
+      null,
+    experimentalWebSockets:
+      selectedProvider === "opencode"
+        ? providerOptionsForDispatch?.opencode?.experimentalWebSockets
+        : undefined,
+    enabled:
+      (composerTriggerKind === "slash-command" ||
+        composerTriggerKind === "slash-model" ||
+        discoverNativeCompaction === true) &&
+      supportsNativeSlashCommandDiscovery(providerComposerCapabilitiesQuery.data) &&
+      composerSkillCwd !== null,
+  });
+  const providerCommandsQuery = useQuery(commandsOptions);
   const canDiscoverProviderSkills = supportsSkillDiscovery(providerComposerCapabilitiesQuery.data);
-  const providerSkillsQuery = useQuery(
-    providerSkillsQueryOptions({
-      hostId,
-      provider: selectedProvider,
-      instanceId: selectedProviderInstanceId,
-      cwd: composerSkillCwd,
-      threadId,
-      enabled:
-        (isSkillTrigger || composerTriggerKind === "slash-command") &&
-        canDiscoverProviderSkills &&
-        composerSkillCwd !== null,
-    }),
+  const skillsOptions = providerSkillsQueryOptions({
+    hostId,
+    provider: selectedProvider,
+    instanceId: selectedProviderInstanceId,
+    cwd: composerSkillCwd,
+    threadId,
+    enabled:
+      (isSkillTrigger || composerTriggerKind === "slash-command") &&
+      canDiscoverProviderSkills &&
+      composerSkillCwd !== null,
+  });
+  const providerSkillsQuery = useQuery(skillsOptions);
+  // The first "/" of a chat opens the whole menu at once, instead of the built-in commands first
+  // and everything else when the provider (or a connected host) has answered.
+  usePrefetchWhenIdle(
+    commandsOptions.queryKey,
+    composerSkillCwd !== null &&
+      supportsNativeSlashCommandDiscovery(providerComposerCapabilitiesQuery.data),
+    () => void queryClient.prefetchQuery(commandsOptions),
+  );
+  usePrefetchWhenIdle(
+    skillsOptions.queryKey,
+    composerSkillCwd !== null && canDiscoverProviderSkills,
+    () => void queryClient.prefetchQuery(skillsOptions),
   );
   const providerPluginsQuery = useQuery(
     providerPluginsQueryOptions({

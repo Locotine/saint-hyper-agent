@@ -85,6 +85,9 @@ const harness = vi.hoisted(() => ({
   stopDevServer: vi.fn(),
   listDevServers: vi.fn(),
   openExternal: vi.fn(),
+  apiHosts: [] as string[],
+  canForward: true,
+  forwardPort: vi.fn(),
   dispatchCommand: vi.fn(),
   toast: vi.fn(),
   localServers: [] as unknown[],
@@ -116,7 +119,7 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: harness.invalidateQueries }),
 }));
 
-vi.mock("../projectRunStore", () => {
+vi.mock("../projectRunStore", async (importOriginal) => {
   const useProjectRunStore = (selector: (state: unknown) => unknown) =>
     selector({
       runsByProjectId: harness.runsByProjectId,
@@ -124,25 +127,35 @@ vi.mock("../projectRunStore", () => {
       removeRun: harness.removeRun,
     });
   useProjectRunStore.getState = () => ({ replaceAll: harness.replaceAll });
-  return { useProjectRunStore };
+  return { ...(await importOriginal<typeof import("../projectRunStore")>()), useProjectRunStore };
 });
 
 vi.mock("../nativeApi", () => ({
-  readLocalNativeApi: () => ({
-    projects: {
-      runDevServer: harness.runDevServer,
-      stopDevServer: harness.stopDevServer,
-      listDevServers: harness.listDevServers,
-    },
-    shell: { openExternal: harness.openExternal },
-    orchestration: { dispatchCommand: harness.dispatchCommand },
-  }),
+  readLocalNativeApi: () => ({ shell: { openExternal: harness.openExternal } }),
+}));
+vi.mock("../hosts/hostApi", () => ({
+  apiFor: (hostId: string) => {
+    harness.apiHosts.push(hostId);
+    return {
+      projects: {
+        runDevServer: harness.runDevServer,
+        stopDevServer: harness.stopDevServer,
+        listDevServers: harness.listDevServers,
+      },
+      orchestration: { dispatchCommand: harness.dispatchCommand },
+    };
+  },
+}));
+vi.mock("../lib/devLoopbackHosts", () => ({
+  remoteSshBridge: () => (harness.canForward ? { forwardPort: harness.forwardPort } : undefined),
 }));
 
 vi.mock("../components/ui/toast", () => ({ toastManager: { add: harness.toast } }));
 vi.mock("../lib/chatProjects", () => ({ isHomeChatContainerProject: () => false }));
 vi.mock("../lib/projectReactQuery", () => ({
   projectDiscoverScriptsQueryOptions: (input: unknown) => input,
+  withHostKey: (key: readonly unknown[], hostId: string) =>
+    hostId === "local" ? key : [...key, hostId],
 }));
 vi.mock("../lib/serverReactQuery", () => ({
   serverQueryKeys: { localServers: () => ["server", "local"] },
@@ -153,6 +166,7 @@ vi.mock("../projectScripts", async (importOriginal) => ({
   projectScriptRuntimeEnv: () => ({ SAINT_PROJECT_ROOT: "/repo" }),
 }));
 
+import { scopeLocalProject, scopeProject, type HostId } from "@saint/shared/hostId";
 import type { Project } from "../types";
 import { useSidebarProjectRunController } from "./useSidebarProjectRunController";
 
@@ -203,6 +217,8 @@ beforeEach(() => {
   reactHarness.reset();
   harness.runsByProjectId = {};
   harness.localServers = [];
+  harness.apiHosts = [];
+  harness.canForward = true;
   harness.scriptsByCwd.clear();
   harness.scriptQueries.mockReset();
   harness.placeholder = false;
@@ -215,6 +231,7 @@ beforeEach(() => {
     harness.stopDevServer,
     harness.listDevServers,
     harness.openExternal,
+    harness.forwardPort,
     harness.dispatchCommand,
     harness.toast,
   ]) {
@@ -248,6 +265,7 @@ describe("useSidebarProjectRunController", () => {
         cwd: "/repo",
         status: "starting",
       }),
+      "local",
     );
     expect(harness.runDevServer).toHaveBeenCalledWith({
       projectId: PROJECT_ID,
@@ -267,7 +285,7 @@ describe("useSidebarProjectRunController", () => {
     confirmRun("bun dev");
     await vi.waitFor(() => expect(harness.removeRun).toHaveBeenCalled());
 
-    expect(harness.removeRun).toHaveBeenCalledWith(PROJECT_ID);
+    expect(harness.removeRun).toHaveBeenCalledWith(PROJECT_ID, "local");
     expect(harness.toast).toHaveBeenCalledWith(
       expect.objectContaining({
         type: "error",
@@ -284,8 +302,8 @@ describe("useSidebarProjectRunController", () => {
 
     await render().handleStopProjectRun(PROJECT_ID);
 
-    expect(harness.removeRun).toHaveBeenCalledWith(PROJECT_ID);
-    expect(harness.replaceAll).toHaveBeenCalledWith(authoritative);
+    expect(harness.removeRun).toHaveBeenCalledWith(PROJECT_ID, "local");
+    expect(harness.replaceAll).toHaveBeenCalledWith(authoritative, "local");
     expect(harness.invalidateQueries).toHaveBeenCalledWith({
       queryKey: ["server", "local"],
     });
@@ -322,7 +340,7 @@ describe("useSidebarProjectRunController", () => {
     const nestedId = ProjectId.makeUnsafe("project-tracked-nested");
     const nested = { ...PROJECT, id: nestedId, cwd: "/repo/apps/web", name: "Web" };
     harness.runsByProjectId = {
-      [PROJECT_ID]: {
+      [scopeLocalProject(PROJECT_ID)]: {
         projectId: PROJECT_ID,
         command: "bun dev",
         cwd: "/repo",
@@ -487,5 +505,77 @@ describe("useSidebarProjectRunController", () => {
     );
     view().openProjectRunDialog(project.id);
     expect(view().projectRunDialogCommandDraft).toBe("bun nested");
+  });
+
+  describe("for a remote host's project", () => {
+    const HOST = "ssh:0a1b2c3d" as HostId;
+    const run = {
+      projectId: PROJECT_ID,
+      command: "bun dev",
+      cwd: "/repo",
+      pid: 700,
+      startedAt: "2026-07-20T00:00:00.000Z",
+      status: "running",
+    };
+    const renderRemote = () => {
+      reactHarness.beginRender();
+      return useSidebarProjectRunController({
+        projects: [PROJECT],
+        projectById,
+        homeDir: null,
+        chatWorkspaceRoot: null,
+        remote: { hostId: HOST, alias: "build-box" },
+      });
+    };
+
+    it("starts and stops on the host and refreshes only the host's servers", async () => {
+      renderRemote().openProjectRunDialog(PROJECT_ID);
+      renderRemote().handleConfirmProjectRun();
+      await vi.waitFor(() => expect(harness.invalidateQueries).toHaveBeenCalled());
+      await renderRemote().handleStopProjectRun(PROJECT_ID);
+
+      expect(harness.stopDevServer).toHaveBeenCalledWith({ projectId: PROJECT_ID });
+      expect(new Set(harness.apiHosts)).toEqual(new Set([HOST]));
+      expect(harness.upsertRun).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: "running" }),
+        HOST,
+      );
+      expect(harness.removeRun).toHaveBeenCalledWith(PROJECT_ID, HOST);
+      expect(harness.invalidateQueries).toHaveBeenLastCalledWith({
+        queryKey: ["server", "local", HOST],
+      });
+    });
+
+    it("does not mistake this computer's run of the same project id for the host's", () => {
+      harness.runsByProjectId = { [scopeLocalProject(PROJECT_ID)]: run };
+      expect(renderRemote().projectRunsByProjectId).toEqual({});
+      harness.runsByProjectId = { [scopeProject(HOST, PROJECT_ID)]: run };
+      reactHarness.reset();
+      expect(renderRemote().projectRunsByProjectId).toEqual({ [PROJECT_ID]: run });
+    });
+
+    it("opens the server through the SSH port forward, never the bare remote address", async () => {
+      harness.localServers = [
+        {
+          id: "remote-web",
+          pid: 900,
+          ppid: 1,
+          cwd: "/repo",
+          ports: [4173],
+          addresses: [{ host: "127.0.0.1", port: 4173, url: "http://localhost:4173" }],
+        },
+      ];
+      harness.forwardPort.mockResolvedValue("http://127.0.0.1:49812");
+      await renderRemote().handleOpenProjectRunServer(PROJECT_ID);
+      expect(harness.forwardPort).toHaveBeenCalledWith({ host: "build-box", remotePort: 4173 });
+      expect(harness.openExternal).toHaveBeenCalledExactlyOnceWith("http://127.0.0.1:49812/");
+
+      harness.canForward = false;
+      await renderRemote().handleOpenProjectRunServer(PROJECT_ID);
+      expect(harness.openExternal).toHaveBeenCalledTimes(1);
+      expect(harness.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "error", title: "Unable to open localhost:4173" }),
+      );
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { LOCAL_HOST_ID, scopeLocalThread } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, scopeLocalThread, scopeThread, type HostId } from "@saint/shared/hostId";
 // FILE: recentViewActivation.logic.test.ts
 // Purpose: Verifies split-pane restoration for Ctrl+Tab recent thread activation.
 // Layer: UI state logic test
@@ -89,5 +89,27 @@ describe("recent view activation", () => {
         },
       }),
     ).toBeNull();
+  });
+
+  it("restores a host's split only for that host's chat", () => {
+    const host = "ssh:0a1b2c3d" as HostId;
+    const id = threadId("thread-same-id");
+    const splitViewsById = {
+      "split-1": {
+        ...makeSplitView({ id: "split-1", focusedPane: "empty", threadId: id }),
+        hostId: host,
+      },
+    };
+    const resolve = (scoped: ReturnType<typeof scopeThread>) =>
+      resolveRecentThreadSplitActivation({
+        view: { kind: "thread", threadId: scoped, splitViewId: "split-1" },
+        splitViewsById,
+      });
+
+    expect(resolve(scopeThread(host, id))).toEqual({
+      splitViewId: "split-1",
+      paneId: "split-1-thread",
+    });
+    expect(resolve(scopeLocalThread(id))).toBeNull();
   });
 });

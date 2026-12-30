@@ -789,6 +789,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "runtime": "rust",
         "frontDoor": "rust",
         "version": env!("CARGO_PKG_VERSION"),
+        // A desktop that updated leaves a host's older server running while this is true.
+        "busy": idle_exit::running_work(&state).await.is_some(),
         "startupReady": true,
         "pushBusReady": true,
         "keybindingsReady": true,

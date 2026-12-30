@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+**Chats on connected hosts work like the ones on this computer, and opening chats, tabs and the `/` menu is much faster.**
+
+### Added
+
+- Chats and projects on connected hosts got what was missing there: automations, start, stop and open for dev servers, Ctrl+Tab, imported history, signing in to a provider again, setting up Computer, checking out a pull request in a new chat, and the shortcuts for a new chat, terminal, Claude or Codex, which start on the host you are looking at.
+
+### Changed
+
+- A chat that you point at in the sidebar or the tab strip loads before you click, on this computer and on hosts.
+- Going back to a chat on a host downloads only what is new. Before, every switch downloaded the whole history again over SSH.
+- Opening a long chat sends about a third of the data: the oldest steps stay on the server, and output that repeats is sent once.
+- The `/` menu opens with every command and skill at once, draws only the rows near the ones you see, and no longer works through every description again for each key. The moving background of an empty chat stands still while you type.
+- Hosts follow more of your settings: worktree by default, writing style and instructions for source control, sidechat expiry, disabled skills and the Claude options.
+
+### Fixed
+
+- "Loading changes…" that never ended and "Saint is busy right now" on connected hosts: slow Git and long requests held all the places in one queue. Each host has its own queue now, and long requests have their own places.
+- Tools on a host: browser tools are no longer offered where there is no desktop app to run them, and Saint's own tools work when the host uses a proxy.
+- Files, diffs and the Output list of a host chat refresh when its agent changes them, temporary host chats are deleted, and terminal activity of a host is recorded.
+- Updating Saint on a host waits until the work that runs there is done. This works from the version after this one.
+
+### Not verified
+
+- Tested on Linux with two servers on one computer in the place of hosts, not over a real SSH connection, nor in the installed app, on macOS or on Windows.
+
 ## 2.1.3 — 2026-12-30
 
 **No more lost files when a chat moves or its worktree goes, and every tool that Saint gives to agents was tried and repaired where it failed. Pictures can go into the terminal, on this computer and on connected hosts.**

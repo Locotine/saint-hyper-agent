@@ -16,6 +16,7 @@ import {
   type HostBehaviorSettings,
 } from "../hosts/hostBehaviorSettings";
 import { hostConnections } from "../hosts/hostConnectionRegistry";
+import { createHostProjectRunsSync } from "../hosts/hostProjectRuns";
 import { createHostShellPump } from "../hosts/hostShellPump";
 import { forgetHostClientState } from "../hosts/forgetHostClientState";
 import { createHostStoreSync } from "../hosts/hostStoreSync";
@@ -27,6 +28,8 @@ import {
 } from "../hosts/hostReconnect";
 import { hostStores } from "../hosts/hostStores";
 import { remoteSshBridge } from "../lib/devLoopbackHosts";
+import { recordTerminalActivity } from "../lib/recordTerminalActivity";
+import { withHostKey } from "../lib/projectReactQuery";
 import {
   isLanRelayRemoteSshAvailable,
   subscribeLanRelayRemoteSshAvailability,
@@ -36,6 +39,7 @@ import {
   markRemoteHostProviderStatusesStale,
   reconcileRemoteHostProviderStatuses,
   refreshRemoteHostProviderStatuses,
+  serverQueryKeys,
   serverSettingsQueryOptions,
 } from "../lib/serverReactQuery";
 
@@ -114,20 +118,27 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
   useEffect(() => {
     const bridge = remoteSshBridge();
     if (!bridge) return;
-    const providerStatusUnsubs = new Map<HostId, () => void>();
+    const hostEventUnsubs = new Map<HostId, () => void>();
     const refreshGenerations = new Map<HostId, number>();
     const bumpRefreshGeneration = (hostId: HostId): number => {
       const next = (refreshGenerations.get(hostId) ?? 0) + 1;
       refreshGenerations.set(hostId, next);
       return next;
     };
-    const detachProviderStatusSub = (hostId: HostId) => {
-      const unsub = providerStatusUnsubs.get(hostId);
+    const detachHostEvents = (hostId: HostId) => {
+      const unsub = hostEventUnsubs.get(hostId);
       if (unsub) {
-        providerStatusUnsubs.delete(hostId);
+        hostEventUnsubs.delete(hostId);
         unsub();
       }
     };
+    const projectRuns = createHostProjectRunsSync({
+      api: apiFor,
+      onChange: (hostId) =>
+        void queryClient.invalidateQueries({
+          queryKey: withHostKey(serverQueryKeys.localServers(), hostId),
+        }),
+    });
     const sync = createHostStoreSync({
       wsUrl: bridge.wsUrl,
       acquire: hostConnections.acquire,
@@ -137,12 +148,13 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
         hostStores.setStatus(hostId, status, message);
         if (status === "live") {
           tellHost(hostId, behaviorRef.current);
+          projectRuns.start(hostId);
           // Subscribe to remote provider health updates and kick off a live
           // provider refresh immediately once the socket is live: remote SSH
           // servers start with an empty status cache, so without an explicit
           // refresh their enabled providers (codex/claudeAgent) stay unprobed.
           const generation = bumpRefreshGeneration(hostId);
-          detachProviderStatusSub(hostId);
+          detachHostEvents(hostId);
           const transport = hostConnections.peek(hostId);
           if (transport) {
             const latest = transport.getLatestPush(WS_CHANNELS.serverProviderStatusesUpdated)?.data;
@@ -151,30 +163,39 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
                 () => undefined,
               );
             }
-            providerStatusUnsubs.set(
-              hostId,
-              transport.subscribe(WS_CHANNELS.serverProviderStatusesUpdated, (message) => {
+            const stopTerminals = apiFor(hostId)?.terminal.onEvent((event) =>
+              recordTerminalActivity(hostId, event),
+            );
+            const stopProviders = transport.subscribe(
+              WS_CHANNELS.serverProviderStatusesUpdated,
+              (message) => {
                 if (refreshGenerations.get(hostId) !== generation) return;
                 void reconcileRemoteHostProviderStatuses(
                   queryClient,
                   hostId,
                   message.data.providers,
                 ).catch(() => undefined);
-              }),
+              },
             );
+            hostEventUnsubs.set(hostId, () => {
+              stopProviders();
+              stopTerminals?.();
+            });
           }
           void refreshRemoteHostProviderStatuses(queryClient, hostId, {
             isCurrent: () => refreshGenerations.get(hostId) === generation,
           }).catch(() => undefined);
         } else {
+          projectRuns.stop(hostId);
           bumpRefreshGeneration(hostId);
-          detachProviderStatusSub(hostId);
+          detachHostEvents(hostId);
           markRemoteHostProviderStatusesStale(queryClient, hostId);
         }
       },
       removeStore: (hostId) => {
+        projectRuns.stop(hostId);
         bumpRefreshGeneration(hostId);
-        detachProviderStatusSub(hostId);
+        detachHostEvents(hostId);
         clearRemoteHostProviderStatusState(queryClient, hostId);
         hostStores.remove(hostId);
         forgetHostClientState(hostId);
@@ -189,8 +210,9 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
       for (const hostId of refreshGenerations.keys()) {
         bumpRefreshGeneration(hostId);
       }
-      for (const unsub of providerStatusUnsubs.values()) unsub();
-      providerStatusUnsubs.clear();
+      for (const unsub of hostEventUnsubs.values()) unsub();
+      hostEventUnsubs.clear();
+      projectRuns.dispose();
       sync.dispose();
       syncRef.current = null;
     };

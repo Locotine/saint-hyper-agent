@@ -12,6 +12,7 @@ import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { dockTerminalThreadId } from "~/lib/dockTerminalScope";
 import { decodeProjectScriptKeybindingRule } from "~/lib/projectScriptKeybindings";
 import { serverQueryKeys } from "~/lib/serverReactQuery";
+import { ensureLocalNativeApi } from "~/nativeApi";
 import { newCommandId, randomUUID } from "~/lib/utils";
 import { scopeProjectKeyedRecord } from "~/persistedRecord";
 import {
@@ -229,7 +230,8 @@ export function useChatProjectScripts({
       });
 
       if (isElectron && keybindingRule) {
-        await api.server.upsertKeybinding({ rule: keybindingRule });
+        // The script runs on its host; the shortcut is pressed on this computer.
+        await ensureLocalNativeApi().server.upsertKeybinding({ rule: keybindingRule });
         await queryClient.invalidateQueries({ queryKey: serverQueryKeys.all });
       }
     },

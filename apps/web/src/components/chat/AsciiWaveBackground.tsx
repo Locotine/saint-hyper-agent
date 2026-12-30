@@ -39,6 +39,8 @@ const FIELD_STEP = 2;
 // then for an idle slot, fill the glyph layer a slice per frame, and fade in.
 const START_DELAY_MS = 400;
 const IDLE_TIMEOUT_MS = 1500;
+// Nor with typing: the field holds still until the keys have been quiet this long.
+const TYPING_HOLD_MS = 600;
 const GLYPH_FILL_PER_FRAME = 1500;
 const REVEAL_MS = 1200;
 // Clicks on controls and text keep their own meaning and do not ripple.
@@ -267,6 +269,10 @@ export function AsciiWaveBackground() {
     let frameId = 0;
     let lastFrameMs = 0;
     const startMs = performance.now();
+    // The field's own time. It stands still while typing holds the field, so it goes on from
+    // where it was instead of jumping ahead.
+    let fieldClockMs = startMs;
+    let lastKeyMs = -Infinity;
     let revealStartMs: number | null = null;
     const seed = Math.random() * 1000;
     const firstPattern = Math.floor(Math.random() * FIELD_PATTERNS.length);
@@ -370,7 +376,7 @@ export function AsciiWaveBackground() {
       const inkBytes = field.inkMask.image.data;
       const accentBytes = field.accentMask.image.data;
       // The seed shifts time so each mount starts somewhere new in the noise.
-      const fieldMs = reduceMotion ? startMs : nowMs;
+      const fieldMs = reduceMotion ? startMs : fieldClockMs;
       const t = fieldMs / 1000 + seed;
       const elapsed = fieldMs - startMs;
       const cycle = Math.floor(elapsed / PATTERN_DURATION_MS);
@@ -520,7 +526,13 @@ export function AsciiWaveBackground() {
       }
       const interval =
         ripplesRef.current.length > 0 ? RIPPLE_FRAME_INTERVAL_MS : IDLE_FRAME_INTERVAL_MS;
+      if (ripplesRef.current.length === 0 && nowMs - lastKeyMs < TYPING_HOLD_MS) {
+        lastFrameMs = nowMs;
+        scheduleNext(lastKeyMs + TYPING_HOLD_MS - nowMs);
+        return;
+      }
       if (nowMs - lastFrameMs >= interval) {
+        if (lastFrameMs > 0) fieldClockMs += nowMs - lastFrameMs;
         lastFrameMs = nowMs;
         draw(nowMs);
       }
@@ -573,6 +585,10 @@ export function AsciiWaveBackground() {
       if (ripples.length > MAX_RIPPLES) ripples.shift();
       wake();
     };
+    const onKeyDown = () => {
+      lastKeyMs = performance.now();
+    };
+    window.addEventListener("keydown", onKeyDown, { passive: true, capture: true });
     host.addEventListener("pointerdown", onPointerDown, { passive: true });
     host.addEventListener("pointerup", onPointerUp, { passive: true });
 
@@ -600,6 +616,7 @@ export function AsciiWaveBackground() {
     document.addEventListener("visibilitychange", wake);
 
     return () => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
       host.removeEventListener("pointerdown", onPointerDown);
       host.removeEventListener("pointerup", onPointerUp);
       clearTimeout(startTimer);

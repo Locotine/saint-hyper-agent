@@ -1,5 +1,6 @@
 import { scopeLocalThread, scopeLocalProject, localProjectId } from "@saint/shared/hostId";
 import type { ResolvedKeybindingsConfig } from "@saint/contracts";
+import { getDefaultModel } from "@saint/shared/model";
 import { CHAT_SURFACE_HEADER_HEIGHT_PX } from "@saint/shared/desktopChrome";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, createFileRoute, useLocation, useNavigate } from "@tanstack/react-router";
@@ -26,10 +27,14 @@ import { useIsMobile } from "../hooks/useMediaQuery";
 import { useHandleNewGroupChat } from "../hooks/useHandleNewGroupChat";
 import { useTemporaryThreadLifecycle } from "../hooks/useTemporaryThreadLifecycle";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useHostThreadActions } from "../hooks/useHostThreadActions";
+import { useRemoteHostAlias } from "../hooks/useRemoteSshState";
 import { useRecentViewSwitcher } from "../hooks/useRecentViewSwitcher";
+import { useViewedHostId } from "../hosts/viewedHost";
 import { useLatestProjectStore } from "../latestProjectStore";
 import {
   resolveCurrentProjectTargetId,
+  resolveHostNewThreadTarget,
   resolveLatestProjectTargetId,
   resolveLatestProjectTargetIdWithFallback,
   resolveNewThreadTarget,
@@ -59,6 +64,7 @@ import { useWorkspacePathsStore } from "../workspacePathsStore";
 import { useProviderStatusesForLocalConfig } from "~/hooks/useProviderStatusesForLocalConfig";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
 import { resolveProviderSendAvailabilityWithRefresh } from "~/lib/providerAvailability";
+import { buildModelSelection } from "~/providerModelOptions";
 import { toastManager } from "~/components/ui/toast";
 import {
   Sidebar,
@@ -252,6 +258,11 @@ function ChatRouteGlobalShortcuts() {
   const providerStatuses = useProviderStatusesForLocalConfig();
   const refreshProviderStatuses = useRefreshProviderStatusesNow();
   const { settings } = useAppSettings();
+  const viewedHostId = useViewedHostId();
+  const viewedHostAlias = useRemoteHostAlias(viewedHostId) ?? "the host";
+  const { startThread: startHostThread } = useHostThreadActions();
+  const hostProviderStatuses = useProviderStatusesForLocalConfig(viewedHostId);
+  const refreshHostProviderStatuses = useRefreshProviderStatusesNow(viewedHostId);
   const activeThreadTerminalState = activeContextThreadId
     ? selectThreadTerminalState(terminalStateByThreadId, scopeLocalThread(activeContextThreadId))
     : null;
@@ -434,7 +445,17 @@ function ChatRouteGlobalShortcuts() {
         return;
       }
 
+      // With a connected host's chat open, a new thread starts there, as its header button does.
+      const hostTarget = resolveHostNewThreadTarget(activeContextThreadId);
       if (command === "chat.newTerminal") {
+        if (hostTarget) {
+          event.preventDefault();
+          event.stopPropagation();
+          void startHostThread(hostTarget.hostId, viewedHostAlias, hostTarget.projectId, {
+            entryPoint: "terminal",
+          });
+          return;
+        }
         const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
         if (!target) return;
         event.preventDefault();
@@ -451,16 +472,22 @@ function ChatRouteGlobalShortcuts() {
       if (command === "chat.newClaude" || command === "chat.newCodex") {
         const provider = command === "chat.newClaude" ? "claudeAgent" : "codex";
         const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
-        if (!target) return;
+        if (!target && !hostTarget) return;
         event.preventDefault();
         event.stopPropagation();
         void (async () => {
-          const providerInstanceId = resolveSelectableProviderInstanceId(settings, provider);
+          // Accounts are set up per computer, so a host uses its own default one.
+          const providerInstanceId = hostTarget
+            ? provider
+            : resolveSelectableProviderInstanceId(settings, provider);
           const providerAvailability = await resolveProviderSendAvailabilityWithRefresh({
             provider,
             instanceId: providerInstanceId,
-            statuses: providerStatuses,
-            refreshStatuses: () => refreshProviderStatuses({ silent: true }),
+            statuses: hostTarget ? hostProviderStatuses : providerStatuses,
+            refreshStatuses: () =>
+              (hostTarget ? refreshHostProviderStatuses : refreshProviderStatuses)({
+                silent: true,
+              }),
           });
           if (!providerAvailability.usable) {
             toastManager.add({
@@ -469,12 +496,24 @@ function ChatRouteGlobalShortcuts() {
             });
             return;
           }
-          await handleNewThread(target.projectId, { provider });
+          if (hostTarget) {
+            await startHostThread(hostTarget.hostId, viewedHostAlias, hostTarget.projectId, {
+              modelSelection: buildModelSelection(provider, getDefaultModel(provider)),
+            });
+            return;
+          }
+          if (target) await handleNewThread(target.projectId, { provider });
         })();
         return;
       }
 
       if (command !== "chat.new") return;
+      if (hostTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        void startHostThread(hostTarget.hostId, viewedHostAlias, hostTarget.projectId);
+        return;
+      }
       // Fall back to the most recent project when none is focused and let the
       // shared bootstrap apply that project's preferred environment.
       const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
@@ -489,6 +528,7 @@ function ChatRouteGlobalShortcuts() {
       window.removeEventListener("keydown", onWindowKeyDown, { capture: true });
     };
   }, [
+    activeContextThreadId,
     activeDraftThread,
     activeThread,
     cancelRecentSwitcher,
@@ -497,18 +537,22 @@ function ChatRouteGlobalShortcuts() {
     currentProjectId,
     handleNewChatForActiveSurface,
     handleNewThread,
+    hostProviderStatuses,
     keybindings,
     latestUsableProjectId,
     openOrAdvanceRecentSwitcher,
     platform,
     providerStatuses,
+    refreshHostProviderStatuses,
     refreshProviderStatuses,
     recentSwitcherState,
     selectedThreadIdsSize,
     settings,
+    startHostThread,
     terminalOpen,
     terminalWorkspaceOpen,
     toggleSidebar,
+    viewedHostAlias,
   ]);
 
   useEffect(() => {

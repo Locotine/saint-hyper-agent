@@ -1,6 +1,12 @@
 import "../../index.css";
 
-import type { ServerProviderStatus, TerminalEvent, TerminalOpenInput } from "@saint/contracts";
+import {
+  TurnId,
+  type ServerProviderStatus,
+  type TerminalEvent,
+  type TerminalOpenInput,
+} from "@saint/contracts";
+import { sshHostId } from "@saint/shared/hostId";
 import { page } from "vitest/browser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
@@ -8,6 +14,12 @@ import { render } from "vitest-browser-react";
 const harness = vi.hoisted(() => ({
   refresh: vi.fn(),
   listeners: new Set<(event: TerminalEvent) => void>(),
+  remote: undefined as unknown,
+  refreshedHosts: [] as string[],
+  config: {
+    providers: [] as unknown[],
+    cwd: "/tmp",
+  },
   api: {
     terminal: {
       open: vi.fn(),
@@ -22,11 +34,19 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-query", async (importOriginal) => {
-  const queryClient = { invalidateQueries: vi.fn(async () => {}) };
+  const queryClient = {
+    invalidateQueries: vi.fn(async () => {}),
+    getQueryData: () => harness.config,
+  };
   return {
     ...(await importOriginal<typeof import("@tanstack/react-query")>()),
     useQueryClient: () => queryClient,
-    useQuery: () => ({ data: { providers: [], cwd: "/tmp" }, isPending: false }),
+    useQuery: ({ queryKey }: { queryKey: readonly unknown[] }) => ({
+      data: queryKey.some((part) => String(part).startsWith("ssh:"))
+        ? harness.config
+        : { providers: [], cwd: "/tmp" },
+      isPending: false,
+    }),
   };
 });
 vi.mock("~/appSettings", async (importOriginal) => {
@@ -38,13 +58,23 @@ vi.mock("~/appSettings", async (importOriginal) => {
   };
 });
 vi.mock("~/hooks/useProviderStatusRefresh", () => ({
-  useRefreshProviderStatusesNow: () => harness.refresh,
+  useRefreshProviderStatusesNow: (hostId = "local") => {
+    harness.refreshedHosts.push(hostId);
+    return harness.refresh;
+  },
 }));
 vi.mock("~/nativeApi", () => ({
   readLocalNativeApi: () => harness.api,
   ensureLocalNativeApi: () => harness.api,
 }));
 
+vi.mock("~/hosts/hostApi", () => ({
+  apiFor: (hostId: string) => (hostId === "local" ? harness.api : harness.remote),
+}));
+
+import { HostScope } from "~/hosts/hostScope";
+import { hostStores } from "~/hosts/hostStores";
+import { MessagesTimeline } from "./MessagesTimeline";
 import { ClaudeLoginExpiredDivider } from "./ClaudeLoginExpiredDivider";
 
 // The stored token is dead, yet the account still reads as signed in.
@@ -146,4 +176,102 @@ it("offers no command on an older failure the task already moved past", async ()
   await render(<ClaudeLoginExpiredDivider threadId={null} />);
   await expect.element(page.getByText("Claude login expired")).toBeVisible();
   expect(page.getByRole("button").elements()).toHaveLength(0);
+});
+
+it("signs in on the chat's host with that host's account, folder and terminal", async () => {
+  const hostId = sshHostId("a1b2c3d4");
+  const listeners = new Set<(event: TerminalEvent) => void>();
+  const terminal = {
+    ...harness.api.terminal,
+    open: vi.fn(async (input: TerminalOpenInput) => ({
+      ...input,
+      status: "running",
+      history: "",
+      pid: 1,
+      exitCode: null,
+      exitSignal: null,
+      updatedAt: "2026-12-22T12:00:00Z",
+    })),
+    close: vi.fn(async () => {}),
+    onEvent: (listener: (event: TerminalEvent) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  harness.remote = { ...harness.api, terminal };
+  harness.config = {
+    providers: [{ ...claudeStatus, displayName: "Server Claude" }],
+    cwd: "/srv/app",
+  };
+  harness.refresh.mockResolvedValue(harness.config.providers);
+  harness.refreshedHosts.length = 0;
+  hostStores.setStatus(hostId, "live");
+  harness.api.terminal.close.mockClear();
+  const onContinue = vi.fn(async () => true);
+  const turnId = TurnId.makeUnsafe("turn-1");
+
+  await render(
+    <HostScope hostId={hostId}>
+      <MessagesTimeline
+        hasMessages
+        isWorking={false}
+        activeTurnInProgress={false}
+        activeTurnStartedAt={null}
+        timelineEntries={[
+          {
+            id: "failure",
+            kind: "work",
+            createdAt: "2026-12-22T12:00:00.000Z",
+            entry: {
+              id: "failure",
+              turnId,
+              createdAt: "2026-12-22T12:00:00.000Z",
+              label: "Turn failed",
+              tone: "error",
+              turnFailure: { cause: "auth", message: "Login expired", loginExpired: true },
+            },
+          },
+        ]}
+        recoverableTurnId={turnId}
+        onContinueFailedTurn={onContinue}
+        turnDiffSummaryByAssistantMessageId={new Map()}
+        nowIso="2026-12-22T12:00:01.000Z"
+        expandedWorkGroups={{}}
+        onToggleWorkGroup={() => {}}
+        onOpenTurnDiff={() => {}}
+        revertTurnCountByUserMessageId={new Map()}
+        onRevertUserMessage={() => {}}
+        isRevertingCheckpoint={false}
+        onImageExpand={() => {}}
+        markdownCwd={undefined}
+        resolvedTheme="dark"
+        timestampFormat="locale"
+        workspaceRoot={undefined}
+      />
+    </HostScope>,
+  );
+  await page.getByRole("button", { name: "Run claude auth login", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByText("Sign in to Server Claude")).toBeVisible();
+  await expect.poll(() => terminal.open.mock.calls.length).toBeGreaterThan(0);
+  const input = terminal.open.mock.calls[0]![0];
+  expect(input).toMatchObject({ cwd: "/srv/app", providerAuthInstanceId: "claudeAgent" });
+
+  for (const listener of listeners) {
+    listener({
+      type: "exited",
+      threadId: input.threadId,
+      terminalId: "sign-in",
+      exitCode: 0,
+      exitSignal: null,
+      createdAt: "2026-12-22T12:00:10Z",
+    });
+  }
+  await expect.element(dialog.getByText(/^Signed in locally/u)).toBeVisible();
+  expect(new Set(harness.refreshedHosts)).toEqual(new Set([hostId]));
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect.poll(() => onContinue.mock.calls.length).toBe(1);
+  expect(terminal.close).toHaveBeenCalled();
+  expect(harness.api.terminal.open).not.toHaveBeenCalled();
+  expect(harness.api.terminal.close).not.toHaveBeenCalled();
 });

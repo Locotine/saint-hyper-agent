@@ -14,7 +14,7 @@ import type {
   ThreadId,
 } from "@saint/contracts";
 import { GENERIC_CHAT_THREAD_TITLE } from "@saint/shared/chatThreads";
-import type { HostId } from "@saint/shared/hostId";
+import { scopeProject, type HostId } from "@saint/shared/hostId";
 import { getDefaultModel } from "@saint/shared/model";
 
 import { readStoredAppSettings } from "../appSettings";
@@ -27,6 +27,7 @@ import {
 import { awaitInFlightRemoteHostProviderRefresh } from "../lib/serverReactQuery";
 import { buildModelSelection } from "../providerModelOptions";
 
+import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { deleteProjectFromClient } from "../lib/projectDelete";
 import { createOrRecoverProjectFromPath } from "../lib/projectCreation";
 import { pickRemoteFolder } from "../remoteFolderPickerStore";
@@ -64,13 +65,23 @@ async function resolveHostProvider(hostId: HostId, api: NativeApi) {
   return { provider, settings };
 }
 
-/** Model of a new chat on a host: Settings' pinned model, else the last one used there. */
+/**
+ * Model of a new chat on a host: Settings' pinned model, else the last one used there.
+ * `provenProvider` finished a turn on the host. When it is also the one Settings picks, the new
+ * chat opens without asking the host first, which can take seconds just after connecting.
+ */
 export async function resolveHostModelSelection(
   hostId: HostId,
   api: NativeApi,
   candidates: ReadonlyArray<ModelSelection | null | undefined>,
+  provenProvider?: ModelSelection["provider"],
 ): Promise<ModelSelection> {
-  const { provider, settings } = await resolveHostProvider(hostId, api);
+  const stored = readStoredAppSettings();
+  const { provider, settings } =
+    provenProvider !== undefined && provenProvider === stored.defaultProvider
+      ? { provider: provenProvider, settings: stored }
+      : await resolveHostProvider(hostId, api);
+
   return (
     (settings.defaultProvider === provider
       ? resolveDefaultModelSelection({
@@ -81,6 +92,25 @@ export async function resolveHostModelSelection(
       : null) ??
     candidates.find((selection) => selection?.provider === provider) ??
     buildModelSelection(provider, getDefaultModel(provider))
+  );
+}
+
+/**
+ * Where a chat the user starts on a host works: the mode last used in that project, else the
+ * default from Settings, as on this computer. Terminals and folderless chats stay in the folder.
+ */
+export function defaultHostEnvMode(
+  hostId: HostId,
+  projectId: ProjectId,
+  entryPoint: "chat" | "terminal" = "chat",
+): ThreadEnvironmentMode {
+  const project = hostHandle(hostId)
+    .store.getState()
+    .projects.find((candidate) => candidate.id === projectId);
+  if (entryPoint === "terminal" || project?.kind !== "project") return "local";
+  return (
+    useProjectEnvironmentStore.getState().envModeByProjectId[scopeProject(hostId, projectId)] ??
+    readStoredAppSettings().defaultThreadEnvMode
   );
 }
 
@@ -106,10 +136,14 @@ export async function createHostThread(
     .toSorted((a, b) => (b?.updatedAt ?? "").localeCompare(a?.updatedAt ?? ""))[0];
   const modelSelection =
     options?.modelSelection ??
-    (await resolveHostModelSelection(hostId, api, [
-      latestThread?.modelSelection,
-      project.defaultModelSelection,
-    ]));
+    (await resolveHostModelSelection(
+      hostId,
+      api,
+      [latestThread?.modelSelection, project.defaultModelSelection],
+      latestThread?.latestTurn?.state === "completed"
+        ? latestThread.modelSelection.provider
+        : undefined,
+    ));
 
   const threadId = newThreadId();
   await api.orchestration.dispatchCommand({

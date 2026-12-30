@@ -16,6 +16,7 @@ import {
   type ThreadId,
 } from "@saint/contracts";
 import { automationRequiresTargetThread } from "@saint/shared/automationMode";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -91,6 +92,9 @@ import {
   automationFailurePolicyOptions,
   type AutomationFailurePolicyValue,
 } from "~/lib/automationFailurePolicy";
+import { useHostId } from "~/hosts/hostScope";
+import { hostStores } from "~/hosts/hostStores";
+import { hostScopedQueryKey } from "~/hosts/viewedHost";
 import { ClockIcon, FolderIcon, SkillCubeIcon, WorktreeIcon } from "~/lib/icons";
 import { CentralIcon } from "~/lib/central-icons";
 import { resolveRuntimeModelDescriptor } from "~/components/chat/runtimeModelCapabilities";
@@ -100,10 +104,10 @@ import {
   providerModelSupportsAutoRuntimeMode,
   providerSupportsAutoRuntimeMode,
 } from "~/lib/runtimeMode";
-import { findProviderStatus } from "~/lib/providerAvailability";
+import { findProviderStatus, resolveProviderInstancesForHost } from "~/lib/providerAvailability";
+import { projectApiFor } from "~/lib/projectReactQuery";
 import { cn } from "~/lib/utils";
 import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
-import { ensureLocalNativeApi } from "~/nativeApi";
 import { buildModelSelection } from "~/providerModelOptions";
 import { useProviderModelCatalog } from "~/hooks/useProviderModelCatalog";
 import { useProviderStatusesForLocalConfig } from "~/hooks/useProviderStatusesForLocalConfig";
@@ -129,8 +133,14 @@ export function automationTargetThreads<
 
 export function automationDefinitionUpdateMutationOptions(
   mutationFn: (input: AutomationUpdateInput) => Promise<AutomationDefinition>,
+  hostId: HostId = LOCAL_HOST_ID,
 ) {
-  return { scope: AUTOMATION_DEFINITION_UPDATE_SCOPE, mutationFn };
+  // Per host, so a slow host never holds back edits on another one.
+  const scope =
+    hostId === LOCAL_HOST_ID
+      ? AUTOMATION_DEFINITION_UPDATE_SCOPE
+      : { id: `${AUTOMATION_DEFINITION_UPDATE_SCOPE.id}:${hostId}` };
+  return { scope, mutationFn };
 }
 
 export {
@@ -525,31 +535,43 @@ export function rollbackAutomationDefinitionPatch(
   };
 }
 
+/** The host's API for a change; a host out of reach refuses at once instead of holding the edit. */
+function automationChangeApi(hostId: HostId) {
+  if (hostId !== LOCAL_HOST_ID && hostStores.status(hostId).status !== "live") {
+    throw new Error("This host is not connected.");
+  }
+  return projectApiFor(hostId).automation;
+}
+
+/** The automations of the host the caller renders for: this computer outside a `HostScope`. */
 export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
   const queryClient = useQueryClient();
+  const hostId = useHostId();
+  const listQueryKey = hostScopedQueryKey(automationQueryKey, hostId);
 
   const automationsQuery = useQuery({
-    queryKey: automationQueryKey,
-    queryFn: () => ensureLocalNativeApi().automation.list({}),
+    queryKey: listQueryKey,
+    queryFn: async () => projectApiFor(hostId).automation.list({}),
   });
   const data = automationsQuery.data ?? EMPTY_AUTOMATION_LIST;
 
   const createMutation = useMutation({
-    mutationFn: (input: AutomationCreateInput) => ensureLocalNativeApi().automation.create(input),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
+    mutationFn: async (input: AutomationCreateInput) => automationChangeApi(hostId).create(input),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: listQueryKey }),
     onError: (error) => toastManager.add({ type: "error", title: error.message }),
   });
   const updateMutation = useMutation({
-    ...automationDefinitionUpdateMutationOptions((input) =>
-      ensureLocalNativeApi().automation.update(input),
+    ...automationDefinitionUpdateMutationOptions(
+      async (input) => automationChangeApi(hostId).update(input),
+      hostId,
     ),
     // Optimistically merge the patch so inline edits on the detail page feel instant; the
     // server's authoritative definition (with recomputed nextRunAt) arrives via the stream.
     onMutate: (input) => {
-      const previous = queryClient.getQueryData<AutomationListResult>(automationQueryKey);
+      const previous = queryClient.getQueryData<AutomationListResult>(listQueryKey);
       const previousDefinition =
         previous?.definitions.find((definition) => definition.id === input.id) ?? null;
-      queryClient.setQueryData<AutomationListResult>(automationQueryKey, (prev) => {
+      queryClient.setQueryData<AutomationListResult>(listQueryKey, (prev) => {
         const base = prev ?? EMPTY_AUTOMATION_LIST;
         return {
           definitions: base.definitions.map((definition) =>
@@ -563,14 +585,14 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
       });
       return { previousDefinition };
     },
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: listQueryKey }),
     onError: (error, input, context) => {
       // A failed update would otherwise leave its optimistic merge in the cache until the
       // next stream tick. Roll back just this patch's fields — not the whole snapshot, which
       // would also erase concurrent edits' merges (see rollbackAutomationDefinitionPatch).
       const previousDefinition = context?.previousDefinition;
       if (previousDefinition) {
-        queryClient.setQueryData<AutomationListResult>(automationQueryKey, (prev) =>
+        queryClient.setQueryData<AutomationListResult>(listQueryKey, (prev) =>
           prev ? rollbackAutomationDefinitionPatch(prev, input, previousDefinition) : prev,
         );
       }
@@ -578,16 +600,16 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
     },
   });
   const deleteMutation = useMutation({
-    mutationFn: (definition: AutomationDefinition) =>
-      ensureLocalNativeApi().automation.delete({ id: definition.id }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
+    mutationFn: async (definition: AutomationDefinition) =>
+      automationChangeApi(hostId).delete({ id: definition.id }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: listQueryKey }),
     onError: (error) => toastManager.add({ type: "error", title: error.message }),
   });
   const runNowMutation = useMutation({
-    mutationFn: (definition: AutomationDefinition) =>
-      ensureLocalNativeApi().automation.runNow({ automationId: definition.id }),
+    mutationFn: async (definition: AutomationDefinition) =>
+      automationChangeApi(hostId).runNow({ automationId: definition.id }),
     onSuccess: (result) => {
-      void queryClient.invalidateQueries({ queryKey: automationQueryKey });
+      void queryClient.invalidateQueries({ queryKey: listQueryKey });
       if (result.run.threadId && result.run.status !== "failed") {
         onRunStarted?.(result.run.threadId);
       }
@@ -595,24 +617,24 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
     onError: (error) => toastManager.add({ type: "error", title: error.message }),
   });
   const cancelRunMutation = useMutation({
-    mutationFn: (run: AutomationRun) =>
-      ensureLocalNativeApi().automation.cancelRun({ runId: run.id }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
+    mutationFn: async (run: AutomationRun) =>
+      automationChangeApi(hostId).cancelRun({ runId: run.id }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: listQueryKey }),
     onError: (error) => toastManager.add({ type: "error", title: error.message }),
   });
   const markRunReadMutation = useMutation({
-    mutationFn: (input: { readonly run: AutomationRun; readonly unread: boolean }) =>
-      ensureLocalNativeApi().automation.markRunRead({ runId: input.run.id, unread: input.unread }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
+    mutationFn: async (input: { readonly run: AutomationRun; readonly unread: boolean }) =>
+      automationChangeApi(hostId).markRunRead({ runId: input.run.id, unread: input.unread }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: listQueryKey }),
     onError: (error) => toastManager.add({ type: "error", title: error.message }),
   });
   const archiveRunMutation = useMutation({
-    mutationFn: (input: { readonly run: AutomationRun; readonly archived: boolean }) =>
-      ensureLocalNativeApi().automation.archiveRun({
+    mutationFn: async (input: { readonly run: AutomationRun; readonly archived: boolean }) =>
+      automationChangeApi(hostId).archiveRun({
         runId: input.run.id,
         archived: input.archived,
       }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationQueryKey }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: listQueryKey }),
     onError: (error) => toastManager.add({ type: "error", title: error.message }),
   });
 
@@ -629,6 +651,7 @@ export function useAutomations(onRunStarted?: (threadId: ThreadId) => void) {
   return {
     data,
     isLoading: automationsQuery.isLoading,
+    error: automationsQuery.error,
     refetch: automationsQuery.refetch,
     createMutation,
     updateMutation,
@@ -715,6 +738,9 @@ export function AutomationApprovalBanner({
   );
 }
 
+// What Settings hides here says nothing about a host.
+const NO_HIDDEN_PROVIDERS: readonly ProviderKind[] = [];
+
 export function AutomationModelPicker({
   value,
   projectCwd,
@@ -729,13 +755,25 @@ export function AutomationModelPicker({
   readonly onAutoModeSupportChange?: (supported: boolean) => void;
 }) {
   const { settings } = useAppSettings();
-  const serverConfigQuery = useQuery(serverConfigQueryOptions());
-  const providerStatuses = useProviderStatusesForLocalConfig();
+  const hostId = useHostId();
+  const serverConfigQuery = useQuery(serverConfigQueryOptions(hostId));
+  const providerStatuses = useProviderStatusesForLocalConfig(hostId);
   const [open, setOpen] = useState(false);
-  const providerInstances = useMemo(() => getProviderInstanceOptions(settings), [settings]);
+  const providerInstances = useMemo(
+    () =>
+      resolveProviderInstancesForHost({
+        hostId,
+        localProviderInstances: getProviderInstanceOptions(settings),
+        providerStatuses,
+      }),
+    [hostId, providerStatuses, settings],
+  );
   const selectedProviderInstanceId = useMemo(
-    () => resolveSelectableProviderInstanceId(settings, value.provider, value.instanceId),
-    [settings, value.instanceId, value.provider],
+    () =>
+      hostId === LOCAL_HOST_ID
+        ? resolveSelectableProviderInstanceId(settings, value.provider, value.instanceId)
+        : (value.instanceId ?? value.provider),
+    [hostId, settings, value.instanceId, value.provider],
   );
   const modelHintByProvider = useMemo<Partial<Record<ProviderKind, string | null>>>(
     () => ({ [value.provider]: value.model }),
@@ -757,6 +795,7 @@ export function AutomationModelPicker({
     selectedProvider: value.provider,
     selectedProviderInstanceId,
     discoveryEnabled: open,
+    hostId,
     cwd: providerModelDiscoveryCwd,
     modelHintByProvider,
   });
@@ -793,7 +832,7 @@ export function AutomationModelPicker({
       modelOptionsByProviderInstance={modelOptionsByProviderInstance}
       loadingModelProviders={loadingModelProviders}
       discoveryErrorsByProvider={discoveryErrorsByProvider}
-      hiddenProviders={settings.hiddenProviders}
+      hiddenProviders={hostId === LOCAL_HOST_ID ? settings.hiddenProviders : NO_HIDDEN_PROVIDERS}
       providerOrder={settings.providerOrder}
       disabled={disabled ?? false}
       open={open}

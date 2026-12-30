@@ -78,13 +78,51 @@ fn snapshot_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, saint_sqlit
         .lock().map_err(|_| RpcError::new("Snapshot database lock poisoned."))
 }
 
+/// Reads a snapshot in one transaction on a connection of its own. The shared connection is
+/// behind a lock that every other request needs, and a long thread takes a while to read.
+fn read_snapshot<T>(
+    state: &AppState,
+    read: impl FnOnce(&saint_sqlite::SqliteStore) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let own = state
+        .db
+        .as_ref()
+        .and(state.db_path.as_deref())
+        .and_then(|path| saint_sqlite::SqliteStore::open_read_only(path).ok());
+    match own {
+        Some(db) => {
+            let _transaction = db
+                .connection()
+                .unchecked_transaction()
+                .map_err(snapshot_error)?;
+            read(&db)
+        }
+        // An in-memory database has only the shared connection.
+        None => read(&*snapshot_db(state)?),
+    }
+}
+
+/// Runs a snapshot read where it cannot hold up the other requests of the server.
+async fn snapshot_off_thread<T: Send + 'static>(
+    state: &Arc<AppState>,
+    build: impl FnOnce(&AppState) -> Result<T, RpcError> + Send + 'static,
+) -> Result<T, RpcError> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || build(&state))
+        .await
+        .map_err(snapshot_error)?
+}
+
 fn snapshot_error(error: impl std::fmt::Display) -> RpcError {
     tracing::warn!(%error, "Failed to read orchestration snapshot");
     RpcError::new("Failed to read orchestration snapshot.")
 }
 
 pub(crate) fn build_snapshot(state: &AppState, shell: bool) -> Result<Value, RpcError> {
-    let db = snapshot_db(state)?;
+    read_snapshot(state, |db| snapshot_from(db, shell))
+}
+
+fn snapshot_from(db: &saint_sqlite::SqliteStore, shell: bool) -> Result<Value, RpcError> {
     let mut projects = db.list_projects_json().map_err(snapshot_error)?;
     let mut spaces = db.list_spaces_json().map_err(snapshot_error)?;
     let threads = if shell {
@@ -395,17 +433,56 @@ async fn thread_transcript(state: &Arc<AppState>, thread_id: &str) -> Result<Val
 }
 
 fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Result<Value, RpcError> {
-    let db = snapshot_db(state)?;
-    let Some(thread) = db.get_thread_json(thread_id).map_err(snapshot_error)? else {
-        return Ok(Value::Null);
-    };
-    let snapshot_seq = db.orchestration_max_sequence().map_err(snapshot_error)?.max(0);
-    let history_revision_seq = thread_history_revision_sequence(&db, thread_id, snapshot_seq)?;
-    Ok(json!({
-        "snapshotSequence": snapshot_seq,
-        "thread": thread,
-        "historyRevisionSequence": history_revision_seq,
-    }))
+    read_snapshot(state, |db| {
+        let Some(thread) = db
+            .get_thread_client_json(thread_id)
+            .map_err(snapshot_error)?
+        else {
+            return Ok(Value::Null);
+        };
+        let snapshot_seq = db
+            .orchestration_max_sequence()
+            .map_err(snapshot_error)?
+            .max(0);
+        let history_revision_seq = thread_history_revision_sequence(db, thread_id, snapshot_seq)?;
+        Ok(json!({
+            "snapshotSequence": snapshot_seq,
+            "thread": thread,
+            "historyRevisionSequence": history_revision_seq,
+        }))
+    })
+}
+
+/// The events a client at `cursor` misses, with the sequence they were read at. `None` when it
+/// needs a snapshot instead: the thread is gone, the cursor is ahead of this journal (a restored
+/// database), or the gap is too large to replay.
+fn thread_gap_after(
+    state: &AppState,
+    thread_id: &str,
+    cursor: i64,
+) -> Result<Option<(i64, Vec<Value>)>, RpcError> {
+    read_snapshot(state, |db| {
+        let sequence = db
+            .orchestration_max_sequence()
+            .map_err(snapshot_error)?
+            .max(0);
+        if cursor > sequence
+            || db
+                .get_thread_shell_json(thread_id)
+                .map_err(snapshot_error)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let gap: Vec<Value> = db
+            .list_thread_orchestration_events_after(thread_id, cursor, 129)
+            .map_err(snapshot_error)?
+            .into_iter()
+            .map(event_row_to_json)
+            .collect();
+        let bytes: usize = gap.iter().map(|event| event.to_string().len()).sum();
+        Ok((gap.len() <= 128 && bytes <= 1_048_576).then_some((sequence, gap)))
+    })
 }
 
 /// `orchestration.replayEvents`: every event past the cursor, like the TypeScript server.
@@ -4120,10 +4197,12 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(dispatch_command_scoped(state, payload, scope.as_deref()).await)
         }
         "orchestration.getSnapshot" => {
-            RpcOutcome::Unary(build_snapshot(&state, false).map(scope_snapshot))
+            let snapshot = snapshot_off_thread(&state, |state| build_snapshot(state, false)).await;
+            RpcOutcome::Unary(snapshot.map(scope_snapshot))
         }
         "orchestration.getShellSnapshot" => {
-            RpcOutcome::Unary(build_snapshot(&state, true).map(scope_snapshot))
+            let snapshot = snapshot_off_thread(&state, |state| build_snapshot(state, true)).await;
+            RpcOutcome::Unary(snapshot.map(scope_snapshot))
         }
         "orchestration.getThreadDetailSnapshot" => {
             let thread_id = payload
@@ -4136,7 +4215,13 @@ pub async fn handle_with_scope(
                     return RpcOutcome::Unary(Ok(Value::Null));
                 }
             }
-            RpcOutcome::Unary(build_thread_detail_snapshot(&state, thread_id))
+            let id = thread_id.to_string();
+            RpcOutcome::Unary(
+                snapshot_off_thread(&state, move |state| {
+                    build_thread_detail_snapshot(state, &id)
+                })
+                .await,
+            )
         }
         "orchestration.getThreadTranscript" => {
             let thread_id = payload
@@ -4249,10 +4334,11 @@ pub async fn handle_with_scope(
                 let model = crate::client_access::ClientReadModel::load(&state);
                 crate::client_access::ClientShellFilter::new(&model, scope)
             });
-            let snapshot = match build_snapshot(&state, true) {
-                Ok(snapshot) => scope_snapshot(snapshot),
-                Err(error) => return RpcOutcome::Unary(Err(error)),
-            };
+            let snapshot =
+                match snapshot_off_thread(&state, |state| build_snapshot(state, true)).await {
+                    Ok(snapshot) => scope_snapshot(snapshot),
+                    Err(error) => return RpcOutcome::Unary(Err(error)),
+                };
             let snap_seq = snapshot["snapshotSequence"].as_i64().unwrap_or(0);
             let handle = tokio::spawn(async move {
                 if out_tx
@@ -4323,54 +4409,42 @@ pub async fn handle_with_scope(
             }
             // Subscribe BEFORE reading snapshot/replay so zero live events are dropped.
             let mut rx = state.events.orchestration.subscribe();
-            let snap = match build_thread_detail_snapshot(&state, &thread_id) {
-                Ok(snapshot) => snapshot,
-                Err(error) => return RpcOutcome::Unary(Err(error)),
-            };
-            if snap.is_null() {
-                return RpcOutcome::Unary(Err(RpcError::with_code(
-                    format!("Thread not found: {thread_id}"),
-                    "THREAD_SNAPSHOT_NOT_FOUND",
-                )));
-            };
-            let snap_seq = snap["snapshotSequence"].as_i64().unwrap_or(0);
-
-            // Decide whether we can satisfy via cursor-resume replay or need a full snapshot.
-            let initial_items: Vec<Value> = if let Some(cursor) = after_sequence {
-                if cursor > snap_seq {
-                    // Negative gap (e.g. DB restore/reset): force full snapshot.
-                    vec![json!({ "kind": "snapshot", "snapshot": snap })]
-                } else {
-                    let rows = snapshot_db(&state).and_then(|db| {
-                        db.list_thread_orchestration_events_after(&thread_id, cursor, 129)
-                            .map_err(snapshot_error)
-                    });
-                    let gap: Vec<Value> = match rows {
-                        Ok(rows) => rows.into_iter().map(event_row_to_json).collect(),
-                        Err(error) => return RpcOutcome::Unary(Err(error)),
-                    };
-                    let byte_size: usize = gap.iter().map(|v| v.to_string().len()).sum();
-                    if gap.len() <= 128 && byte_size <= 1_048_576 {
-                        if gap.is_empty() {
-                            Vec::new()
-                        } else if batch_replay {
-                            vec![json!({ "kind": "replay", "events": gap })]
-                        } else {
-                            gap.into_iter()
-                                .map(|ev| json!({ "kind": "event", "event": ev }))
-                                .collect()
-                        }
+            // A small gap is replayed; the whole thread is read only when that cannot do.
+            let id = thread_id.clone();
+            let start = snapshot_off_thread(&state, move |state| {
+                let gap = match after_sequence {
+                    Some(cursor) => thread_gap_after(state, &id, cursor)?,
+                    None => None,
+                };
+                if let Some((sequence, gap)) = gap {
+                    let items = if gap.is_empty() {
+                        Vec::new()
+                    } else if batch_replay {
+                        vec![json!({ "kind": "replay", "events": gap })]
                     } else {
-                        vec![json!({ "kind": "snapshot", "snapshot": snap })]
-                    }
+                        gap.into_iter()
+                            .map(|ev| json!({ "kind": "event", "event": ev }))
+                            .collect()
+                    };
+                    return Ok((sequence, items));
                 }
-            } else {
-                vec![json!({ "kind": "snapshot", "snapshot": snap })]
-            };
-
-            let high_water = match after_sequence {
-                Some(c) if c <= snap_seq => c.max(snap_seq),
-                _ => snap_seq,
+                let snap = build_thread_detail_snapshot(state, &id)?;
+                if snap.is_null() {
+                    return Err(RpcError::with_code(
+                        format!("Thread not found: {id}"),
+                        "THREAD_SNAPSHOT_NOT_FOUND",
+                    ));
+                }
+                let sequence = snap["snapshotSequence"].as_i64().unwrap_or(0);
+                Ok((
+                    sequence,
+                    vec![json!({ "kind": "snapshot", "snapshot": snap })],
+                ))
+            })
+            .await;
+            let (high_water, initial_items): (i64, Vec<Value>) = match start {
+                Ok(start) => start,
+                Err(error) => return RpcOutcome::Unary(Err(error)),
             };
 
             let lease_state = state.clone();
@@ -4476,12 +4550,18 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(prepare_quit_resume(&state, &payload).await)
         }
         "orchestration.repairState" => {
-            if let Some(ref db_path) = state.db_path {
-                let replayed = crate::orchestration_routes::replay_snapshot_from_sqlite(db_path);
-                let mut guard = state.orchestration.lock().await;
-                *guard = replayed;
+            if let Some(db_path) = state.db_path.clone() {
+                let replayed = tokio::task::spawn_blocking(move || {
+                    crate::orchestration_routes::replay_snapshot_from_sqlite(&db_path)
+                })
+                .await;
+                match replayed {
+                    Ok(replayed) => *state.orchestration.lock().await = replayed,
+                    Err(error) => return RpcOutcome::Unary(Err(snapshot_error(error))),
+                }
             }
-            RpcOutcome::Unary(build_snapshot(&state, false).map(scope_snapshot))
+            let snapshot = snapshot_off_thread(&state, |state| build_snapshot(state, false)).await;
+            RpcOutcome::Unary(snapshot.map(scope_snapshot))
         }
         "orchestration.settleTurnDispatch" => {
             RpcOutcome::Unary(handle_settle_turn_dispatch(&state, &payload))
@@ -9268,6 +9348,54 @@ mod ts_parity_tests {
         assert!(super::build_thread_detail_snapshot(&state, "absent").is_err());
         assert!(super::replay_events(&state, 0, None).is_err());
         assert!(super::replay_events(&state, 0, Some("absent")).is_err());
+    }
+
+    #[test]
+    fn a_long_snapshot_neither_waits_for_the_shared_database_nor_is_built_for_a_small_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(AppState::with_db(
+            None,
+            Some(dir.path().join("state.sqlite")),
+        ));
+        seed_thread(&state, "t-own");
+        let mut sequences = Vec::new();
+        for _ in 0..130 {
+            sequences.push(emit_domain_event(
+                &state,
+                "thread",
+                "t-own",
+                "thread.meta-updated",
+                None,
+                json!({ "threadId": "t-own" }),
+            ));
+        }
+        let last = *sequences.last().unwrap();
+
+        let busy = state.db.as_ref().unwrap().lock().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let reader = state.clone();
+        std::thread::spawn(move || {
+            let snapshot = build_thread_detail_snapshot(&reader, "t-own").unwrap();
+            let gap = |thread: &str, cursor: i64| {
+                super::thread_gap_after(&reader, thread, cursor).unwrap()
+            };
+            let _ = done.send((
+                snapshot,
+                [gap("t-own", last - 3), gap("t-own", last)],
+                [gap("t-own", 0), gap("t-own", last + 1), gap("gone", last)],
+            ));
+        });
+        let (snapshot, replayed, refused) = wait
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the snapshot waited for the shared connection");
+        drop(busy);
+        assert_eq!(snapshot["snapshotSequence"], last);
+        let sizes = replayed.map(|gap| gap.map(|(sequence, events)| (sequence, events.len())));
+        assert_eq!(sizes, [Some((last, 3)), Some((last, 0))]);
+        assert!(
+            refused.iter().all(Option::is_none),
+            "too long, ahead, and no such thread"
+        );
     }
 
     #[test]
