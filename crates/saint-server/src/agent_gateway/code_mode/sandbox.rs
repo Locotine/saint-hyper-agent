@@ -242,8 +242,14 @@ mod tests {
             error.message.ends_with("at line 2: const b: = a;"),
             "{error:?}"
         );
-        // Nesting that would overflow a normal thread fails without taking the server down.
-        let error = failed(&"[".repeat(MAX_CODE_BYTES), Limits::default()).await;
+        // Nesting that would overflow a normal thread fails without taking the server down. A slow
+        // computer needs more than the usual two seconds to read that far.
+        let patient = Limits {
+            cpu_slice_ms: 60_000,
+            timeout_ms: 60_000,
+            ..Limits::default()
+        };
+        let error = failed(&"[".repeat(MAX_CODE_BYTES), patient).await;
         assert_eq!(error.code, "code_invalid", "{error:?}");
         let error = failed(&" ".repeat(MAX_CODE_BYTES + 1), Limits::default()).await;
         assert_eq!(error.code, "code_too_large");
