@@ -2,16 +2,20 @@
 // Purpose: Pure view model of one remote host's projects and threads for the sidebar.
 // Layer: Sidebar support (read-only mirror of a host's shell snapshot)
 // Exports: buildRemoteCatalogProjects, buildRemoteCatalogFromState,
-//          buildRemoteActivityThreadsFromState, remoteHostSidebarStatus
+//          buildRemoteHubsFromState, isHostHubThread, buildRemoteActivityThreadsFromState,
+//          remoteHostSidebarStatus
 
 import type {
   DesktopRemoteSshHostState,
   DesktopRemoteSshState,
   OrchestrationShellSnapshot,
+  ProjectAgentSummary,
   ProjectId,
   ThreadCreationSource,
+  ThreadId,
 } from "@saint/contracts";
 import { sshHostId, type HostId } from "@saint/shared/hostId";
+import { isGroupContainerKind } from "@saint/shared/projectContainers";
 
 import { isAutomationRunThread } from "@saint/shared/automationMode";
 import { isSidechatThread, type SidechatIdentityFields } from "@saint/shared/sidechatThread";
@@ -31,6 +35,12 @@ import { agentThreadParents, groupNestedThreads } from "./nestedThreads";
 // dialogs like CreateProjectDialog do not pull in appSettings/nativeApi.
 const DEFAULT_REMOTE_THREAD_SORT_ORDER: SidebarThreadSortOrder = "created_at";
 const DEFAULT_REMOTE_THREAD_ATTENTION_FIRST = false;
+
+/** Which threads a host's hubs run, by hub project. */
+type HubMembership = ReadonlyMap<
+  ProjectId,
+  Pick<ProjectAgentSummary, "coordinatorThreadId" | "memberThreadIds">
+>;
 
 export type RemoteCatalogThreadState = "running" | "attention" | "idle";
 
@@ -273,21 +283,25 @@ export function buildRemoteCatalogProjects(
   );
 }
 
+function toCatalogProject(project: AppState["projects"][number]): CatalogProjectInput {
+  return {
+    id: project.id,
+    title: project.name,
+    kind: project.kind,
+    workspaceRoot: project.cwd,
+    isPinned: project.isPinned,
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+  };
+}
+
 /** The same catalog read from a host's store, which a shell stream keeps current. */
 export function buildRemoteCatalogFromState(
   state: Pick<AppState, "projects" | "sidebarThreadSummaryById">,
   options?: RemoteCatalogSortOptions,
 ): RemoteCatalogProject[] {
   return buildCatalog(
-    state.projects.map((project) => ({
-      id: project.id,
-      title: project.name,
-      kind: project.kind,
-      workspaceRoot: project.cwd,
-      isPinned: project.isPinned,
-      createdAt: project.createdAt,
-      updatedAt: project.updatedAt,
-    })),
+    state.projects.map(toCatalogProject),
     Object.values(state.sidebarThreadSummaryById),
     options,
   );
@@ -327,6 +341,51 @@ export function remoteHostSidebarStatus(
   if (state.phase === "connected") return "connected";
   if (state.phase === "error") return "error";
   return isRemoteHostBusy(state) ? "connecting" : "offline";
+}
+
+/** Whether a thread belongs to one of a host's hubs: its coordinator, its chats or a worker. */
+export function isHostHubThread(
+  state: Pick<AppState, "projects" | "sidebarThreadSummaryById">,
+  summaries: HubMembership,
+  threadId: ThreadId,
+): boolean {
+  const projectId = state.sidebarThreadSummaryById[threadId]?.projectId;
+  if (
+    projectId !== undefined &&
+    state.projects.some((project) => project.id === projectId && isGroupContainerKind(project.kind))
+  ) {
+    return true;
+  }
+  return [...summaries.values()].some((summary) => summary.memberThreadIds?.includes(threadId));
+}
+
+/**
+ * A host's hubs with their chats and the workers they run in linked projects, in the order of the
+ * host's projects. The coordinator is the hub's own row, so it is left out of the threads.
+ */
+export function buildRemoteHubsFromState(
+  state: Pick<AppState, "projects" | "sidebarThreadSummaryById">,
+  summaries: HubMembership,
+  options?: RemoteCatalogSortOptions,
+): RemoteCatalogProject[] {
+  const hubByMember = new Map<string, string>();
+  const coordinators = new Set<string>();
+  for (const [projectId, summary] of summaries) {
+    if (summary.coordinatorThreadId) coordinators.add(summary.coordinatorThreadId);
+    for (const threadId of summary.memberThreadIds ?? []) hubByMember.set(threadId, projectId);
+  }
+  return buildCatalog(
+    state.projects
+      .filter((project) => isGroupContainerKind(project.kind))
+      .map((project) => ({ ...toCatalogProject(project), kind: "project" })),
+    Object.values(state.sidebarThreadSummaryById)
+      .filter((thread) => !coordinators.has(thread.id))
+      .map((thread) => {
+        const projectId = hubByMember.get(thread.id);
+        return projectId === undefined ? thread : { ...thread, projectId };
+      }),
+    options,
+  );
 }
 
 /** Hosts that are connected right now, by their SSH name and host id. */

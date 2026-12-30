@@ -12,14 +12,16 @@ import {
 
 const listSummaries = vi.fn<() => Promise<{ summaries: ProjectAgentSummary[] }>>();
 
-vi.mock("~/nativeApi", () => ({
-  readLocalNativeApi: () => ({
+vi.mock("~/nativeApi", () => {
+  // One object for the connection's lifetime, like the real one.
+  const api = {
     projectAgent: {
-      listSummaries,
+      listSummaries: () => listSummaries(),
       onEvent: () => () => {},
     },
-  }),
-}));
+  };
+  return { readLocalNativeApi: () => api };
+});
 
 import {
   loadProjectAgentSummaries,

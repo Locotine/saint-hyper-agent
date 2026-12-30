@@ -71,6 +71,11 @@ Background compaction, Compact when idle and Check Claude usage apply on the mac
 chat. Saint sends these settings to each connected host when it connects and when you change them. The host needs a Saint
 version that knows the setting.
 
+Provider accounts, tools and switches belong to the machine that runs the agent. Choose a host at the
+top of **Settings → Providers** to see and change what its own Saint uses, add a second account there,
+or sign in again. Nothing is copied from this computer. These settings apply to the whole host: other
+desktops that reach the same account on it share them.
+
 ## Supported providers
 
 | Provider    | What Saint connects to                                       |

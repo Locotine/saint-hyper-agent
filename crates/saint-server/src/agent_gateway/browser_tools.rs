@@ -1,8 +1,9 @@
 //! `browser_*`: Saint's in-app browser for provider sessions (TypeScript
 //! `agentGateway/browserTools.ts` and `browserAutomation/browserHostRpcClient.ts`). The desktop
 //! app owns the browser and serves it on a local socket; this module checks the arguments,
-//! asks the app, and shapes the answer. Without the app there is no browser, and the tools
-//! say so.
+//! asks the app, and shapes the answer. On a connected host the app is on the user's computer
+//! and is asked over its connection (`browser_relay.rs`). Without the app there is no browser,
+//! and the tools say so.
 //!
 //! The definitions come from `packages/shared/src/browserAutomationCatalogue.ts`
 //! (`bun scripts/export-browser-tools.ts`).
@@ -19,6 +20,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{timeout_at, Instant};
 
 use super::{load_tools, GatewayCaller, GatewayTool, ToolGroup};
+use crate::browser_relay::RelayFailure;
+use crate::client_access::desktop_of_thread;
 use crate::AppState;
 
 const MAX_FRAME_BYTES: usize = 12 * 1024 * 1024;
@@ -27,6 +30,8 @@ const MAX_TIMEOUT_MS: u64 = 30_000;
 /// The least time the app accepts for a tool.
 const MIN_HOST_TIMEOUT_MS: u64 = 100;
 const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// What one `browser_upload` may send to an app on another computer.
+const MAX_RELAYED_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
 
 const REMINDER: &str = "Browser routing reminder: use browser_* for Saint's integrated browser and Computer Use for native apps or OS surfaces. Prefer structured DOM reads before screenshots. For long or virtualized histories, scan in bounded batches, deduplicate stable item identities, preserve text/link/media order, return progress and a resumable checkpoint, and state when the true boundary cannot be proven.";
 const REMINDER_INTERVAL: u64 = 10;
@@ -59,10 +64,11 @@ pub(super) fn tools() -> Vec<GatewayTool> {
     tools
 }
 
-/// Whether this server can reach the desktop app's browser. Not so on a connected host, or in a
-/// web browser: the tools are not offered there. Set when the server starts.
-pub(crate) fn available() -> bool {
-    Host::from_env().is_some()
+/// Whether the thread is offered the desktop app's browser: the app started this server, or the
+/// thread belongs to a desktop that connects to this host. Not whether that desktop is connected
+/// right now: a prompt that changed with every reconnect would lose the provider's cache.
+pub(crate) fn available(state: &AppState, thread_id: &str) -> bool {
+    Host::from_env().is_some() || desktop_of_thread(state, thread_id).is_some()
 }
 
 /// What is checked before the app is asked.
@@ -138,8 +144,41 @@ async fn run(
         return Err(error("BrowserInvalidArguments"));
     };
     let args = checked_arguments(name, args, &rules.schema)?;
-    let Some(host) = Host::from_env() else {
-        if name == "browser_status" {
+    let workspace_root = if name == "browser_upload" {
+        let root = workspace_of(state, caller)
+            .ok_or_else(|| error("BrowserUploadWorkspaceUnavailable"))?;
+        Some(root)
+    } else {
+        None
+    };
+    let timeout_ms = args["timeoutMs"]
+        .as_u64()
+        .unwrap_or(rules.default_timeout_ms)
+        .min(MAX_TIMEOUT_MS);
+    let proof = name == "browser_screenshot" && args["kind"] == "proof";
+    let budget = Duration::from_millis(timeout_ms);
+    let answer = if let Some(host) = Host::from_env() {
+        let mut params = json!({
+            "session_id": caller.thread_id,
+            "provider": provider_of(state, caller).unwrap_or_default(),
+            "thread_id": caller.thread_id,
+            "name": name,
+        });
+        if let Some(root) = workspace_root {
+            params["workspace_root"] = json!(root);
+        }
+        host.execute(params, args, budget).await
+    } else if let Some(desktop) = desktop_of_thread(state, &caller.thread_id) {
+        let files = match workspace_root {
+            Some(root) => Some(upload_files(&root, &args["paths"]).await.map_err(error)?),
+            None => None,
+        };
+        ask_desktop(state, &desktop, caller, name, args, files, budget).await
+    } else {
+        Err(Failure::Unavailable)
+    };
+    let mut answer = match answer {
+        Err(Failure::Unavailable | Failure::NotConnected) if name == "browser_status" => {
             return Ok(json!({
                 "available": false,
                 "physicalScope": "visible-shared-electron-webview",
@@ -147,28 +186,8 @@ async fn run(
                 "authorization": "not-required",
             }));
         }
-        return Err(error("BrowserHostUnavailable"));
+        answer => answer.map_err(|failure| failure.into_error(rules.read_only))?,
     };
-    let mut params = json!({
-        "session_id": caller.thread_id,
-        "provider": provider_of(state, caller).unwrap_or_default(),
-        "thread_id": caller.thread_id,
-        "name": name,
-    });
-    if name == "browser_upload" {
-        let root = workspace_of(state, caller)
-            .ok_or_else(|| error("BrowserUploadWorkspaceUnavailable"))?;
-        params["workspace_root"] = json!(root);
-    }
-    let timeout_ms = args["timeoutMs"]
-        .as_u64()
-        .unwrap_or(rules.default_timeout_ms)
-        .min(MAX_TIMEOUT_MS);
-    let proof = name == "browser_screenshot" && args["kind"] == "proof";
-    let mut answer = host
-        .execute(params, args, Duration::from_millis(timeout_ms))
-        .await
-        .map_err(|failure| failure.into_error(rules.read_only))?;
     if proof {
         let saved = match answer["image"]["data"].as_str() {
             Some(data) => save_proof(state, &caller.thread_id, data).await,
@@ -182,6 +201,72 @@ async fn run(
         }
     }
     Ok(answer)
+}
+
+/// Runs a tool in the browser of the desktop app that owns the thread, on another computer.
+async fn ask_desktop(
+    state: &AppState,
+    desktop: &str,
+    caller: &GatewayCaller,
+    name: &str,
+    mut args: Value,
+    files: Option<Vec<Value>>,
+    budget: Duration,
+) -> Result<Value, Failure> {
+    args["timeoutMs"] = json!(u64::try_from(budget.as_millis()).unwrap_or(MAX_TIMEOUT_MS));
+    let mut request = json!({
+        "threadId": caller.thread_id,
+        "tool": name,
+        "arguments": args,
+    });
+    if let Some(files) = files {
+        request["files"] = json!(files);
+    }
+    state
+        .browser_relay
+        .ask(Some(desktop), request, budget)
+        .await
+        .map_err(|failure| match failure {
+            RelayFailure::NoApp => Failure::NotConnected,
+            RelayFailure::Disconnected => Failure::Transport,
+            RelayFailure::Timeout => Failure::Timeout,
+            RelayFailure::Reported(error) => Failure::Reported(error),
+        })
+}
+
+/// The files `browser_upload` names, for an app that cannot read this computer's disk: each a
+/// regular file that really lies inside the workspace. The error is a contract code.
+async fn upload_files(root: &str, paths: &Value) -> Result<Vec<Value>, &'static str> {
+    const UNSUPPORTED: &str = "BrowserUploadFileUnsupported";
+    const OUTSIDE: &str = "BrowserUploadPathOutsideWorkspace";
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|_| "BrowserUploadWorkspaceUnavailable")?;
+    let mut files = Vec::new();
+    let mut total = 0;
+    for path in paths.as_array().into_iter().flatten() {
+        let path = Path::new(path.as_str().ok_or("BrowserInvalidArguments")?);
+        if path.is_absolute() {
+            return Err(OUTSIDE);
+        }
+        let real = tokio::fs::canonicalize(root.join(path))
+            .await
+            .map_err(|_| UNSUPPORTED)?;
+        if real == root || !real.starts_with(&root) {
+            return Err(OUTSIDE);
+        }
+        let status = tokio::fs::metadata(&real).await.map_err(|_| UNSUPPORTED)?;
+        total += status.len();
+        if !status.is_file() || total > MAX_RELAYED_UPLOAD_BYTES {
+            return Err(UNSUPPORTED);
+        }
+        let bytes = tokio::fs::read(&real).await.map_err(|_| UNSUPPORTED)?;
+        // The page sees the name the agent asked for, as a file picker would give it.
+        let name = path.file_name().ok_or(UNSUPPORTED)?.to_string_lossy();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        files.push(json!({ "name": name, "data": data }));
+    }
+    Ok(files)
 }
 
 fn success(name: &str, mut answer: Value, codex: bool, reminder: bool) -> Value {
@@ -340,6 +425,9 @@ pub(super) fn fits(value: &Value, schema: &Value) -> bool {
 fn error(code: &'static str) -> Value {
     let (message, retryable, phase) = match code {
         "BrowserInvalidTimeout" => ("timeoutMs must be an integer from 100 to 30000 milliseconds. No browser action ran. Retry within this limit and split longer workflows.", false, "input"),
+        "BrowserUploadPathOutsideWorkspace" => ("The requested upload file resolves outside the active workspace.", false, "input"),
+        "BrowserUploadFileUnsupported" => ("The requested upload path is not a supported regular workspace file, or the files are larger than 8 MB together.", false, "input"),
+        NOT_CONNECTED => ("The in-app browser is in the Saint app on the user's computer, which is not connected to this host now. Do not retry; tell the user to open Saint and connect this host.", false, "routing"),
         "BrowserUploadWorkspaceUnavailable" => ("No canonical workspace is available for browser file upload.", false, "input"),
         "BrowserHostUnavailable" => ("This Saint server has no in-app browser: it is only there for chats on the computer whose desktop app is open. Do not retry.", false, "routing"),
         "BrowserTimeout" => ("The browser operation timed out before a confirmed result was available.", true, "runtime"),
@@ -347,7 +435,7 @@ fn error(code: &'static str) -> Value {
         _ => ("The tool arguments do not match the published input schema. No browser action ran. Correct the argument names, types and bounds before retrying; this does not mean form filling is unsupported.", false, "input"),
     };
     json!({
-        "code": code,
+        "code": if code == NOT_CONNECTED { "BrowserHostUnavailable" } else { code },
         "message": message,
         "retryable": retryable,
         "phase": phase,
@@ -355,8 +443,12 @@ fn error(code: &'static str) -> Value {
     })
 }
 
+/// `BrowserHostUnavailable` where the app exists but is away.
+const NOT_CONNECTED: &str = "not-connected";
+
 enum Failure {
     Unavailable,
+    NotConnected,
     Timeout,
     Transport,
     /// The app's own error, as the contract shapes it.
@@ -368,6 +460,7 @@ impl Failure {
         let mut error = match self {
             Self::Reported(error) => return error,
             Self::Unavailable => return error("BrowserHostUnavailable"),
+            Self::NotConnected => return error(NOT_CONNECTED),
             Self::Timeout => error("BrowserTimeout"),
             Self::Transport => error("BrowserTransportDisconnected"),
         };
@@ -592,6 +685,108 @@ mod tests {
         let due: Vec<bool> = (0..12).map(|_| reminder_is_due("reminder-test")).collect();
         assert_eq!(due.iter().filter(|due| **due).count(), 2);
         assert!(due[0] && due[10]);
+    }
+
+    /// A host that serves desktops elsewhere, with a chat of `desk-a`.
+    fn host_with_a_chat() -> (AppState, std::path::PathBuf, GatewayCaller) {
+        let (state, root) = crate::rpc::features::tests::test_state();
+        let mut state = AppState::clone(&state);
+        std::sync::Arc::make_mut(&mut state.config).client_scoped = true;
+        let root = root.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let now = crate::rpc::features::now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let folder = root.to_string_lossy();
+            db.upsert_project(
+                "p-far", "project", "Far", &folder, None, "[]", false, None, &now, &now,
+            )
+            .unwrap();
+            let model = r#"{"provider":"codex","model":"gpt-5.4"}"#;
+            db.upsert_thread(
+                "t-far",
+                "p-far",
+                "Far",
+                model,
+                "full-access",
+                "default",
+                None,
+                None,
+                "local",
+                &now,
+                &now,
+            )
+            .unwrap();
+            db.set_project_owner_client_id("p-far", Some("desk-a"))
+                .unwrap();
+        }
+        let caller = GatewayCaller {
+            thread_id: "t-far".to_string(),
+            turn_id: None,
+            workspace_write: true,
+            background_turn: None,
+        };
+        (state, root, caller)
+    }
+
+    #[tokio::test]
+    async fn a_host_uses_the_browser_of_the_desktop_that_owns_the_chat() {
+        let (state, root, caller) = host_with_a_chat();
+        assert!(available(&state, "t-far"));
+        assert!(!available(&state, "someone-elses"));
+        assert!(super::super::permitted_tools(&state, &caller)
+            .iter()
+            .any(|tool| tool.name() == "browser_open"));
+
+        // Away: status says so, everything else explains what to do.
+        let status = run(&state, &caller, "browser_status", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["available"], false);
+        let away = run(&state, &caller, "browser_tabs", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(away["code"], "BrowserHostUnavailable");
+        assert!(away["message"]
+            .as_str()
+            .unwrap()
+            .contains("connect this host"));
+
+        std::fs::write(root.join("cv.txt"), "hi").unwrap();
+        let (out, mut frames) = tokio::sync::mpsc::channel(8);
+        let served = state
+            .browser_relay
+            .serve(Some("desk-a".to_string()), "s".to_string(), out);
+        let target = json!({ "selector": "#file" });
+        let upload = json!({ "target": target, "paths": ["cv.txt"], "timeoutMs": 2_000 });
+        let call = run(&state, &caller, "browser_upload", &upload);
+        let answer = async {
+            let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+            let request = frame["values"][0].clone();
+            let body = json!({ "requestId": request["requestId"], "result": { "tabId": "t" } });
+            state.browser_relay.answer(Some("desk-a"), &body).unwrap();
+            request
+        };
+        let (result, request) = tokio::join!(call, answer);
+        assert_eq!(result.unwrap()["tabId"], "t");
+        assert_eq!(request["threadId"], "t-far");
+        assert_eq!(request["tool"], "browser_upload");
+        assert_eq!(request["arguments"]["timeoutMs"], 2_000);
+        assert_eq!(
+            request["files"],
+            json!([{ "name": "cv.txt", "data": "aGk=" }])
+        );
+
+        let outside = json!({ "target": target, "paths": ["../secret"] });
+        std::fs::write(root.parent().unwrap().join("secret"), "x").unwrap();
+        let refused = run(&state, &caller, "browser_upload", &outside).await;
+        assert_eq!(
+            refused.unwrap_err()["code"],
+            "BrowserUploadPathOutsideWorkspace"
+        );
+        if let crate::rpc_ws::RpcOutcome::Stream(stream) = served {
+            stream.abort();
+        }
     }
 
     /// Answers one connection like the app: `getInfo`, then the given answer.

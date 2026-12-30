@@ -295,18 +295,19 @@ pub(super) async fn change(
 }
 
 async fn save(state: &AppState, change: Change) -> Result<Value, RpcError> {
-    let dir = state.config.state_dir.join("secrets");
-    tokio::task::spawn_blocking(move || commit(&dir, change))
+    let path = store_path(state)
+        .ok_or_else(|| RpcError::new("Connectors are not available on this server."))?;
+    tokio::task::spawn_blocking(move || commit(&path, change))
         .await
         .map_err(|_| RpcError::new("Connector store task failed."))?
 }
 
-fn commit(dir: &Path, change: Change) -> Result<Value, RpcError> {
+fn commit(path: &Path, change: Change) -> Result<Value, RpcError> {
     static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let failed = || RpcError::new("Cannot update saved connectors.");
     let _lock = WRITES.lock().map_err(|_| failed())?;
-    let path = dir.join("mcp-connectors.bin");
-    let bytes = match std::fs::read(&path) {
+    let dir = path.parent().ok_or_else(failed)?;
+    let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return Err(failed()),
@@ -408,7 +409,7 @@ fn commit(dir: &Path, change: Change) -> Result<Value, RpcError> {
         }
     }
     crate::keybindings::write_file_atomically(
-        &path,
+        path,
         &serde_json::to_vec(&doc).map_err(|_| failed())?,
     )
     .map_err(|_| failed())?;
@@ -424,19 +425,46 @@ use axum::{
 };
 use std::sync::Arc;
 
+/// Whether connectors work here: on the user's own computer, or on a host for the desktop this
+/// state acts for (see [`for_desktop`]).
 pub(super) fn available(state: &AppState) -> bool {
-    state.config.is_loopback() && state.config.public_url.is_none() && !state.config.client_scoped
+    state.config.is_loopback() && state.config.public_url.is_none() && store_path(state).is_some()
+}
+
+/// The state that acts for one desktop's connectors on a host that serves several. Without a
+/// desktop such a host has no connectors.
+pub(crate) fn for_desktop(state: &AppState, desktop: Option<&str>) -> AppState {
+    AppState {
+        connector_desktop: desktop.map(Arc::from),
+        ..state.clone()
+    }
+}
+
+/// [`for_desktop`] with the desktop that owns a thread.
+pub(crate) fn for_thread(state: &AppState, thread_id: Option<&str>) -> AppState {
+    let desktop = thread_id.and_then(|id| crate::client_access::desktop_of_thread(state, id));
+    for_desktop(state, desktop.as_deref())
+}
+
+/// The saved connectors: one file, and on a host one for each desktop.
+pub(super) fn store_path(state: &AppState) -> Option<std::path::PathBuf> {
+    let secrets = state.config.state_dir.join("secrets");
+    if !state.config.client_scoped {
+        return Some(secrets.join("mcp-connectors.bin"));
+    }
+    let desktop = state.connector_desktop.as_deref()?;
+    let safe = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    ((1..=128).contains(&desktop.len()) && desktop.bytes().all(safe))
+        .then(|| secrets.join(format!("mcp-connectors.{desktop}.bin")))
 }
 
 fn registrations(state: &AppState) -> Vec<(String, String, Url)> {
     if !available(state) {
         return vec![];
     }
-    let path = state
-        .config
-        .state_dir
-        .join("secrets")
-        .join("mcp-connectors.bin");
+    let Some(path) = store_path(state) else {
+        return vec![];
+    };
     let Ok(bytes) = std::fs::read(path) else {
         return vec![];
     };
@@ -496,14 +524,19 @@ pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `(server name, connector id)` of every connected or shared server.
+/// `(server name, connector id)` of every connected or shared server. A host shares no servers:
+/// they are its owner's, not a desktop's.
 pub(crate) fn connector_ids(state: &AppState) -> Vec<(String, String)> {
     if !available(state) {
         return vec![];
     }
-    registrations(state)
+    let connected = registrations(state)
         .into_iter()
-        .map(|(name, id, _)| (name, id))
+        .map(|(name, id, _)| (name, id));
+    if state.config.client_scoped {
+        return connected.collect();
+    }
+    connected
         .chain(hub(state, &super::economy_settings(state)).connector_ids())
         .collect()
 }
@@ -628,12 +661,27 @@ pub(crate) async fn forward(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, StatusCode> {
-    if headers.contains_key("origin") || !available(&state) {
+    if headers.contains_key("origin") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let token = crate::fast_tools_mcp::bearer_token(&headers).unwrap_or_default();
+    let state = for_token(&state, token)?;
+    if !available(&state) {
         return Err(StatusCode::FORBIDDEN);
     }
     let authorize = || authorize_connector(&state, &id, &headers);
-    let token = crate::fast_tools_mcp::bearer_token(&headers).unwrap_or_default();
     forward_authorized(&state, &id, token, method, &headers, body, &authorize).await
+}
+
+/// [`for_desktop`] with the desktop whose session holds `token`.
+fn for_token(state: &AppState, token: &str) -> Result<AppState, StatusCode> {
+    let grants = state
+        .fast_tools_grants
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let desktop = grants.get(token).and_then(|grant| grant.desktop.clone());
+    drop(grants);
+    Ok(for_desktop(state, desktop.as_deref()))
 }
 
 /// Whether the session that sends a connector request may still do so, checked again before
@@ -751,8 +799,10 @@ impl crate::agent_gateway::code_mode::Upstream for SessionUpstream<'_> {
         body: Value,
     ) -> crate::agent_gateway::code_mode::UpstreamFuture<'a> {
         Box::pin(async move {
+            let failed = |status| format!("Connector request failed: HTTP {status}.");
+            let state = &for_token(self.state, self.token).map_err(failed)?;
             let authorize = || {
-                let grants = self.state.fast_tools_grants.lock();
+                let grants = state.fast_tools_grants.lock();
                 let grants = grants.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 let granted = grants.get(self.token).is_some_and(|grant| {
                     grant
@@ -760,7 +810,7 @@ impl crate::agent_gateway::code_mode::Upstream for SessionUpstream<'_> {
                         .iter()
                         .any(|(_, id)| id == connector_id)
                 });
-                if granted && available(self.state) {
+                if granted && available(state) {
                     Ok(())
                 } else {
                     Err(StatusCode::UNAUTHORIZED)
@@ -774,7 +824,7 @@ impl crate::agent_gateway::code_mode::Upstream for SessionUpstream<'_> {
             let request_id = body["id"].clone();
             let body = Bytes::from(body.to_string());
             let response = forward_authorized(
-                self.state,
+                state,
                 connector_id,
                 self.token,
                 Method::POST,
@@ -783,7 +833,7 @@ impl crate::agent_gateway::code_mode::Upstream for SessionUpstream<'_> {
                 &authorize,
             )
             .await
-            .map_err(|status| format!("Connector request failed: HTTP {status}."))?;
+            .map_err(failed)?;
             read_reply(response, &request_id).await
         })
     }
@@ -1043,6 +1093,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_desktop_on_a_host_has_its_own_connectors() {
+        let root = std::env::temp_dir().join(format!("saint-host-{}", uuid::Uuid::new_v4()));
+        let mut host = AppState::with_db(None, None);
+        let config = Arc::make_mut(&mut host.config);
+        config.host = "127.0.0.1".into();
+        config.public_url = None;
+        config.client_scoped = true;
+        config.state_dir = root.clone();
+        assert!(!available(&host));
+        assert!(!available(&for_desktop(&host, Some("../escape"))));
+
+        let laptop = for_desktop(&host, Some("laptop-0a1b2c3d"));
+        let studio = for_desktop(&host, Some("studio-0a1b2c3d"));
+        let url = Url::parse("https://example.org/mcp").unwrap();
+        save(&laptop, Change::Connect(url, "Docs".into(), None))
+            .await
+            .unwrap();
+        let ids = connector_ids(&laptop);
+        assert_eq!(ids.len(), 1);
+        assert!(connector_ids(&studio).is_empty());
+        assert!(connector_ids(&host).is_empty());
+        let found = oauth::find(&studio, "connectorId", &ids[0].1)
+            .await
+            .unwrap();
+        assert!(found.is_null());
+
+        let grant = |desktop: &AppState| crate::fast_tools_mcp::Grant {
+            writable: true,
+            connectors: endpoints(&laptop),
+            code_mode_connectors: Vec::new(),
+            desktop: desktop.connector_desktop.clone(),
+            caller: None,
+            provider: None,
+        };
+        let mut grants = host.fast_tools_grants.lock().unwrap();
+        grants.insert("laptop".into(), grant(&laptop));
+        grants.insert("unowned".into(), grant(&host));
+        drop(grants);
+        assert!(available(&for_token(&host, "laptop").unwrap()));
+        assert!(!available(&for_token(&host, "unowned").unwrap()));
+        assert!(!available(&for_token(&host, "unknown").unwrap()));
+
+        // The browser runs on the desktop, so it comes back through that computer's tunnel.
+        let back = |origin: &str| oauth::redirect(&laptop, &json!({ "redirectOrigin": origin }));
+        assert_eq!(
+            back("http://127.0.0.1:4555").unwrap(),
+            "http://127.0.0.1:4555/oauth/mcp/callback"
+        );
+        for refused in [
+            "",
+            "https://127.0.0.1:4555",
+            "http://127.0.0.1.example.org:4555",
+            "http://192.168.1.4:3773",
+        ] {
+            assert!(back(refused).is_err(), "{refused}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn relay_only_sends_protocol_headers() {
         use axum::{routing::post, Json, Router};
         let app = Router::new().route(
@@ -1246,7 +1356,7 @@ mod tests {
                 None,
             )
         };
-        let first = commit(&dir, connect("Example")).unwrap();
+        let first = commit(&path, connect("Example")).unwrap();
         let id = first["connector"]["connectorId"]
             .as_str()
             .unwrap()
@@ -1258,21 +1368,21 @@ mod tests {
             .unwrap()
             .push(other.clone());
         std::fs::write(&path, doc.to_string()).unwrap();
-        let second = commit(&dir, connect("Renamed")).unwrap();
+        let second = commit(&path, connect("Renamed")).unwrap();
         assert_eq!(second["connector"]["connectorId"], id);
         assert_eq!(second["connector"]["serverName"], "example_connector");
         assert_eq!(second["connector"]["name"], "Renamed");
         assert!(!second.to_string().contains("private"));
         for expected in [true, false] {
             assert_eq!(
-                commit(&dir, Change::Disconnect(id.clone())).unwrap()["disconnected"],
+                commit(&path, Change::Disconnect(id.clone())).unwrap()["disconnected"],
                 expected
             );
         }
         let after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(after["connectors"], json!([other]));
         std::fs::write(&path, b"malformed").unwrap();
-        assert!(commit(&dir, connect("Other")).is_err());
+        assert!(commit(&path, connect("Other")).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();

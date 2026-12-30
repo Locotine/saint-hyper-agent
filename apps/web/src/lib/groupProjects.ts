@@ -10,6 +10,8 @@ import { isWorkspaceRootWithin, workspaceRootsEqual } from "@saint/shared/thread
 import { isGroupContainerKind } from "@saint/shared/projectContainers";
 
 import type { DraftThreadState } from "../composerDraftStore";
+// Type only: the app store reaches this file, and the hosts' stores are built on the app store.
+import type { HostHandle } from "../hosts/hostScope";
 import { readLocalNativeApi } from "../nativeApi";
 import { useStore } from "../store";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
@@ -135,13 +137,18 @@ function findGroupContainerCandidateById<
 
 export async function createGroupProject(input: {
   readonly title: string;
+  /** The connected host to make the hub on, and its folder for hubs; this computer when omitted. */
+  readonly on?: { readonly host: HostHandle; readonly groupsWorkspaceRoot: string | null };
 }): Promise<ProjectId | null> {
-  const api = readLocalNativeApi();
+  const api = input.on ? input.on.host.api() : readLocalNativeApi();
+  const store = input.on?.host.store ?? useStore;
   if (!api) {
     return null;
   }
 
-  const groupsWorkspaceRoot = useWorkspacePathsStore.getState().groupsWorkspaceRoot;
+  const groupsWorkspaceRoot = input.on
+    ? input.on.groupsWorkspaceRoot
+    : useWorkspacePathsStore.getState().groupsWorkspaceRoot;
   if (!groupsWorkspaceRoot) {
     return null;
   }
@@ -169,7 +176,7 @@ export async function createGroupProject(input: {
           loadSnapshot: async () => {
             const snapshot = await api.orchestration.getShellSnapshot().catch(() => null);
             if (snapshot) {
-              useStore.getState().syncServerShellSnapshot(snapshot);
+              store.getState().syncServerShellSnapshot(snapshot);
             }
             return snapshot;
           },
@@ -187,7 +194,7 @@ export async function createGroupProject(input: {
     loadSnapshot: async () => {
       const snapshot = await api.orchestration.getShellSnapshot().catch(() => null);
       if (snapshot) {
-        useStore.getState().syncServerShellSnapshot(snapshot);
+        store.getState().syncServerShellSnapshot(snapshot);
       }
       return snapshot;
     },

@@ -989,11 +989,9 @@ pub async fn handle(
             )))
         }
         "server.listMcpConnectors" => {
-            let path = state
-                .config
-                .state_dir
-                .join("secrets")
-                .join("mcp-connectors.bin");
+            let Some(path) = mcp::store_path(&state) else {
+                return RpcOutcome::Unary(Err(RpcError::new("Cannot read saved connectors.")));
+            };
             let bytes = match tokio::fs::read(path).await {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -1004,9 +1002,9 @@ pub async fn handle(
             RpcOutcome::Unary(mcp_connector_list(&bytes))
         }
         "server.getMcpConnectorSetup" => {
-            RpcOutcome::Unary(Ok(json!({
-                "redirectUrl": mcp::oauth::redirect(&state),
-            })))
+            RpcOutcome::Unary(
+                mcp::oauth::redirect(&state, &payload).map(|url| json!({ "redirectUrl": url })),
+            )
         }
         "server.connectMcpConnector" | "server.disconnectMcpConnector" => RpcOutcome::Unary(
             mcp::change(&state, method, &payload).await,
@@ -4769,6 +4767,7 @@ pub(crate) mod tests {
             writable: true,
             connectors: mcp::endpoints(&state),
             code_mode_connectors: Vec::new(),
+            desktop: None,
             caller: None,
             provider: None,
         });

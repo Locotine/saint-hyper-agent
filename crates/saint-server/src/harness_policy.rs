@@ -30,12 +30,17 @@ pub struct HarnessCapabilities {
 
 impl HarnessCapabilities {
     /// TypeScript `providerHasSaintGatewayControl`.
-    pub fn for_provider(provider: &str, gateway_mounted: bool, workspace_write: bool) -> Self {
+    pub fn for_provider(
+        provider: &str,
+        gateway_mounted: bool,
+        workspace_write: bool,
+        browser: bool,
+    ) -> Self {
         Self {
             gateway_control: gateway_mounted
                 && crate::provider_instances::PROVIDER_KINDS.contains(&provider),
             workspace_write,
-            browser: crate::agent_gateway::browser_tools::available(),
+            browser,
         }
     }
 }
@@ -480,10 +485,8 @@ mod tests {
         assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));
 
-        let with_browser = |provider, writable| HarnessCapabilities {
-            browser: true,
-            ..HarnessCapabilities::for_provider(provider, true, writable)
-        };
+        let with_browser =
+            |provider, writable| HarnessCapabilities::for_provider(provider, true, writable, true);
         let read_only = with_browser("codex", false);
         let policy = render_saint_harness_policy(read_only);
         assert!(!policy.contains("Saint MCP control is unavailable"));
@@ -503,12 +506,12 @@ mod tests {
         assert!(codex.contains("tools.mcp__saint__saint_tool_call(") && codex.ends_with(&policy));
         assert!(codex.contains("saint_patch_lines({path"));
         assert!(!codex_harness_instructions(read_only).contains("saint_patch_lines"));
-        // A connected host has no desktop app: nothing there may send an agent to its browser.
-        let on_a_host = HarnessCapabilities {
+        // Without a desktop app nothing may send an agent to its browser.
+        let no_app = HarnessCapabilities {
             browser: false,
             ..writable
         };
-        let text = codex_harness_instructions(on_a_host);
+        let text = codex_harness_instructions(no_app);
         assert!(
             !text.contains("browser_") && !text.contains("e2e"),
             "{text}"
@@ -517,7 +520,7 @@ mod tests {
         assert!(text.contains("saint_list_automations") && text.contains("saint_create_threads"));
         let without = codex_harness_instructions(HarnessCapabilities::default());
         assert!(!without.contains("mcp__saint__"));
-        assert!(!HarnessCapabilities::for_provider("gemini", true, true).gateway_control);
+        assert!(!HarnessCapabilities::for_provider("gemini", true, true, true).gateway_control);
         let context = saint_host_context(&render_saint_harness_policy(writable));
         assert!(context.starts_with("<saint_host_context>\n"));
         assert_eq!(

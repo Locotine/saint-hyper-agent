@@ -5715,6 +5715,8 @@ struct FastToolsMcpTurnConfig {
     writable: bool,
     /// The turn has the `computer_*` tools.
     computer: bool,
+    /// The thread is offered the desktop app's browser.
+    browser: bool,
 }
 
 impl FastToolsMcpTurnConfig {
@@ -5793,12 +5795,19 @@ fn prepare_fast_tools_mcp_config(
     cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
     let token = Uuid::new_v4().to_string();
     let url = format!("http://127.0.0.1:{port}/mcp");
+    let browser = caller.as_ref().is_some_and(|caller| {
+        crate::agent_gateway::browser_tools::available(state, &caller.thread_id)
+    });
     let computer = caller.as_ref().is_some_and(|caller| {
         let turn = caller.turn_id.as_deref();
         state.computer.is_on(&caller.thread_id, turn)
     });
+    let connector_state = super::server_and_provider::mcp::for_thread(
+        state,
+        caller.as_ref().map(|caller| caller.thread_id.as_str()),
+    );
     let connectors = if writable {
-        super::server_and_provider::mcp::endpoints(state)
+        super::server_and_provider::mcp::endpoints(&connector_state)
     } else {
         Vec::new()
     };
@@ -5829,7 +5838,8 @@ fn prepare_fast_tools_mcp_config(
         crate::fast_tools_mcp::Grant {
             writable,
             connectors: connectors.clone(),
-            code_mode_connectors: super::server_and_provider::mcp::connector_ids(state),
+            code_mode_connectors: super::server_and_provider::mcp::connector_ids(&connector_state),
+            desktop: connector_state.connector_desktop.clone(),
             caller,
             provider: Some(provider.to_string()),
         },
@@ -5843,6 +5853,7 @@ fn prepare_fast_tools_mcp_config(
         temp_config_path,
         writable,
         computer,
+        browser,
     })
 }
 
@@ -6089,6 +6100,7 @@ fn build_provider_command(
                     provider,
                     fast_tools_mcp.is_some(),
                     fast_tools_mcp.is_some_and(|mcp| mcp.writable),
+                    fast_tools_mcp.is_some_and(|mcp| mcp.browser),
                 ),
             );
             // A process of a turn with other tools does not fit, because this file differs.
@@ -6610,11 +6622,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 let db = db.lock().ok();
                 db.is_some_and(|db| db.compacted_since_last_turn(&req.thread_id, &req.turn_id).unwrap_or(false))
             });
+        let browser = crate::agent_gateway::browser_tools::available(&req.state, &req.thread_id);
         let context_with = |gateway: bool| {
             let mut parts = Vec::new();
             if takes_context && (forgot || current_resume_id.is_none()) {
                 let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
-                    &provider, gateway, writable,
+                    &provider, gateway, writable, browser,
                 );
                 let policy = if provider == "codex" {
                     crate::harness_policy::codex_harness_instructions(capabilities)

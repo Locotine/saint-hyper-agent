@@ -33,7 +33,10 @@ export function hostHandle(hostId: HostId): HostHandle {
     const api = () => apiFor(hostId);
     handle = {
       hostId,
-      store: hostStores.get(hostId),
+      // Read each time: a host that was forgotten and added again has a new store.
+      get store() {
+        return hostStores.get(hostId);
+      },
       api,
       requireApi: () => {
         const resolved = api();

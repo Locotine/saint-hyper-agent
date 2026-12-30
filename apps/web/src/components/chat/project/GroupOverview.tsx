@@ -21,6 +21,7 @@ import {
   EnvironmentCollapsibleSection,
   EnvironmentSectionLabel,
 } from "~/components/chat/environment/EnvironmentRow";
+import { apiFor, useHostId } from "~/hosts/hostScope";
 import { CheckIcon, Columns2Icon, EllipsisIcon, GitHubIcon, RotateCcwIcon } from "~/lib/icons";
 import { formatSchedule } from "~/lib/automationForm";
 import { formatRelativeTime } from "~/lib/relativeTime";
@@ -140,6 +141,7 @@ export function GroupThreadRow({
   readonly onOpenThread: (threadId: ThreadId) => void;
   readonly onOpenThreadSplit: (threadId: ThreadId) => void;
 }) {
+  const hostId = useHostId();
   const section = GROUP_THREAD_SECTIONS.find((candidate) => candidate.id === row.state);
   const dotClassName = section?.dotClass ?? "bg-muted-foreground/40";
   const pulse = section?.pulse === true;
@@ -151,7 +153,7 @@ export function GroupThreadRow({
       });
       return;
     }
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     if (!api) return;
     void archiveThreadFromClient(api.orchestration, row.thread.id).catch((cause: unknown) => {
       toastManager.add({
@@ -169,7 +171,7 @@ export function GroupThreadRow({
       });
       return;
     }
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     if (!api) return;
     void unarchiveThreadFromClient(api.orchestration, row.thread.id).catch((cause: unknown) => {
       toastManager.add({

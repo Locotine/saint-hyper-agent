@@ -2,7 +2,8 @@
 // Purpose: Resolves server HTTP URLs from the active WebSocket bridge so desktop <img>/download
 // requests carry the same legacy startup token already used for the WS connection.
 // Layer: Web utility
-// Exports: resolveWsHttpUrl, resolveHostHttpUrl, toAttachmentPreviewUrl, hostAttachmentPreviewUrl
+// Exports: resolveWsHttpUrl, resolveHostHttpUrl, toAttachmentPreviewUrl, hostAttachmentPreviewUrl,
+//          hostTunnelOrigin
 
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { REMOTE_CLIENT_ID_PARAM } from "@saint/shared/remoteClientId";
@@ -24,6 +25,18 @@ export function buildTimeWsUrl(): string | null {
   } catch {
     return envUrl;
   }
+}
+
+/**
+ * Where a browser on this computer reaches a connected host's server: this end of its tunnel.
+ * Null for this computer and when the host is reached another way, as from a paired phone.
+ */
+export function hostTunnelOrigin(hostId: HostId): string | null {
+  if (hostId === LOCAL_HOST_ID) return null;
+  const url = resolveHostHttpUrlOrNull(hostId, "/");
+  if (!url) return null;
+  const { hostname, origin, pathname } = new URL(url);
+  return pathname === "/" && isLoopbackHostname(hostname) ? origin : null;
 }
 
 // Build a fully-qualified HTTP URL for `rawPath` against the same server the WS connection uses.

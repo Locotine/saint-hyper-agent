@@ -25,6 +25,9 @@ import { Spinner } from "~/components/ui/spinner";
 import { readableBrandColor } from "~/lib/brandIcons";
 import { mcpConnectorsQueryOptions } from "~/lib/mcpConnectorsReactQuery";
 import { ArrowUpRightIcon } from "~/lib/icons";
+import { projectApiFor, withHostKey } from "~/lib/projectReactQuery";
+import { hostTunnelOrigin } from "~/lib/wsHttpUrl";
+import { useHostId } from "~/hosts/hostScope";
 import { ensureLocalNativeApi } from "~/nativeApi";
 
 import { mcpConnectorArtwork } from "./McpConnectorGlyph";
@@ -83,8 +86,13 @@ export function McpConnectorConnectDialog(props: {
   target: McpConnectorTarget | null;
   onOpenChange: (open: boolean) => void;
   onConnected: (connector: McpConnector) => void;
+  /** Where the sign-in is kept, as in "on this computer". */
+  place: string;
 }) {
   const { target, onConnected } = props;
+  const hostId = useHostId();
+  const redirectOrigin = hostTunnelOrigin(hostId);
+  const redirect = redirectOrigin ? { redirectOrigin } : {};
   const [error, setError] = useState<string | null>(null);
   // Set once the browser sign-in starts; the list is polled until it lands.
   const [waitingSince, setWaitingSince] = useState<number | null>(null);
@@ -104,8 +112,8 @@ export function McpConnectorConnectDialog(props: {
   }, [target?.url]);
 
   const setupQuery = useQuery({
-    queryKey: ["server", "mcpConnectorSetup"],
-    queryFn: () => ensureLocalNativeApi().server.getMcpConnectorSetup(),
+    queryKey: [...withHostKey(["server", "mcpConnectorSetup"], hostId), redirectOrigin],
+    queryFn: () => projectApiFor(hostId).server.getMcpConnectorSetup(redirect),
     enabled: needsOwnApp,
     staleTime: Infinity,
     retry: false,
@@ -119,16 +127,16 @@ export function McpConnectorConnectDialog(props: {
             ...(clientSecret.trim() ? { clientSecret: clientSecret.trim() } : {}),
           }
         : {};
-      return ensureLocalNativeApi().server.connectMcpConnector(
+      return projectApiFor(hostId).server.connectMcpConnector(
         input.presetId
-          ? { presetId: input.presetId, ...ownApp }
-          : { url: input.url, name: input.name, ...ownApp },
+          ? { presetId: input.presetId, ...ownApp, ...redirect }
+          : { url: input.url, name: input.name, ...ownApp, ...redirect },
       );
     },
   });
 
   const listQuery = useQuery({
-    ...mcpConnectorsQueryOptions(),
+    ...mcpConnectorsQueryOptions(hostId),
     enabled: waitingSince !== null,
     refetchInterval: waitingSince !== null ? 1_500 : false,
   });
@@ -232,7 +240,7 @@ export function McpConnectorConnectDialog(props: {
               <ConsentSection title="Data shared with this connector">
                 When an agent uses {name}, its request and the context it needs are sent to {name},
                 and the answers go to the AI provider running the chat. {name}'s terms and privacy
-                policy apply. Your sign-in stays on this computer and is never shared with AI
+                policy apply. Your sign-in stays on {props.place} and is never shared with AI
                 providers.
                 {target.docsUrl ? (
                   <>

@@ -11,6 +11,7 @@ import {
 } from "@saint/contracts";
 import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
 import { sameAppSnapShortcut } from "@saint/shared/appSnapShortcut";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { isDefaultModelProvider } from "~/composerDraftModels";
 import { SafariAccessSetupButton } from "../components/SafariAccessOnboarding";
 import { createFileRoute, useSearch } from "@tanstack/react-router";
@@ -73,6 +74,9 @@ import { ProviderUsageSettingsPanel } from "../components/settings/ProviderUsage
 import { ExternalMcpSettingsPanel } from "../components/settings/ExternalMcpSettingsPanel";
 import { RemoteHostsSettingsPanel } from "../components/settings/RemoteHostsSettingsPanel";
 import { McpConnectorsSettingsPanel } from "../components/settings/McpConnectorsSettingsPanel";
+import { HostProvidersSettingsPanel } from "../components/settings/HostProvidersSettingsPanel";
+import { SettingsHostPicker, SettingsHostScope } from "../components/settings/SettingsHost";
+import { useRemoteHostIds } from "../hosts/hostStores";
 import {
   SettingResetButton,
   SettingsSegmentedControl,
@@ -423,6 +427,9 @@ function SettingsRouteView() {
   const desktopTopBarTrafficLightGutterClassName = useDesktopTopBarTrafficLightGutterClassName();
   const [releaseHistoryOpen, setReleaseHistoryOpen] = useState(false);
   const [resetEpoch, setResetEpoch] = useState(0);
+  const [pickedHostId, setPickedHostId] = useState<HostId>(LOCAL_HOST_ID);
+  // A host that is forgotten while it is shown leaves this computer.
+  const settingsHostId = useRemoteHostIds().includes(pickedHostId) ? pickedHostId : LOCAL_HOST_ID;
   const platform = getNavigatorPlatform();
   const shouldShowFontSmoothing = isMacPlatform(platform);
   const supportsCustomTitleBarSetting =
@@ -1874,17 +1881,28 @@ function SettingsRouteView() {
                   </div>
                   {activeSection === "shortcuts" ? (
                     <KeyboardShortcutsResetButton />
+                  ) : HOST_SETTINGS_SECTIONS.has(activeSection) &&
+                    settingsHostId !== LOCAL_HOST_ID ? (
+                    <SettingsHostPicker hostId={settingsHostId} onHostChange={setPickedHostId} />
                   ) : (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      className="shrink-0"
-                      disabled={changedSettingLabels.length === 0}
-                      onClick={() => void restoreDefaults()}
-                    >
-                      <ResetIcon className="size-3.5" />
-                      Restore defaults
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {HOST_SETTINGS_SECTIONS.has(activeSection) ? (
+                        <SettingsHostPicker
+                          hostId={settingsHostId}
+                          onHostChange={setPickedHostId}
+                        />
+                      ) : null}
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="shrink-0"
+                        disabled={changedSettingLabels.length === 0}
+                        onClick={() => void restoreDefaults()}
+                      >
+                        <ResetIcon className="size-3.5" />
+                        Restore defaults
+                      </Button>
+                    </div>
                   )}
                 </div>
               ) : null}
@@ -1921,7 +1939,7 @@ function SettingsRouteView() {
                   resetEpoch={resetEpoch}
                 />
                 <ProvidersSettingsPanel
-                  active={activeSection === "providers"}
+                  active={activeSection === "providers" && settingsHostId === LOCAL_HOST_ID}
                   providerTarget={settingsProviderTarget}
                   settings={settings}
                   defaults={defaults}
@@ -1929,7 +1947,18 @@ function SettingsRouteView() {
                   updateSettingsAndWait={updateSettingsAndWait}
                   resetEpoch={resetEpoch}
                 />
-                <McpConnectorsSettingsPanel active={activeSection === "connectors"} />
+                <McpConnectorsSettingsPanel
+                  active={activeSection === "connectors" && settingsHostId === LOCAL_HOST_ID}
+                />
+                {settingsHostId !== LOCAL_HOST_ID && HOST_SETTINGS_SECTIONS.has(activeSection) ? (
+                  <SettingsHostScope hostId={settingsHostId}>
+                    {activeSection === "providers" ? (
+                      <HostProvidersSettingsPanel providerTarget={settingsProviderTarget} />
+                    ) : (
+                      <McpConnectorsSettingsPanel active />
+                    )}
+                  </SettingsHostScope>
+                ) : null}
                 <ExternalMcpSettingsPanel active={activeSection === "integrations"} />
                 <RemoteHostsSettingsPanel active={activeSection === "remote-hosts"} />
                 <UpdatesSettingsPanel active={activeSection === "updates"} />
@@ -1955,6 +1984,8 @@ function SettingsRouteView() {
   );
 }
 
+/** Pages about something each host keeps for itself. */
+const HOST_SETTINGS_SECTIONS: ReadonlySet<string> = new Set(["providers", "connectors"]);
 export const Route = createFileRoute("/_chat/settings")({
   component: SettingsRouteView,
 });

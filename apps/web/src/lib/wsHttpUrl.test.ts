@@ -6,6 +6,7 @@ import { hostConnections } from "../hosts/hostConnectionRegistry";
 import {
   buildTimeWsUrl,
   hostAttachmentPreviewUrl,
+  hostTunnelOrigin,
   isHostAttachmentPath,
   resolveHostHttpUrl,
   resolveHostHttpUrlOrNull,
@@ -190,5 +191,28 @@ describe("buildTimeWsUrl", () => {
 
     vi.stubGlobal("window", { location: { hostname: "localhost" } });
     expect(buildTimeWsUrl()).toBe("ws://localhost:3773");
+  });
+});
+
+describe("hostTunnelOrigin", () => {
+  const HOST = sshHostId("a1b2c3d4");
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+  const connect = (explicitUrl: string) => {
+    vi.stubGlobal("window", { location: { origin: "http://fallback.test" } });
+    vi.spyOn(hostConnections, "peek").mockReturnValue({ explicitUrl } as never);
+  };
+
+  it("is this end of a host's tunnel, where a connector's sign-in comes back", () => {
+    connect("ws://127.0.0.1:4242/ws?client=qc-0a1b2c3d&token=secret");
+    expect(hostTunnelOrigin(HOST)).toBe("http://127.0.0.1:4242");
+  });
+
+  it("is null for this computer and for a host reached through a relay", () => {
+    expect(hostTunnelOrigin(LOCAL_HOST_ID)).toBeNull();
+    connect("wss://laptop.example.ts.net/ws?host=a1b2c3d4");
+    expect(hostTunnelOrigin(HOST)).toBeNull();
   });
 });

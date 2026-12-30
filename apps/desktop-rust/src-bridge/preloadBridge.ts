@@ -656,6 +656,9 @@ export function createTauriDesktopBridge(
       closeTab: (input) => adapter.invoke("desktop_browser_close_tab", { input }),
       selectTab: (input) => adapter.invoke("desktop_browser_select_tab", { input }),
       openDevTools: (input) => adapter.invoke("desktop_browser_open_devtools", { input }),
+      runHostTool: (input) => adapter.invoke("desktop_browser_run_host_tool", { input }),
+      cancelHostTool: (requestId) =>
+        adapter.invoke("desktop_browser_cancel_host_tool", { requestId }),
       annotations,
       onState: (listener) =>
         adapter.listen("desktop:browser-state", (state) => {

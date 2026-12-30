@@ -16,10 +16,11 @@ import {
   type ReactElement,
 } from "react";
 import { type ProjectDirectoryEntry, type ProjectId, type SpaceId } from "@saint/contracts";
-import { sshHostId, type HostId } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, sshHostId, type HostId } from "@saint/shared/hostId";
 import { readLocalNativeApi } from "../../nativeApi";
 import { useStore } from "../../store";
 import { useRemoteSshState } from "~/hooks/useRemoteSshState";
+import { useHostId } from "~/hosts/hostScope";
 import { useAllHostProjects } from "~/hosts/hostStores";
 import { PlusIcon, XIcon, FolderIcon, ServerIcon } from "~/lib/icons";
 import { remoteHostSidebarStatus } from "~/lib/remoteHostCatalog";
@@ -29,6 +30,7 @@ import type { ProjectAppearance } from "~/lib/projectAppearance";
 import { groupItemsBySpace, spaceDisplayName } from "~/lib/spaceGrouping";
 import { useVoidSpace } from "~/voidSpaceStore";
 import { cn } from "~/lib/utils";
+import { THIS_COMPUTER_LABEL } from "../HostName";
 import { ProjectSidebarIcon } from "../ProjectSidebarIcon";
 import { SpaceIcon } from "../SpaceIcon";
 import { PickerPanelShell } from "./PickerPanelShell";
@@ -84,7 +86,8 @@ interface ProjectPickerProps {
   searchPlaceholder?: string;
   /**
    * New-chat landing only: also lists connected hosts' projects and offers Add project on a
-   * host. Picking one starts the thread on that host instead of swapping this computer's draft.
+   * host (in a host's chat: this computer's and the other hosts'). Picking one starts the thread
+   * there instead of swapping the current chat's project.
    */
   hostThreads?: HostThreadActions | undefined;
 }
@@ -219,6 +222,9 @@ export const ProjectPicker = memo(function ProjectPicker({
   const sshState = useRemoteSshState(hostThreads !== undefined);
   const allHostProjects = useAllHostProjects();
 
+  // The picker's own list is the viewed chat's computer; every other one gets a group.
+  const viewedHostId = useHostId();
+  const isRemoteChat = viewedHostId !== LOCAL_HOST_ID;
   const connectedHosts = useMemo(
     () =>
       hostThreads && sshState
@@ -230,9 +236,19 @@ export const ProjectPicker = memo(function ProjectPicker({
         : [],
     [hostThreads, sshState],
   );
+  const viewedHost = connectedHosts.find((row) => row.hostId === viewedHostId);
+  const otherHosts = useMemo(
+    () => connectedHosts.filter((row) => row.hostId !== viewedHostId),
+    [connectedHosts, viewedHostId],
+  );
   const hostFolderGroups = useMemo(
     () =>
-      connectedHosts.map(({ host, hostId }) => ({
+      [
+        ...(hostThreads && isRemoteChat
+          ? [{ host: THIS_COMPUTER_LABEL, hostId: LOCAL_HOST_ID as HostId }]
+          : []),
+        ...otherHosts,
+      ].map(({ host, hostId }) => ({
         host,
         hostId,
         items: allHostProjects
@@ -251,7 +267,7 @@ export const ProjectPicker = memo(function ProjectPicker({
             };
           }),
       })),
-    [allHostProjects, connectedHosts],
+    [allHostProjects, hostThreads, isRemoteChat, otherHosts],
   );
 
   const activeFolderOptions = useMemo(() => {
@@ -592,7 +608,8 @@ export const ProjectPicker = memo(function ProjectPicker({
     }
   }, [onResetToHome]);
 
-  const shouldShowResetToHome = showResetToHome || isProjectSelectionMode;
+  // A host has no folderless chats, so there is nothing to reset to.
+  const shouldShowResetToHome = !isRemoteChat && (showResetToHome || isProjectSelectionMode);
   const canResetFromTrigger =
     renderTrigger === undefined && selectedFolderOption !== null && onResetToHome !== undefined;
   const addProjectLabel =
@@ -778,15 +795,19 @@ export const ProjectPicker = memo(function ProjectPicker({
                   PICKER_PANEL_ACTION_ROW_CLASS_NAME,
                   "disabled:cursor-not-allowed disabled:opacity-60",
                 )}
-                onClick={() => void handleAddNewProject()}
-                disabled={isPicking}
+                onClick={() =>
+                  void (viewedHost
+                    ? handleAddProjectOnHost(viewedHost.hostId, viewedHost.host)
+                    : handleAddNewProject())
+                }
+                disabled={isPicking || (isRemoteChat && !viewedHost)}
               >
                 <PlusIcon className={PICKER_PANEL_ROW_ICON_CLASS_NAME} />
                 <span className="truncate">
                   {isPicking ? loadingAddProjectLabel : addProjectLabel}
                 </span>
               </button>
-              {connectedHosts.map(({ host, hostId }) => (
+              {otherHosts.map(({ host, hostId }) => (
                 <button
                   key={hostId}
                   type="button"
@@ -871,7 +892,9 @@ export const ProjectPicker = memo(function ProjectPicker({
                         "flex items-center gap-1.5",
                       )}
                     >
-                      <ServerIcon aria-hidden className="size-3 shrink-0" />
+                      {group.hostId === LOCAL_HOST_ID ? null : (
+                        <ServerIcon aria-hidden className="size-3 shrink-0" />
+                      )}
                       <span className="min-w-0 truncate">{group.host}</span>
                     </ComboboxGroupLabel>
                     {group.items.map((folder, index) => (

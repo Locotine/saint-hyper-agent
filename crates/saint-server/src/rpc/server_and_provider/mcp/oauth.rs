@@ -23,6 +23,9 @@ struct Pending {
     existing: Value,
     verifier: String,
     auth: Value,
+    redirect: String,
+    /// Whose connector it becomes, on a host that serves several desktops.
+    desktop: Option<Arc<str>>,
 }
 #[derive(Default)]
 pub(crate) struct Runtime {
@@ -33,14 +36,37 @@ pub(crate) struct Runtime {
     fixture: Option<String>,
 }
 
-pub(crate) fn redirect(state: &AppState) -> String {
+/// Where the sign-in page sends the browser back. On a host the browser runs on the user's
+/// computer, so the page returns to that computer's end of the tunnel (`redirectOrigin`), which
+/// leads to this server.
+pub(crate) fn redirect(state: &AppState, input: &Value) -> Result<String, RpcError> {
+    if state.config.client_scoped {
+        let origin = input["redirectOrigin"]
+            .as_str()
+            .and_then(|raw| Url::parse(raw).ok())
+            .filter(|url| {
+                url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                    && url.port().is_some()
+            })
+            .ok_or_else(|| {
+                RpcError::new("Open Saint on the computer that connects to this host to sign in.")
+            })?;
+        return Ok(format!(
+            "{}/oauth/mcp/callback",
+            origin.origin().ascii_serialization()
+        ));
+    }
     let host = state.config.host.trim_matches(['[', ']']);
     let host = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_owned()
     };
-    format!("http://{host}:{}/oauth/mcp/callback", state.config.port)
+    Ok(format!(
+        "http://{host}:{}/oauth/mcp/callback",
+        state.config.port
+    ))
 }
 fn failed() -> RpcError {
     RpcError::new("Could not complete MCP sign-in.")
@@ -58,12 +84,12 @@ fn random() -> String {
 }
 
 pub(super) async fn find(state: &AppState, key: &str, value: &str) -> Result<Value, RpcError> {
-    let bytes =
-        match tokio::fs::read(state.config.state_dir.join("secrets/mcp-connectors.bin")).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
-            Err(_) => return Err(failed()),
-        };
+    let path = super::store_path(state).ok_or_else(failed)?;
+    let bytes = match tokio::fs::read(path).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(_) => return Err(failed()),
+    };
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
@@ -229,7 +255,7 @@ pub(super) async fn begin(
     challenge: &str,
     existing: Value,
 ) -> Result<Value, RpcError> {
-    let redirect = redirect(state);
+    let redirect = redirect(state, input)?;
     let prior = &existing["oauth"];
     let supplied = input.get("clientId").is_some();
     if input.get("clientSecret").is_some() && !supplied {
@@ -339,8 +365,9 @@ pub(super) async fn begin(
         return Err(RpcError::new("Connector changed during sign-in."));
     }
     let mut pending = state.mcp_oauth.pending.lock().map_err(|_| failed())?;
-    pending.retain(|_, p| p.created.elapsed() < TTL && p.url != url);
-    if pending.len() >= 30 {
+    let desktop = state.connector_desktop.clone();
+    pending.retain(|_, p| p.created.elapsed() < TTL && (p.url != url || p.desktop != desktop));
+    if pending.values().filter(|p| p.desktop == desktop).count() >= 30 {
         return Err(RpcError::new("Too many pending connector sign-ins."));
     }
     pending.insert(
@@ -352,6 +379,8 @@ pub(super) async fn begin(
             existing: existing["connectorId"].clone(),
             verifier,
             auth,
+            redirect,
+            desktop,
         },
     );
     // Release the verifier and any client secret even when the browser never returns.
@@ -519,7 +548,6 @@ async fn finish(
         .get("code")
         .filter(|c| !c.is_empty())
         .ok_or_else(failed)?;
-    let redirect = redirect(state);
     let auth = exchange(
         state,
         &pending.auth,
@@ -527,7 +555,7 @@ async fn finish(
             ("grant_type", "authorization_code"),
             ("code", code),
             ("code_verifier", &pending.verifier),
-            ("redirect_uri", &redirect),
+            ("redirect_uri", &pending.redirect),
         ],
     )
     .await?
@@ -595,10 +623,11 @@ pub(crate) async fn callback(
     // Claim the attempt once, before any token exchange. Never reflect raw OAuth errors.
     let pending = query
         .get("state")
-        .filter(|_| available(&state))
         .and_then(|key| state.mcp_oauth.pending.lock().ok()?.remove(key))
-        .filter(|p| p.created.elapsed() < TTL);
-    let Some(pending) = pending else {
+        .filter(|p| p.created.elapsed() < TTL)
+        .map(|p| (super::for_desktop(&state, p.desktop.as_deref()), p))
+        .filter(|(state, _)| available(state));
+    let Some((state, pending)) = pending else {
         return result_page(
             StatusCode::BAD_REQUEST,
             "This sign-in link expired",
@@ -836,7 +865,7 @@ mod tests {
         Arc::get_mut(&mut app.mcp_oauth).unwrap().fixture = Some(origin.clone());
         let router = crate::build_router(app.clone());
         let local_task = tokio::spawn(async move { axum::serve(local, router).await.unwrap() });
-        let callback_url = redirect(&app);
+        let callback_url = redirect(&app, &Value::Null).unwrap();
         let url = Url::parse(&format!("{origin}/mcp")).unwrap();
         let resource = json!({"resource":url.as_str(),"authorization_servers":[origin]});
         let metadata = json!({"issuer":origin,"token_endpoint":format!("{origin}/token"),
@@ -949,6 +978,7 @@ mod tests {
                 caller: None,
                 provider: None,
                 code_mode_connectors: Vec::new(),
+                desktop: None,
                 connectors: vec![(
                     "test_connector".into(),
                     format!(
@@ -1006,7 +1036,7 @@ mod tests {
             .1
             .into_owned();
         let response = browser
-            .get(redirect(&app))
+            .get(redirect(&app, &Value::Null).unwrap())
             .query(&[
                 ("state", nonce.as_str()),
                 ("error", "access_denied"),

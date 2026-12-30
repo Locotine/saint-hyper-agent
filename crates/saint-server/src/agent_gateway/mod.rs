@@ -358,7 +358,7 @@ pub(crate) fn permitted_tools(
     caller: &GatewayCaller,
 ) -> Vec<&'static GatewayTool> {
     let capabilities = caller_capabilities(state, caller);
-    let browser = browser_tools::available();
+    let browser = browser_tools::available(state, &caller.thread_id);
     tools()
         .iter()
         .filter(|tool| capabilities.contains(&tool.required_capability.as_str()))
@@ -382,7 +382,11 @@ pub(crate) fn definitions(state: &AppState, caller: Option<&GatewayCaller>) -> V
         .map(|tool| tool.definition.clone())
         .collect();
     if listed.len() < permitted.len() {
-        listed.push(tool_disclosure::index_definition());
+        listed.push(tool_disclosure::index_definition(
+            permitted
+                .iter()
+                .any(|tool| tool.group == ToolGroup::Browser),
+        ));
         listed.push(tool_disclosure::dispatch_definition());
     }
     listed

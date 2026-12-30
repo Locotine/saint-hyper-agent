@@ -10,6 +10,12 @@ in any provider's configuration. This is separate from Claude Code's own claude.
 per-account MCP configuration, which stay per account. Each machine signs in separately, because
 the store belongs to one Saint home.
 
+Agents on a connected host use the host's connectors, not this computer's. Choose the host at the top
+of **Settings → Connectors** to connect them. The sign-in opens in the browser here and comes back
+through the host's SSH tunnel, so it needs the desktop app, not a paired phone. Each desktop keeps its
+own connectors on a host: `mcp-connectors.<desktop>` in the host's secret store. Only the chats that
+desktop started can use them.
+
 This is the opposite direction of [External MCP](./external-mcp.md), which lets outside agents
 call into Saint.
 

@@ -9,6 +9,7 @@ import { useState } from "react";
 
 import type { AppSettings, ProviderInstanceOption } from "~/appSettings";
 import { refreshProviderInstanceModels } from "~/hooks/useProviderModelCatalog";
+import { useHostId } from "~/hosts/hostScope";
 import { RefreshCwIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
@@ -20,6 +21,7 @@ export function RefreshProviderModelsButton(props: {
   settings: AppSettings;
 }) {
   const queryClient = useQueryClient();
+  const hostId = useHostId();
   const [pending, setPending] = useState(false);
   const accounts = props.accounts.filter((account) => account.enabled);
 
@@ -33,6 +35,7 @@ export function RefreshProviderModelsButton(props: {
           provider: props.provider,
           instanceId: account.instanceId,
           cwd: null,
+          hostId,
           refresh: "now",
         }),
       ),

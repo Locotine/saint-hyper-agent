@@ -11,6 +11,7 @@ import {
   LOCAL_HOST_ID,
   localProjectId,
   localProjectIds,
+  scopeProject,
 } from "@saint/shared/hostId";
 import { useProjectImportDialogStore } from "~/projectImport/projectImportDialogStore";
 // FILE: Sidebar.tsx
@@ -341,6 +342,9 @@ import { ThreadPinToggleButton } from "./ThreadPinToggleButton";
 import { SidebarThreadRowContent } from "./SidebarThreadRowContent";
 import { GroupSettingsDialog } from "./chat/group/GroupSettingsDialog";
 import { SidebarGroupsSurface } from "./SidebarGroupsSurface";
+import { MoveToSpaceMenu } from "./MoveToSpaceMenu";
+import { RemoteHubsSection, useIsRemoteHubRoute } from "./RemoteHubsSection";
+import { isRemoteProjectInSpace, useRemoteProjectSpacesStore } from "../remoteProjectSpacesStore";
 import {
   activateThreadWhenHydrated,
   isGroupThreadRoute,
@@ -402,8 +406,6 @@ import {
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
-  MenuSub,
-  MenuSubTrigger,
   MenuTrigger,
 } from "./ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
@@ -502,10 +504,7 @@ import {
   SIDEBAR_SECTION_LABEL_CLASS_NAME,
 } from "../sidebarRowStyles";
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
-import {
-  ComposerPickerMenuPopup,
-  ComposerPickerMenuSubPopup,
-} from "./chat/ComposerPickerMenuPopup";
+import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
 import { selectSplitView, useSplitViewStore } from "../splitViewStore";
 import { useRightDockStore } from "../rightDockStore";
 import { useTemporaryThreadStore } from "../temporaryThreadStore";
@@ -551,18 +550,11 @@ import { SpaceIcon } from "./SpaceIcon";
 import { SpaceProjectPickerDialog } from "./SpaceProjectPickerDialog";
 import { PROJECT_SPACE_DRAG_MIME, SpaceSwitcher, type SpaceActivityTone } from "./SpaceSwitcher";
 import {
-  SIDEBAR_CONTEXT_MENU_ICON_CLASS_NAME,
   SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME,
   SIDEBAR_CONTEXT_MENU_PANEL_CLASS_NAME,
   SidebarContextMenuIcon,
 } from "./sidebarContextMenuStyles";
-import {
-  VOID_SPACE_KEY,
-  spaceDisplayIcon,
-  spaceDisplayName,
-  spaceKey,
-  resolveActiveSpaceId,
-} from "../lib/spaceGrouping";
+import { spaceDisplayIcon, spaceDisplayName, resolveActiveSpaceId } from "../lib/spaceGrouping";
 import { isSidechatThread } from "@saint/shared/sidechatThread";
 
 // Central glyphs for the sidebar section-header buttons (expand/collapse, sort, add).
@@ -609,7 +601,6 @@ type ProjectContextMenuState = {
 // Sidebar right-click menus (project rows, Space tabs) share one chrome; see
 // sidebarContextMenuStyles.
 const PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME = SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME;
-const PROJECT_CONTEXT_MENU_ICON_CLASS_NAME = SIDEBAR_CONTEXT_MENU_ICON_CLASS_NAME;
 
 function ProjectContextMenuIcon({ icon }: { icon: LucideIcon }) {
   return <SidebarContextMenuIcon icon={icon} />;
@@ -1595,6 +1586,7 @@ export default function Sidebar() {
   const hasRemoteHosts = remoteSshState ? remoteHostRows(remoteSshState).length > 0 : false;
   const remoteChatNeedsAnswer = useRemoteChatNeedsAnswer();
   const remotePinnedThreads = useRemotePinnedThreads();
+  const spaceByRemoteProjectId = useRemoteProjectSpacesStore((store) => store.spaceByProjectId);
   const remoteSnoozedThreads = useRemoteSnoozedThreads();
   const projects = useStore((store) => store.projects);
   const spaces = useStore((store) => store.spaces);
@@ -2412,8 +2404,10 @@ export default function Sidebar() {
     : null;
   // Use the list's validated containers and member index: a hub worker's projectId
   // points at its execution repo, which must not move its chat out of Hubs.
+  const isOnRemoteHubRoute = useIsRemoteHubRoute(routeThreadId);
   const isOnGroups =
     isOnGroupsRoute ||
+    isOnRemoteHubRoute ||
     isGroupThreadRoute({
       threadId: routeThreadId,
       projectId: activeRouteProjectId,
@@ -5501,7 +5495,15 @@ export default function Sidebar() {
 
   function renderPinnedThreadsSection() {
     // Connected hosts' pinned threads list after this computer's, on the Threads surface.
-    const hostPinnedThreads = isOnGroups ? [] : remotePinnedThreads;
+    const hostPinnedThreads = isOnGroups
+      ? []
+      : remotePinnedThreads.filter(({ hostId, projectId }) =>
+          isRemoteProjectInSpace(
+            spaceByRemoteProjectId[scopeProject(hostId, projectId)],
+            activeSpaceId,
+            spaces,
+          ),
+        );
     if (pinnedThreads.length === 0 && hostPinnedThreads.length === 0) {
       return null;
     }
@@ -7296,21 +7298,30 @@ export default function Sidebar() {
                   ) : null}
 
                   {isOnGroups ? (
-                    <SidebarGroupsSurface
-                      groupProjects={groupProjects}
-                      projectSidebarDataById={groupProjectSidebarDataById}
-                      threadsHydrated={threadsHydrated}
-                      visualActiveThreadId={visualActiveSidebarThreadId}
-                      threadSortMenuProps={threadSortMenuProps}
-                      renderThreadRow={renderThreadRow}
-                      renderListSectionHeader={renderListSectionHeader}
-                      renderPinnedThreadsSection={renderPinnedThreadsSection}
-                      onOpenThread={activateThreadFromSidebarIntent}
-                      onOpenGroupSettings={(projectId, mode, options) => {
-                        setProjectAgentDialogState({ projectId, mode, ...options });
-                      }}
-                      onProjectContextMenu={handleProjectContextMenu}
-                    />
+                    <>
+                      <SidebarGroupsSurface
+                        groupProjects={groupProjects}
+                        projectSidebarDataById={groupProjectSidebarDataById}
+                        threadsHydrated={threadsHydrated}
+                        visualActiveThreadId={visualActiveSidebarThreadId}
+                        threadSortMenuProps={threadSortMenuProps}
+                        renderThreadRow={renderThreadRow}
+                        renderListSectionHeader={renderListSectionHeader}
+                        renderPinnedThreadsSection={renderPinnedThreadsSection}
+                        onOpenThread={activateThreadFromSidebarIntent}
+                        onOpenGroupSettings={(projectId, mode, options) => {
+                          setProjectAgentDialogState({ projectId, mode, ...options });
+                        }}
+                        onProjectContextMenu={handleProjectContextMenu}
+                      />
+                      {remoteSshState && hasRemoteHosts ? (
+                        <RemoteHubsSection
+                          state={remoteSshState}
+                          activeThreadParam={routeThreadId}
+                          renderListSectionHeader={renderListSectionHeader}
+                        />
+                      ) : null}
+                    </>
                   ) : activityViewEnabled ? (
                     <SidebarGroup className="px-1.5 py-1.5">
                       <SidebarActivityView
@@ -7451,7 +7462,10 @@ export default function Sidebar() {
                         <>
                           <SidebarAreaLabel label="Remote" className="mt-4" />
                           <SidebarMenu className="gap-3">
-                            <RemoteHostProjects state={remoteSshState} />
+                            <RemoteHostProjects
+                              state={remoteSshState}
+                              spaces={{ activeSpaceId, all: spaces, voidSpace }}
+                            />
                           </SidebarMenu>
                         </>
                       ) : null}
@@ -7691,99 +7705,62 @@ export default function Sidebar() {
             isRunning: projectContextMenuIsRunning,
             hasOpenServer: projectContextMenuHasOpenServer,
           }}
-          local={{
-            hasArchivableThreads: projectContextMenuHasArchivableThreads,
-            moveToSpace: (
-              <MenuSub keepOpenOnFocusOut>
-                <MenuSubTrigger className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}>
-                  {/* The glyph is the project's current space, so the row doubles as a
-                      read-out of where it lives today. It wears the same secondary tone
-                      as every other leading glyph in this menu. */}
-                  <span className={PROJECT_CONTEXT_MENU_ICON_CLASS_NAME}>
-                    <SpaceIcon
-                      icon={spaceDisplayIcon(projectContextMenuProject.spaceId, spaces, voidSpace)}
-                    />
+          local={{ hasArchivableThreads: projectContextMenuHasArchivableThreads }}
+          moveToSpace={
+            <MoveToSpaceMenu
+              value={projectContextMenuProject.spaceId ?? null}
+              spaces={spaces}
+              voidSpace={voidSpace}
+              onSelect={(spaceId) =>
+                void handleMoveProjectToSpace(projectContextMenuProject.id, spaceId ?? null)
+              }
+              onNewSpace={() => {
+                const projectId = projectContextMenuProject.id;
+                setProjectContextMenuState(null);
+                openSpaceCreator(projectId);
+              }}
+            />
+          }
+          coordinator={
+            isGroupContainerProject(projectContextMenuProject, {
+              homeDir,
+              chatWorkspaceRoot,
+              studioWorkspaceRoot,
+              groupsWorkspaceRoot,
+            }) && summaryFor(projectContextMenuState.projectId)?.configured ? (
+              <>
+                <MenuItem
+                  className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
+                  onClick={() =>
+                    void handleProjectContextMenuAction(
+                      projectContextMenuState.projectId,
+                      "edit-project-agent",
+                    )
+                  }
+                >
+                  <ProjectContextMenuIcon icon={BotIcon} />
+                  <span>Edit coordinator</span>
+                </MenuItem>
+                <MenuItem
+                  className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
+                  onClick={() =>
+                    void handleProjectContextMenuAction(
+                      projectContextMenuState.projectId,
+                      "toggle-pin-project-agent",
+                    )
+                  }
+                >
+                  <ProjectContextMenuIcon icon={PinIcon} />
+                  <span>
+                    {pinActionLabel(
+                      "coordinator",
+                      pinnedProjectAgentIdSet.has(projectContextMenuState.projectId),
+                    )}
                   </span>
-                  <span>Move to space</span>
-                </MenuSubTrigger>
-                <ComposerPickerMenuSubPopup className="min-w-48">
-                  <MenuRadioGroup
-                    value={spaceKey(projectContextMenuProject.spaceId ?? null)}
-                    onValueChange={(value) => {
-                      void handleMoveProjectToSpace(
-                        projectContextMenuProject.id,
-                        value === VOID_SPACE_KEY ? null : SpaceId.makeUnsafe(value),
-                      );
-                    }}
-                  >
-                    <MenuRadioItem value={VOID_SPACE_KEY}>
-                      <SpaceIcon icon={voidSpace.icon} className="size-3.5" />
-                      <span className="min-w-0 truncate">{voidSpace.name}</span>
-                    </MenuRadioItem>
-                    {spaces.map((space) => (
-                      <MenuRadioItem key={space.id} value={space.id}>
-                        <SpaceIcon icon={space.icon} className="size-3.5" />
-                        <span className="min-w-0 truncate">{space.name}</span>
-                      </MenuRadioItem>
-                    ))}
-                  </MenuRadioGroup>
-                  <MenuSeparator />
-                  <MenuItem
-                    className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
-                    onClick={() => {
-                      const projectId = projectContextMenuProject.id;
-                      setProjectContextMenuState(null);
-                      openSpaceCreator(projectId);
-                    }}
-                  >
-                    <span className={PROJECT_CONTEXT_MENU_ICON_CLASS_NAME}>
-                      <AddPlusIcon />
-                    </span>
-                    <span>New space…</span>
-                  </MenuItem>
-                </ComposerPickerMenuSubPopup>
-              </MenuSub>
-            ),
-            coordinator:
-              isGroupContainerProject(projectContextMenuProject, {
-                homeDir,
-                chatWorkspaceRoot,
-                studioWorkspaceRoot,
-                groupsWorkspaceRoot,
-              }) && summaryFor(projectContextMenuState.projectId)?.configured ? (
-                <>
-                  <MenuItem
-                    className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
-                    onClick={() =>
-                      void handleProjectContextMenuAction(
-                        projectContextMenuState.projectId,
-                        "edit-project-agent",
-                      )
-                    }
-                  >
-                    <ProjectContextMenuIcon icon={BotIcon} />
-                    <span>Edit coordinator</span>
-                  </MenuItem>
-                  <MenuItem
-                    className={PROJECT_CONTEXT_MENU_ITEM_CLASS_NAME}
-                    onClick={() =>
-                      void handleProjectContextMenuAction(
-                        projectContextMenuState.projectId,
-                        "toggle-pin-project-agent",
-                      )
-                    }
-                  >
-                    <ProjectContextMenuIcon icon={PinIcon} />
-                    <span>
-                      {pinActionLabel(
-                        "coordinator",
-                        pinnedProjectAgentIdSet.has(projectContextMenuState.projectId),
-                      )}
-                    </span>
-                  </MenuItem>
-                </>
-              ) : null,
-          }}
+                </MenuItem>
+              </>
+            ) : null
+          }
         />
       ) : null}
 

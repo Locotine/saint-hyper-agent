@@ -303,6 +303,7 @@ mod tests {
                 writable: false,
                 connectors: Vec::new(),
                 code_mode_connectors: Vec::new(),
+                desktop: None,
                 caller: None,
                 provider: None,
             },

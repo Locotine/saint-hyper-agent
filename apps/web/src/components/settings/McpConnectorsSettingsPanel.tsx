@@ -13,6 +13,7 @@ import {
   type McpConnectorPreset,
   normalizeMcpConnectorUrl,
 } from "@saint/shared/mcpConnectors";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type FormEvent,
@@ -41,6 +42,9 @@ import { SearchInput } from "~/components/ui/search-input";
 import { toastManager } from "~/components/ui/toast";
 import { AddPlusIcon, EllipsisIcon } from "~/lib/icons";
 import { MCP_CONNECTORS_QUERY_KEY, mcpConnectorsQueryOptions } from "~/lib/mcpConnectorsReactQuery";
+import { projectApiFor } from "~/lib/projectReactQuery";
+import { useHostId } from "~/hosts/hostScope";
+import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
 import { ensureLocalNativeApi } from "~/nativeApi";
 
 import { McpConnectorConnectDialog, type McpConnectorTarget } from "./McpConnectorConnectDialog";
@@ -257,19 +261,23 @@ function AddCustomConnectorDialog(props: {
 
 export function McpConnectorsSettingsPanel(props: { active: boolean }) {
   const queryClient = useQueryClient();
+  const hostId = useHostId();
+  const alias = useRemoteHostAlias(hostId);
+  const isHost = hostId !== LOCAL_HOST_ID;
+  const place = isHost ? (alias ?? "this host") : "this computer";
   const [target, setTarget] = useState<McpConnectorTarget | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
 
   const connectorsQuery = useQuery({
-    ...mcpConnectorsQueryOptions(),
+    ...mcpConnectorsQueryOptions(hostId),
     enabled: props.active,
   });
 
   const disconnectMutation = useMutation({
     mutationFn: (connectorId: string) =>
-      ensureLocalNativeApi().server.disconnectMcpConnector({ connectorId }),
+      projectApiFor(hostId).server.disconnectMcpConnector({ connectorId }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: MCP_CONNECTORS_QUERY_KEY }),
     onError: (error) =>
       toastManager.add({
@@ -294,7 +302,7 @@ export function McpConnectorsSettingsPanel(props: { active: boolean }) {
 
   const disconnect = async (connector: McpConnector) => {
     const confirmed = await ensureLocalNativeApi().dialogs.confirm(
-      `Disconnect ${connector.name}?\nAgents lose its tools, and Saint deletes its sign-in from this computer.`,
+      `Disconnect ${connector.name}?\nAgents lose its tools, and Saint deletes its sign-in from ${place}.`,
     );
     if (confirmed) disconnectMutation.mutate(connector.connectorId);
   };
@@ -401,13 +409,14 @@ export function McpConnectorsSettingsPanel(props: { active: boolean }) {
       ) : null}
 
       <p className="px-3 text-ui-sm text-muted-foreground">
-        Agents in new chats can use the services you connect here. Antigravity doesn't support
-        connectors yet.
+        Agents in new chats{isHost ? ` on ${place}` : ""} can use the services you connect here.
+        Antigravity doesn't support connectors yet.
       </p>
 
       <AddCustomConnectorDialog open={addOpen} onOpenChange={setAddOpen} onSubmit={addCustom} />
       <McpConnectorConnectDialog
         target={target}
+        place={place}
         onOpenChange={(open) => {
           if (!open) setTarget(null);
         }}

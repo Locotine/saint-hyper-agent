@@ -5,7 +5,7 @@
 // Layer: Sidebar UI
 // Exports: RemoteThreadRow, HostLabel, useRemotePinnedThreads, useRemoteSnoozedThreads
 
-import type { ThreadId } from "@saint/contracts";
+import type { ProjectId, ThreadId } from "@saint/contracts";
 import { isGenericChatThreadTitle } from "@saint/shared/chatThreads";
 import {
   LOCAL_HOST_ID,
@@ -384,6 +384,7 @@ function summarizeRemoteChildren(hostId: HostId, children: RowChildren) {
 
 export interface RemotePinnedThread {
   readonly hostId: HostId;
+  readonly projectId: ProjectId;
   readonly thread: RemoteCatalogThread;
 }
 
@@ -393,6 +394,7 @@ const live = (summary: SidebarThreadSummary | undefined): summary is SidebarThre
 
 const entry = (hostId: HostId, summary: SidebarThreadSummary): RemotePinnedThread => ({
   hostId,
+  projectId: summary.projectId,
   thread: {
     id: summary.id,
     title: summary.title,

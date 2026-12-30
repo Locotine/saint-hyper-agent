@@ -85,6 +85,8 @@ pub(crate) struct Grant {
     /// `(server name, connector id)` of every connector connected when the token was minted;
     /// Code Mode reaches them, read-only unless the session has full access.
     pub code_mode_connectors: Vec<(String, String)>,
+    /// The desktop that owns the thread, on a host that serves several; its connectors apply.
+    pub desktop: Option<Arc<str>>,
     /// The provider turn this token was minted for; agent gateway tools act as it.
     pub caller: Option<crate::agent_gateway::GatewayCaller>,
     /// The provider whose session the token was minted for.
@@ -615,6 +617,7 @@ mod tests {
             writable: false,
             connectors: Vec::new(),
             code_mode_connectors: Vec::new(),
+            desktop: None,
             caller: None,
             provider: None,
         };
@@ -707,6 +710,7 @@ mod tests {
             writable: true,
             connectors: Vec::new(),
             code_mode_connectors: Vec::new(),
+            desktop: None,
             caller: Some(caller),
             provider: None,
         };

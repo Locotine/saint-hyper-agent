@@ -15,8 +15,8 @@ import {
 import { LIBRARY_UPLOAD_ROUTE_PATH } from "@saint/shared/binaryTransfer";
 import { useEffect, useRef, useState } from "react";
 
-import { resolveWsHttpUrl } from "~/lib/wsHttpUrl";
-import { readLocalNativeApi } from "~/nativeApi";
+import { apiFor, useHostId } from "~/hosts/hostScope";
+import { resolveHostHttpUrl } from "~/lib/wsHttpUrl";
 
 const ROOT_DIRECTORY = "";
 
@@ -30,14 +30,13 @@ const libraryUploadErrorMessage = (payload: unknown, status: number) => {
   return typeof message === "string" ? message : `Library upload failed with status ${status}.`;
 };
 
-type NativeLibraryApi = NonNullable<
-  ReturnType<typeof readLocalNativeApi>
->["projectAgent"]["library"];
+type NativeLibraryApi = NonNullable<ReturnType<typeof apiFor>>["projectAgent"]["library"];
 
 export function useGroupLibrary(input: {
   readonly projectId: ProjectId | null;
   readonly enabled: boolean;
 }) {
+  const hostId = useHostId();
   const [root, setRoot] = useState<string | null>(null);
   const [entriesByDir, setEntriesByDir] = useState<ReadonlyMap<string, readonly LibraryEntry[]>>(
     new Map(),
@@ -58,7 +57,7 @@ export function useGroupLibrary(input: {
   // directory already fetched (including collapsed ones) is re-listed and
   // replaced as each result arrives.
   const load = () => {
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     const projectId = projectIdRef.current;
     if (!input.enabled || !projectId || !api?.projectAgent) return;
     if (refreshInFlightRef.current !== null) {
@@ -107,7 +106,7 @@ export function useGroupLibrary(input: {
     // A mutation in flight for the previous project must not leave the busy
     // flag stuck on the new one.
     setBusy(false);
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     if (!input.enabled || !projectId || !api?.projectAgent) {
       setRoot(null);
       setEntriesByDir(new Map());
@@ -159,10 +158,10 @@ export function useGroupLibrary(input: {
         setError(libraryErrorMessage(cause, "Failed to load the library."));
       }
     })();
-  }, [input.enabled, input.projectId]);
+  }, [hostId, input.enabled, input.projectId]);
 
   const loadDirectory = async (relativePath: string | undefined) => {
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     const projectId = projectIdRef.current;
     if (!api?.projectAgent || !projectId) return false;
     const dir = relativePath ?? ROOT_DIRECTORY;
@@ -195,7 +194,7 @@ export function useGroupLibrary(input: {
   };
 
   const refreshStatus = async (projectId: ProjectId) => {
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     if (!api?.projectAgent) return;
     const nextStatus = await api.projectAgent.library.status({ projectId }).catch(() => null);
     if (nextStatus && projectIdRef.current === projectId) setStatus(nextStatus);
@@ -204,7 +203,7 @@ export function useGroupLibrary(input: {
   const runMutation = async (
     work: (library: NativeLibraryApi, projectId: ProjectId) => Promise<void>,
   ) => {
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     const projectId = projectIdRef.current;
     if (!api?.projectAgent || !projectId) return false;
     setBusy(true);
@@ -254,7 +253,7 @@ export function useGroupLibrary(input: {
     });
 
   const history = async (relativePath?: string) => {
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     const projectId = projectIdRef.current;
     if (!api?.projectAgent || !projectId) return [] as readonly LibraryCommit[];
     const historyArgs = relativePath === undefined ? { projectId } : { projectId, relativePath };
@@ -279,10 +278,10 @@ export function useGroupLibrary(input: {
     if (!projectId) return false;
     const params = new URLSearchParams({ projectId, name: file.name });
     if (relativeDirectory) params.set("relativePath", relativeDirectory);
-    const url = resolveWsHttpUrl(`${LIBRARY_UPLOAD_ROUTE_PATH}?${params.toString()}`);
     setBusy(true);
     let succeeded = false;
     try {
+      const url = resolveHostHttpUrl(hostId, `${LIBRARY_UPLOAD_ROUTE_PATH}?${params.toString()}`);
       const response = await fetch(url, {
         method: "POST",
         credentials: "include",

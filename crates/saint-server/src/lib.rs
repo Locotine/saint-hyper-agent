@@ -13,6 +13,7 @@ pub mod attachment_cleanup;
 pub mod auth;
 mod background_compaction;
 mod bounded_command;
+mod browser_relay;
 pub mod client_access;
 mod computer;
 pub mod config;
@@ -240,7 +241,11 @@ pub struct AppState {
     /// Upstream sessions and tool lists of MCP connectors, for Code Mode.
     connector_bridge: Arc<agent_gateway::code_mode::ConnectorBridge>,
     mcp_oauth: Arc<rpc::server_and_provider::mcp::oauth::Runtime>,
+    /// The desktop whose MCP connectors apply, on a host that serves several; set only on the
+    /// copies that `mcp::for_desktop` makes.
+    connector_desktop: Option<Arc<str>>,
     computer: Arc<computer::Computer>,
+    pub(crate) browser_relay: Arc<browser_relay::BrowserRelay>,
 }
 
 pub struct UiSyncState {
@@ -454,6 +459,8 @@ impl AppState {
             claude_processes: Default::default(),
             connector_bridge: Default::default(),
             mcp_oauth: Default::default(),
+            connector_desktop: None,
+            browser_relay: Default::default(),
             computer: Default::default(),
         }
     }

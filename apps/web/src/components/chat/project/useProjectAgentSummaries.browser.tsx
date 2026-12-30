@@ -15,8 +15,9 @@ const harness = vi.hoisted(() => ({
   unsubscribe: vi.fn(async () => undefined),
   listeners: new Set<(event: ProjectAgentStreamEvent) => void>(),
 }));
-vi.mock("~/nativeApi", () => ({
-  readLocalNativeApi: () => ({
+vi.mock("~/nativeApi", () => {
+  // One object for the connection's lifetime, like the real one.
+  const api = {
     projectAgent: {
       listSummaries: harness.listSummaries,
       getOverview: harness.getOverview,
@@ -27,8 +28,9 @@ vi.mock("~/nativeApi", () => ({
         return () => harness.listeners.delete(listener);
       },
     },
-  }),
-}));
+  };
+  return { readLocalNativeApi: () => api };
+});
 
 import {
   loadProjectAgentSummaries,

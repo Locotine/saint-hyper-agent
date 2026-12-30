@@ -16,7 +16,7 @@ import {
   type ThreadId,
 } from "@saint/contracts";
 import { automationRequiresTargetThread } from "@saint/shared/automationMode";
-import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, scopeProject, type HostId } from "@saint/shared/hostId";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -25,7 +25,8 @@ import {
   resolveSelectableProviderInstanceId,
   useAppSettings,
 } from "~/appSettings";
-import type { Thread } from "~/types";
+import type { Project, Thread } from "~/types";
+import { HostName } from "~/components/HostName";
 import {
   ComposerPickerMenuPopup,
   ComposerPickerMenuSubPopup,
@@ -95,7 +96,7 @@ import {
 import { useHostId } from "~/hosts/hostScope";
 import { hostStores } from "~/hosts/hostStores";
 import { hostScopedQueryKey } from "~/hosts/viewedHost";
-import { ClockIcon, FolderIcon, SkillCubeIcon, WorktreeIcon } from "~/lib/icons";
+import { ClockIcon, FolderIcon, ServerIcon, SkillCubeIcon, WorktreeIcon } from "~/lib/icons";
 import { CentralIcon } from "~/lib/central-icons";
 import { resolveRuntimeModelDescriptor } from "~/components/chat/runtimeModelCapabilities";
 import { resolveProviderDiscoveryCwd } from "~/lib/providerDiscovery";
@@ -871,10 +872,17 @@ export function reconcileAutomationFormAutoModeSupport(
     : form;
 }
 
+/** The projects of one computer, for the create dialog's project menu. */
+export interface AutomationProjectGroup {
+  readonly hostId: HostId;
+  readonly projects: readonly Project[];
+}
 export function AutomationDialog({
   open,
   form,
   projects,
+  projectGroups,
+  onChooseHostProject,
   threads,
   warnings: warningsProp,
   acknowledgedWarningIds: acknowledgedWarningIdsProp,
@@ -887,6 +895,10 @@ export function AutomationDialog({
   readonly open: boolean;
   readonly form: AutomationFormState;
   readonly projects: ReturnType<typeof useStore.getState>["projects"];
+  /** Projects of every computer the automation may run on; without it only `projects` is offered. */
+  readonly projectGroups?: readonly AutomationProjectGroup[] | undefined;
+  /** A project on another computer than the one this dialog now renders for. */
+  readonly onChooseHostProject?: ((hostId: HostId, project: Project) => void) | undefined;
   readonly threads: ReadonlyArray<
     Pick<Thread, "id" | "projectId" | "title" | "sidechatSourceThreadId" | "sidechatContext">
   >;
@@ -898,6 +910,7 @@ export function AutomationDialog({
   readonly onSubmit: () => void;
   readonly busy: boolean;
 }) {
+  const hostId = useHostId();
   const warnings: readonly AutomationDraftWarning[] = warningsProp ?? [];
   const acknowledgedWarningIds: ReadonlySet<AutomationDraftWarningId> =
     acknowledgedWarningIdsProp ?? new Set<AutomationDraftWarningId>();
@@ -937,6 +950,7 @@ export function AutomationDialog({
     includeHourly: false,
   });
 
+  const projectMenuGroups = projectGroups ?? [{ hostId, projects }];
   const chooseProject = (projectId: string) => {
     const targetStillMatches =
       form.targetThreadId.length > 0 &&
@@ -1097,18 +1111,49 @@ export function AutomationDialog({
 
             <Menu>
               <MenuTrigger render={<Button variant="ghost" size="sm" className={CHIP_CLASS} />}>
-                <FolderIcon className="size-4" />
+                {hostId === LOCAL_HOST_ID ? (
+                  <FolderIcon className="size-4" />
+                ) : (
+                  <ServerIcon className="size-4" />
+                )}
                 <span className="max-w-[10rem] truncate">
                   {selectedProject?.name ?? "Select project"}
                 </span>
                 <CentralIcon name="chevron-down-small" className="size-3.5 opacity-60" />
               </MenuTrigger>
               <ComposerPickerMenuPopup align="start" className="w-56">
-                <MenuRadioGroup value={form.projectId} onValueChange={chooseProject}>
-                  {projects.map((project) => (
-                    <MenuRadioItem key={project.id} value={project.id}>
-                      <span className="truncate">{project.name}</span>
-                    </MenuRadioItem>
+                <MenuRadioGroup
+                  value={
+                    form.projectId ? scopeProject(hostId, form.projectId as Project["id"]) : ""
+                  }
+                  onValueChange={(value: string) => {
+                    for (const group of projectMenuGroups) {
+                      const project = group.projects.find(
+                        (candidate) => scopeProject(group.hostId, candidate.id) === value,
+                      );
+                      if (!project) continue;
+                      if (group.hostId === hostId) chooseProject(project.id);
+                      else onChooseHostProject?.(group.hostId, project);
+                      return;
+                    }
+                  }}
+                >
+                  {projectMenuGroups.map((group) => (
+                    <MenuGroup key={group.hostId}>
+                      {projectMenuGroups.length > 1 ? (
+                        <MenuGroupLabel>
+                          <HostName hostId={group.hostId} />
+                        </MenuGroupLabel>
+                      ) : null}
+                      {group.projects.map((project) => (
+                        <MenuRadioItem
+                          key={project.id}
+                          value={scopeProject(group.hostId, project.id)}
+                        >
+                          <span className="truncate">{project.name}</span>
+                        </MenuRadioItem>
+                      ))}
+                    </MenuGroup>
                   ))}
                 </MenuRadioGroup>
               </ComposerPickerMenuPopup>

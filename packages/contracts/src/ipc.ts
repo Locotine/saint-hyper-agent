@@ -6,6 +6,7 @@ import type {
   EditorDebugSnapshot,
 } from "./editorDebug";
 import type { EditorIntelligenceInput, EditorIntelligenceResult } from "./editorIntelligence";
+import type { BrowserRelayOutcome, BrowserRelayRequest } from "./browserRelay";
 import type { GitLabAuthStartLoginInput, GitLabAuthStatus } from "./gitLabAuth";
 import { Schema } from "effect";
 import type {
@@ -45,6 +46,7 @@ import type {
   McpConnectorDisconnectInput,
   McpConnectorDisconnectResult,
   McpConnectorSetup,
+  McpConnectorSetupInput,
 } from "./mcpConnectors";
 import type {
   AutomationCancelRunInput,
@@ -1305,6 +1307,9 @@ export interface DesktopBridge {
   };
   browser: BrowserControlMethods & {
     annotations: BrowserAnnotationMethods;
+    /** Runs a `browser_*` tool call of an agent on a connected host, in the thread's own tabs. */
+    runHostTool?: (input: Omit<BrowserRelayRequest, "type">) => Promise<BrowserRelayOutcome>;
+    cancelHostTool?: (requestId: string) => Promise<void>;
     onBrowserUseOpenPanelRequest: (
       listener: (request: BrowserUseOpenPanelRequest) => void,
     ) => () => void;
@@ -1608,7 +1613,7 @@ export interface NativeApi {
     disconnectMcpConnector: (
       input: McpConnectorDisconnectInput,
     ) => Promise<McpConnectorDisconnectResult>;
-    getMcpConnectorSetup: () => Promise<McpConnectorSetup>;
+    getMcpConnectorSetup: (input: McpConnectorSetupInput) => Promise<McpConnectorSetup>;
     refreshProviders: () => Promise<ServerRefreshProvidersResult>;
     updateProvider: (input: ServerProviderUpdateInput) => Promise<ServerProviderUpdateResult>;
     listWorktrees: () => Promise<ServerListWorktreesResult>;

@@ -44,6 +44,7 @@ import {
   AutomationStreamEvent,
   AutomationUpdateInput,
 } from "./automation";
+import { BrowserRelayAnswerInput, BrowserRelayEvent } from "./browserRelay";
 import { TodoCreateInput, TodoDeleteInput, TodoStreamEvent, TodoUpdateInput } from "./todo";
 import {
   UI_SYNC_WS_CHANNELS,
@@ -263,7 +264,11 @@ import {
   ExternalMcpRefreshPairingInput,
   ExternalMcpRevokeIntegrationInput,
 } from "./externalMcp";
-import { McpConnectorConnectInput, McpConnectorDisconnectInput } from "./mcpConnectors";
+import {
+  McpConnectorConnectInput,
+  McpConnectorDisconnectInput,
+  McpConnectorSetupInput,
+} from "./mcpConnectors";
 import {
   GitHubProjectProvisionInput,
   GitHubProjectProvisionProgressEvent,
@@ -466,6 +471,10 @@ export const WS_METHODS = {
   todoUpdate: "todo.update",
   todoDelete: "todo.delete",
   subscribeTodoEvents: "todo.subscribe",
+
+  // The desktop app's browser, for agents on a connected host
+  subscribeBrowserRelay: "browserRelay.subscribe",
+  browserRelayAnswer: "browserRelay.answer",
   projectAgentGetOverview: "projectAgent.getOverview",
   projectAgentListSummaries: "projectAgent.listSummaries",
   projectAgentConfigure: "projectAgent.configure",
@@ -511,6 +520,7 @@ export const WS_METHODS = {
 export const WS_CHANNELS = {
   automationEvent: "automation.event",
   todoEvent: "todo.event",
+  browserRelayEvent: "browserRelay.event",
   gitActionProgress: "git.actionProgress",
   gitWorktreeSetupProgress: "git.worktreeSetupProgress",
   projectProvisionProgress: "project.provisionProgress",
@@ -742,7 +752,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.serverListMcpConnectors, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverConnectMcpConnector, McpConnectorConnectInput),
   tagRequestBody(WS_METHODS.serverDisconnectMcpConnector, McpConnectorDisconnectInput),
-  tagRequestBody(WS_METHODS.serverGetMcpConnectorSetup, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.serverGetMcpConnectorSetup, McpConnectorSetupInput),
   tagRequestBody(WS_METHODS.serverListWorktrees, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverListLocalServers, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverStopLocalServer, ServerStopLocalServerInput),
@@ -795,6 +805,8 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.todoUpdate, TodoUpdateInput),
   tagRequestBody(WS_METHODS.todoDelete, TodoDeleteInput),
   tagRequestBody(WS_METHODS.subscribeTodoEvents, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.subscribeBrowserRelay, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.browserRelayAnswer, BrowserRelayAnswerInput),
 
   // Multi-device UI sync & presence methods
   tagRequestBody(UI_SYNC_WS_METHODS.getSnapshot, Schema.Struct({})),
@@ -883,6 +895,7 @@ export interface WsPushPayloadByChannel {
   readonly [WS_CHANNELS.serverSettingsUpdated]: typeof ServerSettingsUpdatedPayload.Type;
   readonly [WS_CHANNELS.automationEvent]: typeof AutomationStreamEvent.Type;
   readonly [WS_CHANNELS.todoEvent]: typeof TodoStreamEvent.Type;
+  readonly [WS_CHANNELS.browserRelayEvent]: typeof BrowserRelayEvent.Type;
   readonly [UI_SYNC_WS_CHANNELS.event]: UiSyncStreamEvent;
   readonly [WS_CHANNELS.projectAgentEvent]: typeof ProjectAgentStreamEvent.Type;
   readonly [WS_CHANNELS.gitActionProgress]: typeof GitActionProgressEvent.Type;
@@ -937,6 +950,10 @@ export const WsPushAutomationEvent = makeWsPushSchema(
   AutomationStreamEvent,
 );
 export const WsPushTodoEvent = makeWsPushSchema(WS_CHANNELS.todoEvent, TodoStreamEvent);
+export const WsPushBrowserRelayEvent = makeWsPushSchema(
+  WS_CHANNELS.browserRelayEvent,
+  BrowserRelayEvent,
+);
 export const WsPushUiSyncEvent = makeWsPushSchema(UI_SYNC_WS_CHANNELS.event, UiSyncStreamEvent);
 export const WsPushProjectAgentEvent = makeWsPushSchema(
   WS_CHANNELS.projectAgentEvent,
@@ -986,6 +1003,7 @@ export const WsPushChannelSchema = Schema.Literals([
   WS_CHANNELS.serverSettingsUpdated,
   WS_CHANNELS.automationEvent,
   WS_CHANNELS.todoEvent,
+  WS_CHANNELS.browserRelayEvent,
   UI_SYNC_WS_CHANNELS.event,
   WS_CHANNELS.projectAgentEvent,
   WS_CHANNELS.terminalEvent,
@@ -1007,6 +1025,7 @@ export const WsPush = Schema.Union([
   WsPushServerSettingsUpdated,
   WsPushAutomationEvent,
   WsPushTodoEvent,
+  WsPushBrowserRelayEvent,
   WsPushUiSyncEvent,
   WsPushProjectAgentEvent,
   WsPushGitActionProgress,

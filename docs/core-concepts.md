@@ -200,6 +200,13 @@ The folder set is fixed when the project is created. Git actions, checkpoint dif
 cover only the primary folder. Edits in additional folders must be reviewed and
 recovered in those folders separately.
 
+### Projects on a connected host
+
+A host's projects list in every Space until you choose **Move to space** in their right-click menu.
+The choice is kept on this computer and is not sent to the host. In a new chat, the project picker
+offers the projects of this computer and of every connected host. The chat moves to the computer that
+has the project, and what you typed goes along.
+
 ## Tasks and turns
 
 A task is the durable container for one objective.
@@ -460,6 +467,15 @@ Saint supplies the shared workspace around it:
 Each task owns a provider session. Available models and controls can differ because Saint discovers
 capabilities from the installed runtime and account.
 
+### The in-app browser and agents on a connected host
+
+While the desktop app is connected, agents in your chats on a host can use the in-app browser of this
+computer. Its tabs belong to the chat, as they do for a local one. An address such as
+`localhost:5173` means the host: Saint forwards the port and opens it here. The browser holds the
+sign-ins you made in it, so an agent on the host can act as you on those sites. Connect only to hosts
+you trust. Other desktops on the same host cannot use your browser, and without the desktop app the
+agents get no browser tools.
+
 ### Remote MCP connectors on the standalone Rust server
 
 The server checks a public HTTPS endpoint with an MCP initialization request. When sign-in
@@ -472,7 +488,7 @@ turns outside plan mode. Disconnecting blocks new requests through the proxy. A 
 access expires when the turn ends.
 
 Only the owner can manage connectors on a loopback-only server without a public URL.
-Client-scoped servers do not share connectors. Only the local proxy reads access tokens
+On a connected host each desktop has its own connectors, for its own chats only. Only the local proxy reads access tokens
 from the app's secret store. It refreshes expiring tokens and retries once after a 401.
 A rejected grant requires signing in again. Disconnect removes the local entry first,
 then requests revocation if the issuer advertises a revocation endpoint.

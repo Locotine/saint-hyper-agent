@@ -46,8 +46,8 @@ use crate::backend::{
 };
 use crate::browser::{
     BrowserAnnotationsExchangeInput, BrowserAnnotationsRememberInput, BrowserAttachWebviewInput,
-    BrowserCaptureScreenshotResult, BrowserNavigateInput, BrowserNewTabInput, BrowserOpenInput,
-    BrowserSetPanelBoundsInput, BrowserTabInput, BrowserThreadInput, ThreadBrowserState,
+    BrowserCaptureScreenshotResult, BrowserHostToolInput, BrowserNavigateInput, BrowserNewTabInput,
+    BrowserOpenInput, BrowserSetPanelBoundsInput, BrowserTabInput, BrowserThreadInput, ThreadBrowserState,
 };
 use crate::lan_relay::{
     DesktopLanRelayRenameSessionInput, DesktopLanRelayRevokeSessionInput,
@@ -2906,6 +2906,23 @@ fn desktop_browser_open_devtools(
 }
 
 #[tauri::command]
+async fn desktop_browser_run_host_tool(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: BrowserHostToolInput,
+) -> Result<serde_json::Value, String> {
+    Ok(state.browser.run_host_tool(Some(&app), input).await)
+}
+
+#[tauri::command]
+fn desktop_browser_cancel_host_tool(
+    state: State<'_, Arc<DesktopSharedState>>,
+    request_id: String,
+) {
+    state.browser.cancel_host_tool(&request_id);
+}
+
+#[tauri::command]
 async fn desktop_browser_annotations_exchange(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
@@ -3519,6 +3536,8 @@ pub fn run() {
             desktop_browser_close_tab,
             desktop_browser_select_tab,
             desktop_browser_open_devtools,
+            desktop_browser_run_host_tool,
+            desktop_browser_cancel_host_tool,
             desktop_browser_annotations_exchange,
             desktop_browser_annotations_remember,
         ])

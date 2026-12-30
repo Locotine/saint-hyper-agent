@@ -1,4 +1,10 @@
-import { LOCAL_HOST_ID, scopeThread, scopeProject, threadRouteParam } from "@saint/shared/hostId";
+import {
+  LOCAL_HOST_ID,
+  scopeThread,
+  scopeProject,
+  threadRouteParam,
+  type HostId,
+} from "@saint/shared/hostId";
 import { useHostHandle } from "~/hosts/hostScope";
 import { useStore } from "../store";
 import { type LegendListRef } from "@legendapp/list/react";
@@ -382,6 +388,7 @@ import {
 } from "./chat/MessagesTimeline.logic";
 import { ProjectPicker } from "./chat/ProjectPicker";
 import { useHostThreadActions } from "../hooks/useHostThreadActions";
+import { useHostWorkspacePaths } from "~/hooks/useHostWorkspacePaths";
 import { serverConfigQueryOptions } from "../lib/serverReactQuery";
 import { useRemoteHostAlias } from "../hooks/useRemoteSshState";
 import {
@@ -419,7 +426,7 @@ import { LibraryPanel } from "./chat/group/LibraryPanel";
 import { useHubWorkItems } from "./chat/project/useHubWorkItems";
 import { hubWorkItemsBySourceMessage } from "./chat/project/hubWorkItems";
 import { useProjectAgentSummaries } from "./chat/project/useProjectAgentSummaries";
-import { useProjectAgentSummariesStore } from "./chat/project/useProjectAgentSummaries";
+import { projectAgentSummariesFor } from "./chat/project/useProjectAgentSummaries";
 import { GroupPausedBanner } from "./chat/group/GroupPausedBanner";
 import { useProjectInstructionsSource } from "./chat/project/useProjectInstructionsSource";
 import { resolveProjectPanelEnabled } from "./chat/auxiliary/auxiliaryPanel.logic";
@@ -829,10 +836,15 @@ export default function ChatView({
     useHostThreadActions();
   const remoteHostAliasValue = useRemoteHostAlias(chatHost.hostId);
   const chatHostAlias = remoteHostAliasValue ?? "the host";
-  const hostThreadPicker = useMemo(
-    () => ({ start: startHostThread, startInNewProject: startHostThreadInNewProject }),
-    [startHostThread, startHostThreadInNewProject],
-  );
+  const hostThreadPicker = useMemo(() => {
+    const replaces = { hostId: chatHost.hostId, threadId };
+    return {
+      start: (hostId: HostId, host: string, projectId: ProjectId) =>
+        startHostThread(hostId, host, projectId, { replaces }),
+      startInNewProject: (hostId: HostId, host: string) =>
+        startHostThreadInNewProject(hostId, host, replaces),
+    };
+  }, [chatHost, startHostThread, startHostThreadInNewProject, threadId]);
   const { continueThreadHandoff, createThreadHandoff, createTranscriptHandoff } =
     useThreadHandoff();
   const rawSearch = useDiffRouteSearch();
@@ -1336,19 +1348,12 @@ export default function ChatView({
     : localProjectInstructions;
   const homeDir = useWorkspacePathsStore((state) => state.homeDir);
   const chatWorkspaceRoot = useWorkspacePathsStore((state) => state.chatWorkspaceRoot);
-  const studioWorkspaceRoot = useWorkspacePathsStore((state) => state.studioWorkspaceRoot);
-  const groupsWorkspaceRoot = useWorkspacePathsStore((state) => state.groupsWorkspaceRoot);
+  const containerPaths = useHostWorkspacePaths();
+
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
-  const isHomeChatContainer = isHomeChatContainerProject(activeProject, {
-    homeDir,
-    chatWorkspaceRoot,
-  });
-  const isGroupContainer = isGroupContainerProject(activeProject, {
-    homeDir,
-    chatWorkspaceRoot,
-    studioWorkspaceRoot,
-    groupsWorkspaceRoot,
-  });
+  const isHomeChatContainer = isHomeChatContainerProject(activeProject, containerPaths);
+  const isGroupContainer = isGroupContainerProject(activeProject, containerPaths);
+
   const isContainerLandingProject = isHomeChatContainer || isGroupContainer;
   const activeProjectDisplayName = isHomeChatContainer
     ? activeProject?.folderName
@@ -6273,7 +6278,16 @@ export default function ChatView({
     }
   };
   const showEmptyLandingProjectPicker =
-    isCenteredEmptyLanding && isLocalDraftThread && activeProject?.kind === "project";
+    isCenteredEmptyLanding &&
+    (isLocalDraftThread || isUnstartedHostThread) &&
+    activeProject?.kind === "project";
+  // A host's new chat already exists there, so another project means another chat.
+  const handleSelectLandingProject = (projectId: ProjectId) =>
+    !isUnstartedHostThread
+      ? handleSelectProjectForEmptyDraft(projectId)
+      : projectId === activeProject?.id
+        ? undefined
+        : hostThreadPicker.start(chatHost.hostId, chatHostAlias, projectId);
   const showContainerChatWorkspacePicker =
     isEmptyChatLanding && (isHomeChatContainer || isGroupContainer);
   const emptyLandingProjectChip =
@@ -6347,7 +6361,7 @@ export default function ChatView({
           selectedProjectId={activeProject.id}
           selectedWorkspaceRoot={activeProject.cwd}
           showResetToHome
-          onSelectProject={handleSelectProjectForEmptyDraft}
+          onSelectProject={handleSelectLandingProject}
           onCreateProjectFromPath={handleCreateProjectFromPickerPath}
           onResetToHome={handleResetWorkspaceToHome}
           hostThreads={hostThreadPicker}
@@ -7354,7 +7368,7 @@ export default function ChatView({
                               selectedProjectId={activeProject.id}
                               selectedWorkspaceRoot={activeProject.cwd}
                               showResetToHome
-                              onSelectProject={handleSelectProjectForEmptyDraft}
+                              onSelectProject={handleSelectLandingProject}
                               onCreateProjectFromPath={handleCreateProjectFromPickerPath}
                               onResetToHome={handleResetWorkspaceToHome}
                               hostThreads={hostThreadPicker}
@@ -7542,7 +7556,9 @@ export default function ChatView({
                             })
                             .catch(() => null);
                           if (overview) {
-                            useProjectAgentSummariesStore.getState().applyOverview(overview);
+                            projectAgentSummariesFor(chatHost.hostId)
+                              .store.getState()
+                              .applyOverview(overview);
                           }
                         }}
                       />

@@ -1,11 +1,13 @@
 // Hub-only UI: reads the worker's existing detail stream and sends human choices
 // through the same command helper as the thread. No agent-facing approval API.
-import { scopeLocalThread } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, scopeThread } from "@saint/shared/hostId";
 import type { ProjectId, ThreadId } from "@saint/contracts";
 import { pendingRequestInstanceKey } from "@saint/shared/threadSummary";
 import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useComposerDraftStore } from "../../../composerDraftStore";
+import { useHostHandle, useHostId } from "../../../hosts/hostScope";
+import { useHostThreadDetail } from "../../../hosts/hostThreadDetail";
 import {
   canSessionAnswerPendingRequests,
   derivePendingApprovals,
@@ -70,7 +72,12 @@ function HubThreadApprovals({
   threadId: ThreadId;
   onOpenThread: (id: ThreadId) => void;
 }) {
-  useEffect(() => retainThreadDetailSubscription(threadId), [threadId]);
+  const hostId = useHostId();
+  useEffect(
+    () => (hostId === LOCAL_HOST_ID ? retainThreadDetailSubscription(threadId) : undefined),
+    [hostId, threadId],
+  );
+  useHostThreadDetail(hostId, threadId);
   const thread = useStore(useMemo(() => createThreadSelector(threadId), [threadId]));
   if (!thread || !canSessionAnswerPendingRequests(thread.session)) return null;
   const approvals = derivePendingApprovals(thread.activities, thread.pendingInteractions, {
@@ -103,6 +110,7 @@ function HubThreadApprovals({
 }
 
 function HubApprovalCard({ thread, approval }: { thread: Thread; approval: PendingApproval }) {
+  const host = useHostHandle();
   const [responding, setResponding] = useState(false);
   return (
     <ComposerPendingApprovalPanel
@@ -113,13 +121,14 @@ function HubApprovalCard({ thread, approval }: { thread: Thread; approval: Pendi
         setResponding(true);
         try {
           await respondToThreadApproval({
+            host,
             threadId: thread.id,
             requestId,
             decision,
             lifecycleGeneration,
             requestKind,
             runtimeMode:
-              useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(thread.id)]
+              useComposerDraftStore.getState().draftsByThreadId[scopeThread(host.hostId, thread.id)]
                 ?.runtimeMode ?? thread.runtimeMode,
           });
         } catch (error) {

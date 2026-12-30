@@ -4,22 +4,12 @@ import { page } from "vitest/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
-import {
-  ProjectContextMenu,
-  type LocalProjectMenuRows,
-  type ProjectMenuDevServer,
-} from "./ProjectContextMenu";
-
-const LOCAL_ROWS: LocalProjectMenuRows = {
-  moveToSpace: <div role="menuitem">Move to space</div>,
-  coordinator: null,
-  hasArchivableThreads: true,
-};
+import { ProjectContextMenu, type ProjectMenuDevServer } from "./ProjectContextMenu";
 
 const screens: Awaited<ReturnType<typeof render>>[] = [];
 
 async function mountMenu(
-  local?: LocalProjectMenuRows,
+  local?: { hasArchivableThreads: boolean },
   devServer: ProjectMenuDevServer = { isRunning: false, hasOpenServer: false },
 ) {
   const onAction = vi.fn();
@@ -32,6 +22,7 @@ async function mountMenu(
         pinLabel="Pin project"
         hasThreads
         devServer={devServer}
+        moveToSpace={<div role="menuitem">Move to space</div>}
         {...(local ? { local } : {})}
       />,
     ),
@@ -54,6 +45,7 @@ describe("ProjectContextMenu", () => {
     expect(labels).toEqual([
       "Copy Path",
       "Start dev",
+      "Move to space",
       "Edit project",
       "Change project path…",
       "Pin project",
@@ -73,8 +65,8 @@ describe("ProjectContextMenu", () => {
     expect(onAction).toHaveBeenCalledWith("open-dev-server");
   });
 
-  it("keeps Finder, Kanban and spaces for this computer's projects", async () => {
-    await mountMenu(LOCAL_ROWS);
+  it("keeps Finder and Kanban for this computer's projects", async () => {
+    await mountMenu({ hasArchivableThreads: true });
     await expect.element(page.getByRole("menuitem", { name: "Open in Finder" })).toBeVisible();
     const labels = Array.from(document.querySelectorAll('[role="menuitem"]')).map((item) =>
       item.textContent?.trim(),

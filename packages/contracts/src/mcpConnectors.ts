@@ -34,6 +34,13 @@ export const McpConnector = Schema.Struct({
 export type McpConnector = typeof McpConnector.Type;
 
 /**
+ * Where the user's browser reaches this server, `http://127.0.0.1:<port>`. A connected host needs
+ * it: the sign-in page must send the browser back to the user's computer, whose tunnel leads here.
+ */
+const McpConnectorRedirectOrigin = Schema.optional(
+  TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+);
+/**
  * Exactly one of `presetId` or `url`; `name` only labels a custom URL.
  * `clientId`/`clientSecret` are the user's own OAuth app, for servers that do
  * not register clients themselves (Slack, Google).
@@ -44,12 +51,17 @@ export const McpConnectorConnectInput = Schema.Struct({
   name: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(60))),
   clientId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
   clientSecret: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
+  redirectOrigin: McpConnectorRedirectOrigin,
 }).annotate({ parseOptions: { onExcessProperty: "error" } });
 export type McpConnectorConnectInput = typeof McpConnectorConnectInput.Type;
 
 /** Connect failed because the server needs the user's own OAuth app. */
 export const MCP_CONNECTOR_CLIENT_REQUIRED_ERROR_CODE = "mcp-connector-client-required";
 
+export const McpConnectorSetupInput = Schema.Struct({
+  redirectOrigin: McpConnectorRedirectOrigin,
+});
+export type McpConnectorSetupInput = typeof McpConnectorSetupInput.Type;
 /** Where an OAuth app must send the user back, for its redirect URL setting. */
 export const McpConnectorSetup = Schema.Struct({
   redirectUrl: TrimmedNonEmptyString,

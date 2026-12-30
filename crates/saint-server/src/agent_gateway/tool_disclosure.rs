@@ -27,9 +27,8 @@ const SAINT_TOOL_GROUPS: [&str; 11] = [
     "e2e",
 ];
 
-/// The groups this server has tools for.
-fn served_groups() -> Vec<&'static str> {
-    let browser = super::browser_tools::available();
+/// The groups there are tools for, where the desktop app's browser is or is not offered.
+fn served_groups(browser: bool) -> Vec<&'static str> {
     SAINT_TOOL_GROUPS
         .into_iter()
         .filter(|group| browser || !matches!(*group, "browser" | "e2e"))
@@ -146,17 +145,17 @@ pub(super) fn hidden_groups(state: &AppState, caller: &GatewayCaller) -> HashSet
     hidden
 }
 
-pub(super) fn index_definition() -> Value {
+pub(super) fn index_definition(browser: bool) -> Value {
     json!({
         "name": SAINT_TOOLS_INDEX_TOOL,
         "description": format!(
             "List Saint tools that are not loaded directly ({}). Without arguments returns each group and its tool names; with group returns each tool's exact description and input schema; with name returns one tool's. Call them with {SAINT_TOOL_DISPATCH_TOOL}.",
-            served_groups().join(", ")
+            served_groups(browser).join(", ")
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "group": { "type": "string", "enum": served_groups(), "description": "Group to describe." },
+                "group": { "type": "string", "enum": served_groups(browser), "description": "Group to describe." },
                 "name": { "type": "string", "description": "Exact name of one tool to describe, instead of a group." },
             },
             "additionalProperties": false,
@@ -275,7 +274,7 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
         }
         return error_result(&format!(
             "Unknown group. Use one of: {}. To look up one tool, pass its exact name as \"name\". Tools for threads, projects, files, and code are in no group: call them directly.",
-            served_groups().join(", ")
+            served_groups(in_group("browser").next().is_some()).join(", ")
         ));
     };
     let tools: Vec<Value> = in_group(group).map(describe).collect();

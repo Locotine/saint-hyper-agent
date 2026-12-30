@@ -22,6 +22,36 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.1.4",
+    date: "Dec 30",
+    features: [
+      {
+        id: "faster-chats",
+        title: "Faster Chats and / Menu",
+        description:
+          "Chats, tabs and the / menu open much sooner, here and on connected hosts. Going back to a host's chat downloads only what is new.",
+      },
+      {
+        id: "host-parity",
+        title: "Hosts Work Like This Computer",
+        description:
+          "Hubs, automations, connectors and provider accounts of a connected host are now in the same places as your own, and its projects fit in your Spaces.",
+      },
+      {
+        id: "host-browser",
+        title: "Your Browser for Agents on a Host",
+        description:
+          "Agents on a connected host can use the in-app browser of your computer while the app is connected. It holds your sign-ins, so connect only to hosts you trust.",
+      },
+      {
+        id: "no-endless-loading",
+        title: "No More “Saint Is Busy”",
+        description:
+          "Changes and files of a host load again: slow Git and long requests no longer hold up everything else.",
+      },
+    ],
+  },
+  {
     version: "2.1.3",
     date: "Dec 30",
     features: [

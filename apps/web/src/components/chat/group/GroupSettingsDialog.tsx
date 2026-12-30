@@ -34,12 +34,13 @@ import { useProjectInstructionsAutosave } from "~/components/chat/environment/En
 import { useProjectInstructionsSource } from "~/components/chat/project/useProjectInstructionsSource";
 import { useDefaultModelSelection } from "~/hooks/useDefaultModelSelection";
 import { useProjectAgent } from "~/components/chat/project/useProjectAgent";
-import { useProjectAgentSummariesStore } from "~/components/chat/project/useProjectAgentSummaries";
+import { projectAgentSummariesFor } from "~/components/chat/project/useProjectAgentSummaries";
 import { toDisplayName } from "~/components/profile/profileFormatting";
 import { useProfileName } from "~/components/profile/useProfileName";
 import { isDefaultGroupCoordinatorName } from "~/lib/groupCoordinatorName";
 import { cn, newCommandId } from "~/lib/utils";
-import { readLocalNativeApi } from "~/nativeApi";
+import { apiFor, useHostHandle } from "~/hosts/hostScope";
+
 import {
   SETTINGS_SIDEBAR_ICON_CLASS_NAME,
   SETTINGS_SIDEBAR_ITEM_CLASS_NAME,
@@ -96,6 +97,8 @@ export function GroupSettingsDialog(props: {
   readonly onOpenChange: (open: boolean) => void;
   readonly onSaved?: ((overview: ProjectAgentOverview) => void) | undefined;
 }) {
+  const { hostId, store: hostStore } = useHostHandle();
+  const summariesStore = projectAgentSummariesFor(hostId).store;
   const agent = useProjectAgent({ projectId: props.projectId, enabled: props.open });
   const settingsSelection = useDefaultModelSelection();
   const defaultModelSelection = props.defaultModelSelection ?? settingsSelection;
@@ -195,7 +198,7 @@ export function GroupSettingsDialog(props: {
 
   const handleSave = async () => {
     if (!draft || !baseline || saving) return;
-    const api = readLocalNativeApi();
+    const api = apiFor(hostId);
     if (!api?.projectAgent) {
       setSaveError("Project coordinator is unavailable.");
       return;
@@ -231,13 +234,13 @@ export function GroupSettingsDialog(props: {
       expectedRevision:
         props.mode === "edit"
           ? (baseline.config?.revision ??
-            useProjectAgentSummariesStore.getState().summariesByProjectId.get(props.projectId)
-              ?.revision ??
+            summariesStore.getState().summariesByProjectId.get(props.projectId)?.revision ??
             0)
           : undefined,
       importedInstructions,
       userDisplayName,
-      projectRemoteName: useStore
+      projectRemoteName: hostStore
+
         .getState()
         .projects.find((project) => project.id === props.projectId)?.remoteName,
       renameProject: async (title) => {
@@ -250,16 +253,17 @@ export function GroupSettingsDialog(props: {
         renameProjectLocally(props.projectId, title);
         // A coordinator thread still titled with the previous default name
         // follows the rename; a thread the user renamed keeps its own title.
-        const coordinatorThreadId = useProjectAgentSummariesStore
+        const coordinatorThreadId = summariesStore
+
           .getState()
           .summariesByProjectId.get(props.projectId)?.coordinatorThreadId;
         if (coordinatorThreadId) {
           const summaryTitle =
-            useStore.getState().sidebarThreadSummaryById[coordinatorThreadId]?.title;
+            hostStore.getState().sidebarThreadSummaryById[coordinatorThreadId]?.title;
           if (
             summaryTitle &&
             isDefaultGroupCoordinatorName(summaryTitle, [
-              useStore.getState().projects.find((project) => project.id === props.projectId)
+              hostStore.getState().projects.find((project) => project.id === props.projectId)
                 ?.remoteName,
               baseline.draft.name,
             ])
@@ -282,7 +286,7 @@ export function GroupSettingsDialog(props: {
       return;
     }
     failedAttemptRef.current = null;
-    useProjectAgentSummariesStore.getState().applyOverview(result.overview);
+    summariesStore.getState().applyOverview(result.overview);
     void agent.load();
     props.onSaved?.(result.overview);
     props.onOpenChange(false);
@@ -296,8 +300,8 @@ export function GroupSettingsDialog(props: {
       props.onOpenChange(false);
       return;
     }
-    const projectAgent = readLocalNativeApi()?.projectAgent;
-    const sidebarThreadCount = Object.values(useStore.getState().sidebarThreadSummaryById).filter(
+    const projectAgent = apiFor(hostId)?.projectAgent;
+    const sidebarThreadCount = Object.values(hostStore.getState().sidebarThreadSummaryById).filter(
       (summary) => summary?.projectId === props.projectId,
     ).length;
     void (async () => {

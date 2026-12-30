@@ -78,7 +78,9 @@ export default function ProviderSignInDialog(props: {
     setResult(
       status?.authStatus === "authenticated"
         ? props.provider === "claudeAgent"
-          ? "Signed in locally. You can close this window; usage is checked separately."
+          ? hostId === LOCAL_HOST_ID
+            ? "Signed in locally. You can close this window; usage is checked separately."
+            : "Signed in on the host. You can close this window; usage is checked separately."
           : "Authenticated. You can close this window."
         : status?.authStatus === "unauthenticated"
           ? "This account is not authenticated yet. Complete the sign-in steps and check again."

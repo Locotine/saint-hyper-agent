@@ -12,7 +12,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 
 const RECONNECT_HINT = "Reconnect it in Settings → Remote hosts.";
 
-type HostSubject = "chat" | "automation";
+type HostSubject = "chat" | "automation" | "settings page";
 
 function useHostAlias(hostId: HostId): string {
   return useRemoteHostAlias(hostId) ?? "This host";

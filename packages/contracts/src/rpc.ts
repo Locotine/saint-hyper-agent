@@ -5,6 +5,11 @@ import {
   GitLabAuthStatus,
 } from "./gitLabAuth";
 import {
+  BrowserRelayAnswerInput,
+  BrowserRelayAnswerResult,
+  BrowserRelayEvent,
+} from "./browserRelay";
+import {
   FlowActionInput,
   FlowActionResult,
   FlowGetInput,
@@ -166,6 +171,7 @@ import {
   McpConnectorDisconnectInput,
   McpConnectorDisconnectResult,
   McpConnectorSetup,
+  McpConnectorSetupInput,
 } from "./mcpConnectors";
 import {
   DEVICE_WS_METHODS,
@@ -1754,7 +1760,7 @@ export const WsServerDisconnectMcpConnectorRpc = Rpc.make(WS_METHODS.serverDisco
 });
 
 export const WsServerGetMcpConnectorSetupRpc = Rpc.make(WS_METHODS.serverGetMcpConnectorSetup, {
-  payload: Schema.Struct({}),
+  payload: McpConnectorSetupInput,
   success: McpConnectorSetup,
   error: WsRpcError,
 });
@@ -2091,6 +2097,19 @@ export const WsSubscribeTodoEventsRpc = Rpc.make(WS_METHODS.subscribeTodoEvents,
   success: TodoStreamEvent,
   error: WsRpcError,
   stream: true,
+});
+
+export const WsSubscribeBrowserRelayRpc = Rpc.make(WS_METHODS.subscribeBrowserRelay, {
+  payload: Schema.Struct({}),
+  success: BrowserRelayEvent,
+  error: WsRpcError,
+  stream: true,
+});
+
+export const WsBrowserRelayAnswerRpc = Rpc.make(WS_METHODS.browserRelayAnswer, {
+  payload: BrowserRelayAnswerInput,
+  success: BrowserRelayAnswerResult,
+  error: WsRpcError,
 });
 
 export const WsUiSyncGetSnapshotRpc = Rpc.make(UI_SYNC_WS_METHODS.getSnapshot, {
@@ -2501,6 +2520,8 @@ export const WsAutomationTodoRpcGroup = RpcGroup.make(
   WsTodoUpdateRpc,
   WsTodoDeleteRpc,
   WsSubscribeTodoEventsRpc,
+  WsSubscribeBrowserRelayRpc,
+  WsBrowserRelayAnswerRpc,
 );
 
 export const WsUiSyncRpcGroup = RpcGroup.make(

@@ -15,6 +15,14 @@ other non-code work.
 > not see the tab, open Settings → **Sidebar sections** and turn on **Hubs** ("Show the Hubs
 > tab in the sidebar switcher.").
 
+## Hubs on a connected host
+
+The **Hubs** tab lists the hubs of each connected host under the host's name, with the same rows,
+settings and Library. Choose **+** next to the name to create one: its folder, Library, coordinator
+and threads live on the host, and it links repositories of that host only. A host's coordinator
+cannot be pinned, and a chat on a host cannot be turned into a hub or moved into one. A hub belongs
+to the desktop that made it: other desktops that use the same host do not see it.
+
 ## Hub or ordinary thread?
 
 | Use an ordinary project thread when           | Use a hub when                                                    |

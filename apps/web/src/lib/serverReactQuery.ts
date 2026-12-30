@@ -568,14 +568,12 @@ export function serverEnvironmentQueryOptions(hostId: HostId = LOCAL_HOST_ID) {
   });
 }
 
-export function serverSettingsQueryOptions() {
+export function serverSettingsQueryOptions(hostId: HostId = LOCAL_HOST_ID) {
   return queryOptions({
-    queryKey: serverQueryKeys.settings(),
-    queryFn: async () => {
-      const api = ensureLocalNativeApi();
-      return api.server.getSettings();
-    },
-    staleTime: Infinity,
+    queryKey: withHostKey(serverQueryKeys.settings(), hostId),
+    queryFn: async () => usageApi(hostId).server.getSettings(),
+    // This computer's settings are kept current by its stream; another app may change a host's.
+    staleTime: hostId === LOCAL_HOST_ID ? Infinity : 10_000,
   });
 }
 

@@ -9,6 +9,7 @@ import {
   type AutomationDefinition,
   type AutomationRun,
 } from "@saint/contracts";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { getProviderStartOptions, useAppSettings } from "~/appSettings";
@@ -19,6 +20,7 @@ import {
   type AutomationDraftWarningId,
 } from "~/lib/automationDraft";
 import { useDefaultModelSelection } from "~/hooks/useDefaultModelSelection";
+import { useHostId } from "~/hosts/hostScope";
 import { automationLifecycleState } from "~/lib/automationStatus";
 import { CentralIcon } from "~/lib/central-icons";
 import { cn } from "~/lib/utils";
@@ -28,10 +30,12 @@ import {
   SIDEBAR_ROW_HOVER_CLASS_NAME,
 } from "~/sidebarRowStyles";
 import { ELEVATED_HOVER_SURFACE_CLASS_NAME } from "~/surfaceStyles";
+import { normalizeRuntimeModeForProvider } from "~/lib/runtimeMode";
 import { useStore } from "~/store";
 import { createSidebarThreadSummariesSelector } from "~/storeSelectors";
 import {
   type AutomationFormState,
+  type AutomationProjectGroup,
   AutomationDialog,
   acknowledgedRiskIdsForFormWarnings,
   automationAttentionLabel,
@@ -233,6 +237,8 @@ export function AutomationCreateDialog({
   createAutomation,
   busy,
   preset,
+  projectGroups,
+  onHostChange,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -240,7 +246,11 @@ export function AutomationCreateDialog({
   readonly busy: boolean;
   /** What the draft starts with each time the dialog opens; the rest keeps its default. */
   readonly preset?: Partial<AutomationFormState> | undefined;
+  /** Set by callers that also offer connected hosts' projects; choosing one calls `onHostChange`. */
+  readonly projectGroups?: readonly AutomationProjectGroup[] | undefined;
+  readonly onHostChange?: ((hostId: HostId) => void) | undefined;
 }) {
+  const hostId = useHostId();
   const { settings } = useAppSettings();
   const storedProjects = useStore((state) => state.projects);
   const settingsSelection = useDefaultModelSelection();
@@ -297,10 +307,13 @@ export function AutomationCreateDialog({
     createAutomation(
       createInputFromForm(
         form,
-        getProviderStartOptions(
-          settings,
-          form.modelSelection.instanceId ?? form.modelSelection.provider,
-        ),
+        // Binary paths, homes and accounts in settings name files on this computer.
+        hostId === LOCAL_HOST_ID
+          ? getProviderStartOptions(
+              settings,
+              form.modelSelection.instanceId ?? form.modelSelection.provider,
+            )
+          : undefined,
         acknowledgedRisks,
       ),
       () => onOpenChange(false),
@@ -312,6 +325,27 @@ export function AutomationCreateDialog({
       open={open}
       form={form}
       projects={projects}
+      projectGroups={projectGroups}
+      onChooseHostProject={(nextHostId, project) => {
+        onHostChange?.(nextHostId);
+        // The other computer has its own accounts, models and chats.
+        const modelSelection = projectModelSelection(
+          [
+            {
+              ...project,
+              defaultModelSelection: project.defaultModelSelection ?? settingsSelection,
+            },
+          ],
+          project.id,
+        );
+        updateForm({
+          ...form,
+          projectId: project.id,
+          modelSelection,
+          runtimeMode: normalizeRuntimeModeForProvider(form.runtimeMode, modelSelection.provider),
+          targetThreadId: "",
+        });
+      }}
       threads={threads}
       warnings={warnings}
       acknowledgedWarningIds={acknowledgedWarningIds}

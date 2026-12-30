@@ -1,4 +1,7 @@
 import { ApprovalRequestId, ThreadId } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ComponentProps } from "react";
 import { page } from "vitest/browser";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
@@ -8,7 +11,14 @@ import { resetRetainedThreadDetailSubscriptionsForTests } from "../../../threadD
 
 const harness = vi.hoisted(() => ({ respond: vi.fn(async () => undefined) }));
 vi.mock("../respondToThreadApproval", () => ({ respondToThreadApproval: harness.respond }));
-import { HubPendingApprovals } from "./HubPendingApprovals";
+import { HubPendingApprovals as HubPendingApprovalsView } from "./HubPendingApprovals";
+
+const queryClient = new QueryClient();
+const HubPendingApprovals = (props: ComponentProps<typeof HubPendingApprovalsView>) => (
+  <QueryClientProvider client={queryClient}>
+    <HubPendingApprovalsView {...props} />
+  </QueryClientProvider>
+);
 
 const workerId = ThreadId.makeUnsafe("hub-worker");
 const requestId = ApprovalRequestId.makeUnsafe("hub-request");
@@ -53,6 +63,7 @@ describe("HubPendingApprovals", () => {
       expect(open).toHaveBeenCalledWith(workerId);
       await page.getByRole("button", { name: new RegExp(label) }).click();
       expect(harness.respond).toHaveBeenCalledWith({
+        host: expect.objectContaining({ hostId: LOCAL_HOST_ID }),
         threadId: workerId,
         requestId,
         decision,

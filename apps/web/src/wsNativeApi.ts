@@ -24,6 +24,7 @@ import {
   type ExternalMcpRevokeIntegrationInput,
   type McpConnectorConnectInput,
   type McpConnectorDisconnectInput,
+  type McpConnectorSetupInput,
   type ThreadId,
   type ThreadBrowserState,
   type GitActionProgressEvent,
@@ -575,8 +576,8 @@ export function createWsNativeApi(): NativeApi {
 
 /**
  * The API of another host's server, over that host's transport. Streams that only this
- * computer serves (tasks, devices, computer use, project agents) stay closed, and automation
- * events stream only while something listens.
+ * computer serves (tasks, devices, computer use) stay closed, and automation events stream only
+ * while something listens; a hub's events stream per hub someone has open.
  */
 export function createHostNativeApi(transport: WsTransport): NativeApi {
   return buildNativeApi(transport, createChannels(), { local: false });
@@ -652,6 +653,9 @@ function buildNativeApi(
   transport.subscribe(WS_CHANNELS.projectDevServerEvent, (message) => {
     projectDevServerEventListeners.emit(message.data);
   });
+  transport.subscribe(WS_CHANNELS.projectAgentEvent, (message) => {
+    projectAgentEventListeners.emit(message.data);
+  });
   if (options.local) {
     transport.subscribe(WS_CHANNELS.automationEvent, (message) => {
       automationEventListeners.emit(message.data);
@@ -661,9 +665,6 @@ function buildNativeApi(
     });
     transport.subscribe(DEVICE_WS_CHANNELS.event, (message) => {
       deviceEventListeners.emit(message.data);
-    });
-    transport.subscribe(WS_CHANNELS.projectAgentEvent, (message) => {
-      projectAgentEventListeners.emit(message.data);
     });
     transport.subscribe(COMPUTER_WS_CHANNELS.event, (message) => {
       computerEventListeners.emit(message.data);
@@ -982,7 +983,8 @@ function buildNativeApi(
         transport.request(WS_METHODS.serverConnectMcpConnector, input),
       disconnectMcpConnector: (input: McpConnectorDisconnectInput) =>
         transport.request(WS_METHODS.serverDisconnectMcpConnector, input),
-      getMcpConnectorSetup: () => transport.request(WS_METHODS.serverGetMcpConnectorSetup),
+      getMcpConnectorSetup: (input: McpConnectorSetupInput) =>
+        transport.request(WS_METHODS.serverGetMcpConnectorSetup, input),
       // Claude runs sequential CLI and auth probes, so a refresh can exceed the
       // generic 60-second RPC deadline. Keep this bounded while allowing slow
       // probes to finish; onboarding shows an error if this deadline expires.

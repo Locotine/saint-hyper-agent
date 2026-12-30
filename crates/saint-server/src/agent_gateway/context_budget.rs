@@ -29,7 +29,7 @@ fn a_session_starts_within_its_budget() {
         .filter(|tool| tool_disclosure::group_for(tool.name()).is_none())
         .map(|tool| tool.definition.clone())
         .collect();
-    listed.push(tool_disclosure::index_definition());
+    listed.push(tool_disclosure::index_definition(true));
     listed.push(tool_disclosure::dispatch_definition());
 
     let grown: Vec<String> = [

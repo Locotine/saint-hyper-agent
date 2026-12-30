@@ -2494,6 +2494,21 @@ function getResolvedDefaultAppSettings(): AppSettings {
   return resolvedDefaultAppSettings;
 }
 
+// Which providers a picker hides is this computer's choice; a host's Settings page shows them all.
+const HOST_APP_SETTINGS_BASE = { ...DEFAULT_APP_SETTINGS, hiddenProviders: [] };
+
+/** The settings a connected host's server keeps; everything only this app knows is the default. */
+export function hostAppSettings(server: ServerSettingsView): AppSettings {
+  return normalizeAppSettings({
+    ...HOST_APP_SETTINGS_BASE,
+    ...serverSettingsToAppSettings(server),
+  });
+}
+
+export function hostAppSettingsDefaults(): AppSettings {
+  return hostAppSettings(DEFAULT_SERVER_SETTINGS_VIEW);
+}
+
 // Every `useAppSettings` caller resolves the same two inputs (the stored settings and the
 // server's), and there are dozens of callers mounted at once, several inside the chat
 // alone. Resolving once per input pair saves those passes and hands every caller the same

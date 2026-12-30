@@ -222,6 +222,17 @@ pub async fn dispatch_with_scope(
             });
             return RpcOutcome::Stream(handle);
         }
+        "browserRelay.subscribe" => {
+            return state
+                .browser_relay
+                .serve(owner_scope, request_id, out_tx);
+        }
+        "browserRelay.answer" => {
+            let answered = state
+                .browser_relay
+                .answer(owner_scope.as_deref(), &payload);
+            return RpcOutcome::Unary(answered);
+        }
         "device.subscribeEvents" => {
             return spawn_broadcast_stream(state.events.device.subscribe(), request_id, out_tx);
         }
@@ -269,8 +280,8 @@ pub async fn dispatch_with_scope(
         || method.starts_with("library.")
         || method.starts_with("projectAgent.")
     {
-        return features::handle_with_scope(
-            state,
+                let mut outcome = features::handle_with_scope(
+            state.clone(),
             &method,
             payload,
             request_id,
@@ -278,7 +289,21 @@ pub async fn dispatch_with_scope(
             client_scope,
         )
         .await;
+        if method == "projectAgent.listSummaries" {
+            if let (Some(scope), RpcOutcome::Unary(Ok(reply))) =
+                (owner_scope.as_deref(), &mut outcome)
+            {
+                crate::client_access::scope_hub_summaries_to_client(&state, scope, reply);
+            }
+        }
+        return outcome;
     }
+    let state = match owner_scope.as_deref() {
+        Some(desktop) if method.contains("McpConnector") => {
+            Arc::new(server_and_provider::mcp::for_desktop(&state, Some(desktop)))
+        }
+        _ => state,
+    };
     server_and_provider::handle(state, &method, payload, request_id, out_tx).await
 }
 

@@ -81,18 +81,9 @@ export interface ProjectMenuDevServer {
   readonly hasOpenServer: boolean;
 }
 
-/** Rows only this computer's projects have: spaces, coordinator. */
-export interface LocalProjectMenuRows {
-  /** The "Move to space" submenu. */
-  readonly moveToSpace: ReactNode;
-  /** Edit coordinator and its pin, for group containers. */
-  readonly coordinator: ReactNode;
-  readonly hasArchivableThreads: boolean;
-}
-
 /**
- * A project's right-click menu. A remote host's project passes no `local` rows: its folder is
- * on another machine, so Finder, Kanban and Spaces do not apply to it.
+ * A project's right-click menu. A remote host's project is not `local`: its folder is on another
+ * machine, so Finder and Kanban do not apply to it.
  */
 export function ProjectContextMenu(props: {
   position: { x: number; y: number };
@@ -102,7 +93,12 @@ export function ProjectContextMenu(props: {
   /** Shows the archive and delete rows for all of the project's threads. */
   hasThreads: boolean;
   devServer: ProjectMenuDevServer;
-  local?: LocalProjectMenuRows;
+  /** Rows only this computer's projects have. */
+  local?: { readonly hasArchivableThreads: boolean };
+  /** The "Move to space" submenu. */
+  moveToSpace?: ReactNode;
+  /** Edit coordinator and its pin, for hubs. */
+  coordinator?: ReactNode;
 }) {
   const { devServer, local, onAction } = props;
   const hasArchivableThreads = local ? local.hasArchivableThreads : props.hasThreads;
@@ -122,10 +118,10 @@ export function ProjectContextMenu(props: {
         ? row("stop-dev", StopFilledIcon, "Stop dev")
         : row("start-dev", PlayIcon, "Start dev")}
       {devServer.hasOpenServer ? row("open-dev-server", ExternalLinkIcon, "Open dev server") : null}
-      {local?.moveToSpace}
+      {props.moveToSpace}
       <MenuSeparator />
       {row("rename", PencilIcon, "Edit project")}
-      {local?.coordinator}
+      {props.coordinator}
       {row("relocate", FolderOpenIcon, "Change project path…")}
       {row("toggle-pin", PinIcon, props.pinLabel)}
       {hasArchivableThreads || props.hasThreads ? <MenuSeparator /> : null}

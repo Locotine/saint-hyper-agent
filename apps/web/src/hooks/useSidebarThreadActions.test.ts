@@ -178,6 +178,9 @@ vi.mock("../lib/deletedThreadClientReconciliation", () => ({
   reconcileDeletedThreadsFromClient: harness.reconcileDeletedThreads,
 }));
 vi.mock("../components/ui/toast", () => ({ toastManager: { add: harness.toast } }));
+// These actions are for this computer's threads; the host layer would pull in the real app.
+vi.mock("../hosts/hostScope", () => ({ apiFor: vi.fn(), useHostId: vi.fn() }));
+vi.mock("../hosts/hostStores", () => ({ hostStores: {} }));
 vi.mock("../store", () => {
   const useStore = (selector: (state: unknown) => unknown) =>
     selector({ shellSnapshotSequence: harness.shellSnapshotSequence });

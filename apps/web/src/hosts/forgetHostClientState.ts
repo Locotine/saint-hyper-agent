@@ -33,6 +33,7 @@ import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { useProjectInstructionsStore } from "../projectInstructionsStore";
 import { useRecentViewsStore } from "../recentViewsStore";
 import { useRemoteProjectOrderStore } from "../remoteProjectOrderStore";
+import { useRemoteProjectSpacesStore } from "../remoteProjectSpacesStore";
 import { useRightDockStore } from "../rightDockStore";
 import { GITHUB_INBOX_DOCK_HOST_ID } from "../rightDockStore.logic";
 import { useSplitViewStore } from "../splitViewStore";
@@ -83,6 +84,7 @@ export function forgetHostClientState(hostId: HostId): void {
   clearRemoteHostThreadDetailTracking(hostId);
   forgetHostProjectAppearances(hostId);
   useRemoteProjectOrderStore.getState().forgetHost(hostId);
+  useRemoteProjectSpacesStore.getState().forgetHost(hostId);
   const sidebarUi = readSidebarUiStateSnapshot();
   const dismissedStatusKeys = withoutLooseHostKeys(
     sidebarUi.dismissedThreadStatusKeyByThreadId,

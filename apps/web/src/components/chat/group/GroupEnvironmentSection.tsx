@@ -1,4 +1,5 @@
 import type { ProjectId } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useMemo, useState } from "react";
 
 import type { Project } from "~/types";
@@ -20,9 +21,12 @@ import { FolderOpenIcon } from "~/lib/icons";
 import { getNavigatorPlatform } from "~/lib/utils";
 import { getRevealInFolderLabel } from "~/lib/fileReferenceContextMenu";
 import { revealFolderInShell } from "~/lib/revealFolder";
+import { useHostWorkspacePaths } from "~/hooks/useHostWorkspacePaths";
+import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
+import { useHostId } from "~/hosts/hostScope";
 import { readLocalNativeApi } from "~/nativeApi";
+import { pickRemoteFolder } from "~/remoteFolderPickerStore";
 import { useStore } from "~/store";
-import { useWorkspacePathsStore } from "~/workspacePathsStore";
 
 import { GroupLinkProjectDialog } from "./GroupLinkProjectDialog";
 import type { GroupSettingsDraft } from "./groupSettingsDialog.logic";
@@ -35,7 +39,10 @@ export function GroupEnvironmentSection(props: {
 }) {
   const { draft, onChange } = props;
   const projects = useStore((state) => state.projects);
-  const homeDir = useWorkspacePathsStore((state) => state.homeDir);
+  const { homeDir } = useHostWorkspacePaths();
+  const hostId = useHostId();
+  const isLocal = hostId === LOCAL_HOST_ID;
+  const hostAlias = useRemoteHostAlias(hostId);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
 
   const projectById = useMemo(
@@ -49,9 +56,14 @@ export function GroupEnvironmentSection(props: {
   const missingLinkedIds = linkedProjectIds.filter((id) => !projectById.has(id));
 
   const revealLabel = getRevealInFolderLabel(getNavigatorPlatform());
+  // A host's folders are not on this computer: nothing to reveal, and they are browsed there.
   const canReveal =
-    typeof window !== "undefined" && Boolean(window.desktopBridge) && props.workspacePath;
-  const canPickFolder = typeof window !== "undefined" && Boolean(window.desktopBridge?.pickFolder);
+    isLocal &&
+    typeof window !== "undefined" &&
+    Boolean(window.desktopBridge) &&
+    props.workspacePath;
+  const canPickFolder =
+    !isLocal || (typeof window !== "undefined" && Boolean(window.desktopBridge?.pickFolder));
 
   const revealGroupFolder = () => {
     revealFolderInShell({ path: props.workspacePath });
@@ -69,9 +81,11 @@ export function GroupEnvironmentSection(props: {
   };
 
   const pickLibraryPath = async () => {
-    const api = readLocalNativeApi();
-    if (!api) return;
-    const path = await api.dialogs.pickFolder().catch(() => null);
+    const path = isLocal
+      ? await readLocalNativeApi()
+          ?.dialogs.pickFolder()
+          .catch(() => null)
+      : await pickRemoteFolder(hostId, hostAlias);
     if (path) onChange({ libraryPath: path });
   };
 

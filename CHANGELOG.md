@@ -1,11 +1,18 @@
 # Changelog
 
-## Unreleased
+## 2.1.4 — 2026-12-30
 
-**Chats on connected hosts work like the ones on this computer, and opening chats, tabs and the `/` menu is much faster.**
+**Chats on connected hosts work like the ones on this computer, down to hubs, connectors and the in-app browser, and opening chats, tabs and the `/` menu is much faster.**
 
 ### Added
 
+- **Agents on a connected host can use the in-app browser of your computer** while the desktop app is connected: open pages, click, type, take screenshots and attach files from the host. `localhost` means the host; Saint opens its port here. The browser holds your sign-ins, so an agent on the host can act as you on those sites: connect only to hosts you trust.
+- **Hubs on connected hosts.** The Hubs tab lists each host's hubs under the host's name. Create one there, set up its coordinator, use its Library, approve what its workers ask, archive and restore it.
+- **Connectors on connected hosts.** Settings → Connectors has a switch for the host, and the sign-in opens in the browser on your computer. Each desktop has its own connectors on a host.
+- **Provider accounts of a host.** Settings → Providers has the same switch: add accounts, sign in, and change paths and switches of the host's own Saint. Other desktops that use the same host share these.
+- The Automations page and panel show the automations of connected hosts, and a new automation can run in a project on a host.
+- The project picker of a new chat works in chats on a host too, and takes what you typed along when the chat moves to another computer.
+- Projects of a host can be filed in one of your Spaces: right-click → **Move to space**.
 - Chats and projects on connected hosts got what was missing there: automations, start, stop and open for dev servers, Ctrl+Tab, imported history, signing in to a provider again, setting up Computer, checking out a pull request in a new chat, and the shortcuts for a new chat, terminal, Claude or Codex, which start on the host you are looking at.
 
 ### Changed
@@ -18,6 +25,8 @@
 
 ### Fixed
 
+- On a host that several desktops share, one desktop could see the names of another's hubs and read their Library through the server. Each now reaches only its own.
+- A host that was forgotten and added again showed old data in some places until a restart.
 - "Loading changes…" that never ended and "Saint is busy right now" on connected hosts: slow Git and long requests held all the places in one queue. Each host has its own queue now, and long requests have their own places.
 - Tools on a host: browser tools are no longer offered where there is no desktop app to run them, and Saint's own tools work when the host uses a proxy.
 - Files, diffs and the Output list of a host chat refresh when its agent changes them, temporary host chats are deleted, and terminal activity of a host is recorded.
@@ -26,6 +35,8 @@
 ### Not verified
 
 - Tested on Linux with two servers on one computer in the place of hosts, not over a real SSH connection, nor in the installed app, on macOS or on Windows.
+- The in-app browser driven from a host was tested in parts, on the server, in the window and in the desktop app's code, but not end to end with an agent on a real host. Neither was a connector's sign-in through a real tunnel.
+- Not there for hosts yet: pinning a hub's coordinator, turning a chat into a hub or moving it into one, and Tasks, Learn and Library, which stay on this computer.
 
 ## 2.1.3 — 2026-12-30
 
@@ -2080,7 +2091,7 @@ These notes audit **259 commits**, including merges, from **v1.0.1** through fea
 - Multi-folder projects support Local mode with Codex and Claude; extra folders are outside primary-folder Git checkpoints and undo. Hubs and diagnostics remain Beta-only.
 - Windows x64 is published unsigned under the version-scoped release policy; packaging, provenance, startup smoke and Defender checks remain required.
 
-## Unreleased
+## 2.1.4 — 2026-12-30
 
 ## [1.0.0] — 2026-10-05
 

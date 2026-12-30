@@ -13,6 +13,7 @@ import {
   type ServerSettings,
 } from "@saint/contracts";
 import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import {
   normalizeProviderCliAlias,
   providerCliCommandName,
@@ -90,6 +91,10 @@ import {
   serverSettingsQueryOptions,
 } from "~/lib/serverReactQuery";
 import { cn } from "~/lib/utils";
+import { projectApiFor } from "~/lib/projectReactQuery";
+import { useHostId } from "~/hosts/hostScope";
+import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
+import { pickRemoteFolder } from "~/remoteFolderPickerStore";
 import { ensureLocalNativeApi } from "~/nativeApi";
 import { isProviderKind, sameProviderOrder } from "~/providerOrdering";
 import {
@@ -185,6 +190,12 @@ type ProviderInstallSettings = {
   readonly fields: readonly ProviderInstallField[];
 };
 
+// A connected host follows this computer here (`hostBehaviorSettings`), so its own Settings page
+// offers no switch that the next connection would turn back.
+const HOST_FOLLOWED_FIELDS: ReadonlySet<string> = new Set([
+  "claudeEnableArtifacts",
+  "claudeConfirmColdCacheResume",
+]);
 const PROVIDER_VISIBILITY_OPTIONS = PROVIDER_DESCRIPTORS.map((descriptor) => ({
   provider: descriptor.kind,
   title: descriptor.displayName,
@@ -837,9 +848,13 @@ function ProviderAccountsControl(props: {
   updateSettingsAndWait: (patch: Partial<AppSettings>) => Promise<void>;
 }) {
   const provider = props.config.provider;
+  const hostId = useHostId();
+  const hostAlias = useRemoteHostAlias(hostId);
+  const onHost = hostId !== LOCAL_HOST_ID;
+  const canImport = onHost || (typeof window !== "undefined" && Boolean(window.desktopBridge));
   const providerLabel = PROVIDER_DISPLAY_NAMES[provider];
   const usageQuery = useQuery(
-    serverAllProviderUsageQueryOptions({ enabled: provider === "claudeAgent" }),
+    serverAllProviderUsageQueryOptions({ enabled: provider === "claudeAgent", hostId }),
   );
   const usageByInstance = useMemo(
     () =>
@@ -947,7 +962,9 @@ function ProviderAccountsControl(props: {
     return `${prefix}_${index}`;
   };
   const importInstance = async () => {
-    const selectedDirectory = await ensureLocalNativeApi().dialogs.pickFolder();
+    const selectedDirectory = onHost
+      ? await pickRemoteFolder(hostId, hostAlias)
+      : await ensureLocalNativeApi().dialogs.pickFolder();
     if (!selectedDirectory) return;
     // Derived accounts share this namespace with explicit entries. Reusing a
     // derived id would mutate that account instead of creating a new one.
@@ -1384,14 +1401,16 @@ function ProviderAccountsControl(props: {
         <ProviderAccountEditorSection title="Runtime">
           {account.isDefault ? (
             <div className="space-y-3">
-              {props.config.fields.map((field) => (
-                <ProviderInstallFieldControl
-                  key={field.settingsKey}
-                  field={field}
-                  settings={props.settings}
-                  updateSettings={props.updateSettings}
-                />
-              ))}
+              {props.config.fields
+                .filter((field) => !onHost || !HOST_FOLLOWED_FIELDS.has(field.settingsKey))
+                .map((field) => (
+                  <ProviderInstallFieldControl
+                    key={field.settingsKey}
+                    field={field}
+                    settings={props.settings}
+                    updateSettings={props.updateSettings}
+                  />
+                ))}
               {provider === "codex" && props.settings.codexAccounts.length > 0 ? (
                 <CodexDefaultAccountControl
                   settings={props.settings}
@@ -1446,9 +1465,9 @@ function ProviderAccountsControl(props: {
             size="xs"
             variant="outline"
             onClick={importInstance}
-            disabled={typeof window === "undefined" || !window.desktopBridge}
+            disabled={!canImport}
             title={
-              typeof window === "undefined" || !window.desktopBridge
+              !canImport
                 ? "Directory import is available in the Saint desktop app."
                 : `Use an existing ${providerLabel} directory as a new account, without moving it.`
             }
@@ -1764,13 +1783,15 @@ export function ProvidersSettingsPanel({
   resetEpoch,
 }: ProvidersSettingsPanelProps) {
   const queryClient = useQueryClient();
-  const serverConfigQuery = useQuery(serverConfigQueryOptions());
-  const localProviderStatuses = useProviderStatusesForLocalConfig();
-  const refreshProviderStatuses = useRefreshProviderStatusesNow();
+  const hostId = useHostId();
+  const onHost = hostId !== LOCAL_HOST_ID;
+  const serverConfigQuery = useQuery(serverConfigQueryOptions(hostId));
+  const localProviderStatuses = useProviderStatusesForLocalConfig(hostId);
+  const refreshProviderStatuses = useRefreshProviderStatusesNow(hostId);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
   const refreshProvidersInFlightRef = useRef(false);
-  const providerStatusesReconciled = hasReconciledServerProviderStatuses(queryClient);
-  const serverSettingsQuery = useQuery(serverSettingsQueryOptions());
+  const providerStatusesReconciled = hasReconciledServerProviderStatuses(queryClient, hostId);
+  const serverSettingsQuery = useQuery(serverSettingsQueryOptions(hostId));
   const [openInstallProviders, setOpenInstallProviders] = useState<Record<ProviderKind, boolean>>(
     () => ({
       ...createProviderInstallDisclosureState(settings),
@@ -1922,7 +1943,7 @@ export function ProvidersSettingsPanel({
       setUpdatingProviders((current) => new Set(current).add(targetId));
       await withProviderUpdateTimeout({
         provider,
-        request: ensureLocalNativeApi().server.updateProvider({
+        request: projectApiFor(hostId).server.updateProvider({
           provider,
           ...(instanceId ? { instanceId } : {}),
         }),
@@ -1970,7 +1991,7 @@ export function ProvidersSettingsPanel({
           });
         });
     },
-    [queryClient, updatingProviders],
+    [hostId, queryClient, updatingProviders],
   );
 
   if (!active) return null;
@@ -2107,99 +2128,104 @@ export function ProvidersSettingsPanel({
         </SettingsRow>
       </SettingsSection>
 
-      <SettingsSection title="Provider picker">
-        <SettingsRow
-          title="Available CLIs"
-          description="Show or hide installed providers in the picker and drag them into your preferred order. Hiding a provider here does not disable its server activity."
-          status={
-            serverConfigQuery.isPending || hasPendingProviderStatuses
-              ? "Checking installed CLIs"
-              : availableProviderCount === 0
-                ? "No CLIs detected"
-                : visibleAvailableProviderCount < availableProviderCount
-                  ? `${visibleAvailableProviderCount} of ${availableProviderCount} installed shown`
-                  : isProviderOrderDirty
-                    ? `${availableProviderCount} installed · custom order`
-                    : `${availableProviderCount} installed`
-          }
-          resetAction={
-            hiddenProviderCount > 0 || isProviderOrderDirty ? (
-              <SettingResetButton
-                label="provider picker"
-                onClick={() =>
-                  updateSettings({
-                    hiddenProviders: defaults.hiddenProviders,
-                    providerOrder: defaults.providerOrder,
-                  })
-                }
-              />
-            ) : null
-          }
-        >
-          <DndContext
-            sensors={providerVisibilitySensors}
-            collisionDetection={closestCenter}
-            modifiers={[restrictToVerticalAxis]}
-            onDragEnd={handleProviderOrderDragEnd}
-          >
-            <SortableContext
-              items={enabledProviderOptions.map((option) => option.provider)}
-              strategy={verticalListSortingStrategy}
-            >
-              <div className="mt-4 space-y-2">
-                {enabledProviderOptions.map((option) => (
-                  <SortableProviderVisibilityRow
-                    key={option.provider}
-                    option={option}
-                    providerStatus={providerStatusByProvider.get(option.provider)}
-                    statusReconciled={providerStatusesReconciled}
-                    isDisabled={disabledProviderSet.has(option.provider)}
-                    isHidden={hiddenProviderSet.has(option.provider)}
-                    onHiddenChange={(hidden) =>
+      {/* The picker's order and the process priority are this computer's choice for every host. */}
+      {onHost ? null : (
+        <>
+          <SettingsSection title="Provider picker">
+            <SettingsRow
+              title="Available CLIs"
+              description="Show or hide installed providers in the picker and drag them into your preferred order. Hiding a provider here does not disable its server activity."
+              status={
+                serverConfigQuery.isPending || hasPendingProviderStatuses
+                  ? "Checking installed CLIs"
+                  : availableProviderCount === 0
+                    ? "No CLIs detected"
+                    : visibleAvailableProviderCount < availableProviderCount
+                      ? `${visibleAvailableProviderCount} of ${availableProviderCount} installed shown`
+                      : isProviderOrderDirty
+                        ? `${availableProviderCount} installed · custom order`
+                        : `${availableProviderCount} installed`
+              }
+              resetAction={
+                hiddenProviderCount > 0 || isProviderOrderDirty ? (
+                  <SettingResetButton
+                    label="provider picker"
+                    onClick={() =>
                       updateSettings({
-                        hiddenProviders: setProviderListMembership(
-                          settings.hiddenProviders,
-                          option.provider,
-                          hidden,
-                        ),
+                        hiddenProviders: defaults.hiddenProviders,
+                        providerOrder: defaults.providerOrder,
                       })
                     }
                   />
-                ))}
-              </div>
-            </SortableContext>
-          </DndContext>
-        </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection title="Performance">
-        <SettingsRow
-          title="Keep Saint responsive"
-          description="Give agent processes and their commands a moderately lower CPU priority when the machine is busy."
-          status="Applies to newly launched agent processes. Restart existing sessions to apply consistently."
-          resetAction={
-            settings.lowerProviderProcessPriority !== defaults.lowerProviderProcessPriority ? (
-              <SettingResetButton
-                label="Keep Saint responsive"
-                onClick={() =>
-                  updateSettings({
-                    lowerProviderProcessPriority: defaults.lowerProviderProcessPriority,
-                  })
-                }
-              />
-            ) : null
-          }
-          control={
-            <Switch
-              checked={settings.lowerProviderProcessPriority}
-              onCheckedChange={(checked) =>
-                updateSettings({ lowerProviderProcessPriority: Boolean(checked) })
+                ) : null
               }
-              aria-label="Keep Saint responsive"
+            >
+              <DndContext
+                sensors={providerVisibilitySensors}
+                collisionDetection={closestCenter}
+                modifiers={[restrictToVerticalAxis]}
+                onDragEnd={handleProviderOrderDragEnd}
+              >
+                <SortableContext
+                  items={enabledProviderOptions.map((option) => option.provider)}
+                  strategy={verticalListSortingStrategy}
+                >
+                  <div className="mt-4 space-y-2">
+                    {enabledProviderOptions.map((option) => (
+                      <SortableProviderVisibilityRow
+                        key={option.provider}
+                        option={option}
+                        providerStatus={providerStatusByProvider.get(option.provider)}
+                        statusReconciled={providerStatusesReconciled}
+                        isDisabled={disabledProviderSet.has(option.provider)}
+                        isHidden={hiddenProviderSet.has(option.provider)}
+                        onHiddenChange={(hidden) =>
+                          updateSettings({
+                            hiddenProviders: setProviderListMembership(
+                              settings.hiddenProviders,
+                              option.provider,
+                              hidden,
+                            ),
+                          })
+                        }
+                      />
+                    ))}
+                  </div>
+                </SortableContext>
+              </DndContext>
+            </SettingsRow>
+          </SettingsSection>
+
+          <SettingsSection title="Performance">
+            <SettingsRow
+              title="Keep Saint responsive"
+              description="Give agent processes and their commands a moderately lower CPU priority when the machine is busy."
+              status="Applies to newly launched agent processes. Restart existing sessions to apply consistently."
+              resetAction={
+                settings.lowerProviderProcessPriority !== defaults.lowerProviderProcessPriority ? (
+                  <SettingResetButton
+                    label="Keep Saint responsive"
+                    onClick={() =>
+                      updateSettings({
+                        lowerProviderProcessPriority: defaults.lowerProviderProcessPriority,
+                      })
+                    }
+                  />
+                ) : null
+              }
+              control={
+                <Switch
+                  checked={settings.lowerProviderProcessPriority}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ lowerProviderProcessPriority: Boolean(checked) })
+                  }
+                  aria-label="Keep Saint responsive"
+                />
+              }
             />
-          }
-        />
-      </SettingsSection>
+          </SettingsSection>
+        </>
+      )}
 
       <div id={SETTINGS_TARGETS.providerUpdates}>
         <SettingsSection title="Updates">

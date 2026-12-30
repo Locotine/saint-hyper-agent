@@ -267,7 +267,7 @@ it("signs in on the chat's host with that host's account, folder and terminal", 
       createdAt: "2026-12-22T12:00:10Z",
     });
   }
-  await expect.element(dialog.getByText(/^Signed in locally/u)).toBeVisible();
+  await expect.element(dialog.getByText(/^Signed in on the host/u)).toBeVisible();
   expect(new Set(harness.refreshedHosts)).toEqual(new Set([hostId]));
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect.poll(() => onContinue.mock.calls.length).toBe(1);

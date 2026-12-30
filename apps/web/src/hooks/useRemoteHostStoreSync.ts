@@ -4,7 +4,7 @@
 // Layer: Hook
 // Exports: useRemoteHostStoreSync
 
-import { WS_CHANNELS, type DesktopRemoteSshState } from "@saint/contracts";
+import { WS_CHANNELS, WS_METHODS, type DesktopRemoteSshState } from "@saint/contracts";
 import { sshHostId, type HostId } from "@saint/shared/hostId";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -15,6 +15,7 @@ import {
   pushHostBehaviorSettings,
   type HostBehaviorSettings,
 } from "../hosts/hostBehaviorSettings";
+import { serveHostBrowser } from "../hosts/hostBrowserRelay";
 import { hostConnections } from "../hosts/hostConnectionRegistry";
 import { createHostProjectRunsSync } from "../hosts/hostProjectRuns";
 import { createHostShellPump } from "../hosts/hostShellPump";
@@ -28,6 +29,7 @@ import {
 } from "../hosts/hostReconnect";
 import { hostStores } from "../hosts/hostStores";
 import { remoteSshBridge } from "../lib/devLoopbackHosts";
+import { forwardRemoteHostUrl } from "../lib/remoteServerForward";
 import { recordTerminalActivity } from "../lib/recordTerminalActivity";
 import { withHostKey } from "../lib/projectReactQuery";
 import {
@@ -177,7 +179,32 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
                 ).catch(() => undefined);
               },
             );
+            const stopBrowser = serveHostBrowser({
+              browser: window.desktopBridge?.browser,
+              subscribe: (listener) =>
+                transport.subscribe(WS_CHANNELS.browserRelayEvent, (message) =>
+                  listener(message.data),
+                ),
+              answer: (input) => transport.request(WS_METHODS.browserRelayAnswer, input),
+              isForeignThread: (threadId) =>
+                hostStores
+                  .hostIds()
+                  .some(
+                    (other) =>
+                      other !== hostId &&
+                      hostStores.get(other).getState().sidebarThreadSummaryById[threadId] !==
+                        undefined,
+                  ),
+              forwardUrl: (url) =>
+                forwardRemoteHostUrl(
+                  url,
+                  stateRef.current.hosts.find(
+                    ({ hostKey }) => hostKey && sshHostId(hostKey) === hostId,
+                  )?.host ?? null,
+                ),
+            });
             hostEventUnsubs.set(hostId, () => {
+              stopBrowser();
               stopProviders();
               stopTerminals?.();
             });

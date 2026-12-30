@@ -22,7 +22,7 @@ import {
   projectAgentOverviewWithConfig,
   projectAgentOverviewConfigured,
 } from "./projectAgentOverview.logic";
-import { useProjectAgentSummariesStore } from "./useProjectAgentSummaries";
+import { projectAgentSummariesFor } from "./useProjectAgentSummaries";
 
 export function useProjectAgent(input: {
   readonly projectId: ProjectId | null;
@@ -375,9 +375,9 @@ export function useProjectAgent(input: {
             ? { libraryPushOnChange: input.libraryPushOnChange }
             : {}),
         });
-        useProjectAgentSummariesStore.getState().applyOverview(overview);
+        projectAgentSummariesFor(hostId).store.getState().applyOverview(overview);
       }),
-    [runMutation],
+    [hostId, runMutation],
   );
 
   const linkProject = useCallback(
@@ -388,9 +388,9 @@ export function useProjectAgent(input: {
           projectId,
           linkedProjectId,
         });
-        useProjectAgentSummariesStore.getState().applyOverview(overview);
+        projectAgentSummariesFor(hostId).store.getState().applyOverview(overview);
       }),
-    [runMutation],
+    [hostId, runMutation],
   );
 
   const unlinkProject = useCallback(
@@ -401,9 +401,9 @@ export function useProjectAgent(input: {
           projectId,
           linkedProjectId,
         });
-        useProjectAgentSummariesStore.getState().applyOverview(overview);
+        projectAgentSummariesFor(hostId).store.getState().applyOverview(overview);
       }),
-    [runMutation],
+    [hostId, runMutation],
   );
 
   // Lifecycle ops share the same runMutation wrapper but take the input's
@@ -421,7 +421,7 @@ export function useProjectAgent(input: {
       setBusy(true);
       try {
         const overview = await call(api.projectAgent);
-        useProjectAgentSummariesStore.getState().applyOverview(overview);
+        projectAgentSummariesFor(hostId).store.getState().applyOverview(overview);
         if (projectIdRef.current === projectId) await load();
         return overview;
       } catch (cause) {

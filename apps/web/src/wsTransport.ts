@@ -46,6 +46,7 @@ import {
   UI_SYNC_WS_METHODS,
   type UiSyncStreamEvent,
   type AutomationStreamEvent,
+  type BrowserRelayEvent,
   type TodoStreamEvent,
   type GitActionProgressEvent,
   type GitCreateDetachedWorktreeResult,
@@ -672,6 +673,8 @@ function causeToError(cause: Cause.Cause<unknown>): Error {
 }
 
 const STREAM_ADMISSION_ERROR_CODES = new Set([
+  // An older host does not know the stream; asking again on a new socket changes nothing.
+  "METHOD_NOT_FOUND",
   "STREAM_DUPLICATE_SUBSCRIPTION",
   "STREAM_CAPACITY_EXCEEDED",
   "THREAD_STREAM_CAPACITY_EXCEEDED",
@@ -2586,6 +2589,14 @@ export class WsTransport {
             (event: TodoStreamEvent) => this.emit(WS_CHANNELS.todoEvent, event),
             restartChannel,
           );
+        } else if (channel === WS_CHANNELS.browserRelayEvent) {
+          this.startStream(
+            client,
+            "browserRelay.events",
+            client[WS_METHODS.subscribeBrowserRelay]({}),
+            (event: BrowserRelayEvent) => this.emit(WS_CHANNELS.browserRelayEvent, event),
+            restartChannel,
+          );
         } else if (channel === UI_SYNC_WS_CHANNELS.event) {
           this.startStream(
             client,
@@ -2646,6 +2657,7 @@ export class WsTransport {
     else if (channel === WS_CHANNELS.projectDevServerEvent) this.stopStream("project.devServers");
     else if (channel === WS_CHANNELS.automationEvent) this.stopStream("automation.events");
     else if (channel === WS_CHANNELS.todoEvent) this.stopStream("todo.events");
+    else if (channel === WS_CHANNELS.browserRelayEvent) this.stopStream("browserRelay.events");
     else if (channel === UI_SYNC_WS_CHANNELS.event) this.stopStream("uiSync.events");
     else if (channel === DEVICE_WS_CHANNELS.event) this.stopStream("device.events");
     else if (channel === COMPUTER_WS_CHANNELS.event) this.stopStream("computer.events");

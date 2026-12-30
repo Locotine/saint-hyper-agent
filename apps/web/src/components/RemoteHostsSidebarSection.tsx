@@ -10,45 +10,39 @@ import {
   ProjectId,
   type DesktopRemoteSshHostState,
   type DesktopRemoteSshState,
+  type SpaceId,
+  type ThreadId,
 } from "@saint/contracts";
-import { MAX_PINNED_PROJECTS, type ThreadId } from "@saint/contracts";
 import { scopeProject, scopeThread, sshHostId, type HostId } from "@saint/shared/hostId";
-import { pluralize } from "@saint/shared/text";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { Schema } from "effect";
 import { useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 
 import { useAppSettings } from "~/appSettings";
 import { toastManager } from "~/components/ui/toast";
 import { useRemoteHostActivityThreads, useRemoteHostCatalog } from "~/hooks/useRemoteHostCatalog";
 import { useRemoteHostStoreSync } from "~/hooks/useRemoteHostStoreSync";
-import {
-  firstLocalServerUrl,
-  useSidebarProjectRunController,
-} from "~/hooks/useSidebarProjectRunController";
+import { useSidebarProjectRunController } from "~/hooks/useSidebarProjectRunController";
 import { useRemoteSshState } from "~/hooks/useRemoteSshState";
 import { reconnectRemoteHost } from "~/hosts/hostReconnect";
-import { HostScope, hostHandle } from "~/hosts/hostScope";
+import { HostScope } from "~/hosts/hostScope";
 import { hostStores } from "~/hosts/hostStores";
 import { useDismissedThreadStatusKeys } from "~/hooks/useDismissedThreadStatusKeys";
 import { usePinnedThreadsStore } from "~/pinnedThreadsStore";
 import { useStore } from "~/store";
 import { useThreadSelectionStore } from "~/threadSelectionStore";
 import { useHostThreadActions } from "~/hooks/useHostThreadActions";
-import { useRemoveHostThreads } from "~/hooks/useRemoveHostThreads";
-import {
-  addHostProject,
-  removeHostProject,
-  renameHostProject,
-  setHostProjectPinned,
-} from "~/hosts/hostThreadCreate";
-import { useLocalStorage } from "~/hooks/useLocalStorage";
-import { useCopyPathToClipboard } from "~/hooks/useCopyToClipboard";
-import { pinActionLabel } from "~/lib/pin";
+import { addHostProject } from "~/hosts/hostThreadCreate";
 import { moveProjectInOrder, useRemoteProjectOrderStore } from "~/remoteProjectOrderStore";
-import { usePinnedProjectsStore } from "~/pinnedProjectsStore";
-import { readLocalNativeApi } from "~/nativeApi";
-import type { Project } from "~/types";
+import type { Project, Space } from "~/types";
+import {
+  isRemoteProjectInSpace,
+  knownSpace,
+  useRemoteProjectSpacesStore,
+} from "~/remoteProjectSpacesStore";
+import type { VoidSpacePresentation } from "~/lib/spaceGrouping";
+import { MoveToSpaceMenu } from "./MoveToSpaceMenu";
+import { useRemoteCollapsed } from "./useRemoteCollapsed";
+import { useRemoteProjectMenu } from "./useRemoteProjectMenu";
 import { DisclosureChevron } from "./ui/DisclosureChevron";
 import {
   AddPlusIcon,
@@ -76,15 +70,11 @@ import {
 } from "~/sidebarRowStyles";
 import {
   remoteHostRows,
-  remoteHostStatus,
   resolveEffectiveRemoteHostStatus,
 } from "./settings/remoteHostsSettingsModel";
 import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
-import { EditProjectDialog, type EditProjectValue } from "./EditProjectDialog";
 import { GitLabAuthControl } from "./GitLabAuthControl";
-import { ProjectContextMenu, type ProjectContextMenuId } from "./ProjectContextMenu";
 import { ProjectRunDialog } from "./ProjectRunDialog";
-import { RelocateProjectDialog } from "./RelocateProjectDialog";
 import { RemoteThreadRow } from "./RemoteThreadRow";
 import { SIDEBAR_CONTEXT_MENU_ITEM_CLASS_NAME } from "./sidebarContextMenuStyles";
 import { ProjectHoverCardContent } from "./ProjectHoverCardContent";
@@ -129,99 +119,12 @@ function StatusDot(props: { className: string }) {
 }
 
 const NO_PROJECTS: readonly Project[] = [];
-const COLLAPSED_STORAGE_KEY = "saint:sidebar:remote-collapsed";
-const CollapsedKeys = Schema.Array(Schema.String);
-const EXTRA_PAGES_STORAGE_KEY = "saint:sidebar:remote-extra-pages";
-const ExtraPages = Schema.Record(Schema.String, Schema.Finite);
 
-/** Collapsed host groups and projects, and how far each thread list is paged; both persist. */
-function useRemoteCollapsed() {
-  const [collapsed, setCollapsed] = useLocalStorage(COLLAPSED_STORAGE_KEY, [], CollapsedKeys);
-  const toggle = (key: string) =>
-    setCollapsed((current) =>
-      current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key],
-    );
-  const [extraPages, setExtraPages] = useLocalStorage(EXTRA_PAGES_STORAGE_KEY, {}, ExtraPages);
-  return {
-    isCollapsed: (key: string) => collapsed.includes(key),
-    toggle,
-    /** "Show more" pages open in a project's thread list. */
-    extraPages: (key: string) => extraPages[key] ?? 0,
-    setExtraPages: (key: string, pages: number) =>
-      setExtraPages((current) => ({ ...current, [key]: Math.max(0, pages) })),
-  };
-}
-
-/** Confirms, then removes a project from its host's Saint; the folder on the host is kept. */
-async function confirmRemoveHostProject(input: {
-  hostId: HostId;
-  host: string;
-  projectId: string;
-  title: string;
-  threadCount: number;
-}) {
-  const api = readLocalNativeApi();
-  if (!api) return;
-  const confirmed = await api.dialogs.confirm(
-    [
-      `Remove project "${input.title}" from ${input.host}?`,
-      input.threadCount > 0
-        ? `This deletes its ${input.threadCount} ${input.threadCount === 1 ? "thread" : "threads"} in Saint. The folder on ${input.host} is not touched.`
-        : `The folder on ${input.host} is not touched.`,
-    ].join("\n"),
-  );
-  if (!confirmed) return;
-  try {
-    await removeHostProject(input.hostId, ProjectId.makeUnsafe(input.projectId));
-  } catch (error) {
-    toastManager.add({
-      type: "error",
-      title: `Could not remove the project on ${input.host}`,
-      description: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
-
-/** Confirms, then archives or deletes every listed thread of a host's project. */
-async function confirmHostProjectThreads(input: {
-  action: "archive" | "delete";
-  hostId: HostId;
-  title: string;
-  threadIds: readonly ThreadId[];
-  removeHostThreads: ReturnType<typeof useRemoveHostThreads>;
-}) {
-  const { action, hostId, title, threadIds, removeHostThreads } = input;
-  const api = readLocalNativeApi();
-  if (!api) return;
-  const threads = `${threadIds.length} ${pluralize(threadIds.length, "thread")}`;
-  const confirmed = await api.dialogs.confirm(
-    action === "archive"
-      ? [
-          `Archive ${threads} in "${title}"?`,
-          "Archived threads are hidden from the sidebar but can be restored later.",
-        ].join("\n")
-      : [
-          `Delete ${threads} in "${title}"?`,
-          "This permanently clears conversation history for these threads.",
-        ].join("\n"),
-  );
-  if (!confirmed) return;
-  const failureCount = (await removeHostThreads(action, hostId, threadIds)).length;
-  const doneCount = threadIds.length - failureCount;
-  const failed = `Failed to ${action} ${failureCount} ${pluralize(failureCount, "thread")}.`;
-  if (doneCount === 0) {
-    toastManager.add({ type: "error", title: `Failed to ${action} threads`, description: failed });
-    return;
-  }
-  const verb = action === "archive" ? "archived" : "deleted";
-  toastManager.add({
-    type: failureCount > 0 ? "warning" : "success",
-    title:
-      doneCount === 1
-        ? `Thread ${verb}`
-        : `${action === "archive" ? "Archived" : "Deleted"} ${doneCount} threads`,
-    description: failureCount > 0 ? failed : `"${title}" cleared.`,
-  });
+/** This computer's Spaces, which the hosts' projects can be filed in. */
+export interface SidebarSpaces {
+  readonly activeSpaceId: SpaceId | null;
+  readonly all: readonly Space[];
+  readonly voidSpace: VoidSpacePresentation;
 }
 
 interface RemoteProjectRowProps {
@@ -238,6 +141,7 @@ interface RemoteProjectRowProps {
   collapsed: ReturnType<typeof useRemoteCollapsed>;
   /** The host's dev servers; one controller (and Start dev dialog) serves all its rows. */
   projectRuns: ReturnType<typeof useSidebarProjectRunController>;
+  spaces: SidebarSpaces;
   /** Where this project's right-click menu is open, if it is. */
   menuPosition: { x: number; y: number } | null;
   onMenuPositionChange: (position: { x: number; y: number } | null) => void;
@@ -257,29 +161,41 @@ function RemoteProjectRow(props: RemoteProjectRowProps) {
 
 function RemoteProjectRowBody(props: RemoteProjectRowProps) {
   const { hostId, host, hostKey, project, offline, activeThreadParam, collapsed } = props;
-  const { dragHandleProps, suppressClickRef } = props;
-  const { projectRuns, menuPosition, onMenuPositionChange: setMenuPosition } = props;
+  const { dragHandleProps, suppressClickRef, spaces } = props;
   const navigate = useNavigate();
   const { startThread } = useHostThreadActions();
-  const removeHostThreads = useRemoveHostThreads();
-  const copyPathToClipboard = useCopyPathToClipboard();
-  const [dialog, setDialog] = useState<"edit" | "relocate" | null>(null);
   const projectId = ProjectId.makeUnsafe(project.id);
   const projectCollapseKey = `project:${hostKey}:${project.id}`;
   const projectOpen = !collapsed.isCollapsed(projectCollapseKey);
   const scopedProjectId = scopeProject(hostId, projectId);
-  const hasProjectRun = Boolean(projectRuns.projectRunsByProjectId[projectId]);
-  const devServer = projectRuns.projectRunServerByProjectId.get(projectId) ?? null;
-  // Pinned here, or on the host itself; both the store and the host's flag are reactive.
-  const pinned = usePinnedProjectsStore((store) =>
-    store.pinnedProjectIds.includes(scopedProjectId),
+  const filedSpace = useRemoteProjectSpacesStore((store) =>
+    knownSpace(store.spaceByProjectId[scopedProjectId], spaces.all),
   );
-  const isPinned = pinned || project.isPinned;
-  const stored = useStore((store) => store.projects.find((entry) => entry.id === projectId));
+  const { menu, appearance, isPinned, isRunning, togglePin, editProject, removeProject } =
+    useRemoteProjectMenu({
+      hostId,
+      host,
+      project,
+      threadIds: project.threads.map((thread) => thread.id as ThreadId),
+      projectRuns: props.projectRuns,
+      menuPosition: props.menuPosition,
+      onMenuPositionChange: props.onMenuPositionChange,
+      moveToSpace: (
+        <MoveToSpaceMenu
+          value={filedSpace}
+          spaces={spaces.all}
+          voidSpace={spaces.voidSpace}
+          allowEverySpace
+          onSelect={(spaceId) => {
+            props.onMenuPositionChange(null);
+            useRemoteProjectSpacesStore.getState().fileProject(scopedProjectId, spaceId);
+          }}
+        />
+      ),
+    });
   const summaries = useStore((store) => store.sidebarThreadSummaryById);
   const pinnedThreadIds = usePinnedThreadsStore((store) => store.pinnedThreadIds);
   const dismissedKeys = useDismissedThreadStatusKeys();
-  const appearance = stored?.appearance ?? null;
   // Pinned chats list in the sidebar's Pinned section instead, which only shows live hosts.
   const listedThreads = offline
     ? project.threads
@@ -312,73 +228,6 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
           )
           .map((thread) => resolveHostThreadStatus(hostId, thread, dismissedKeys)),
       );
-  const fail = (title: string, error: unknown) =>
-    toastManager.add({
-      type: "error",
-      title,
-      description: error instanceof Error ? error.message : String(error),
-    });
-  const togglePin = async () => {
-    const scoped = scopedProjectId;
-    const pinned = isPinned;
-    const pins = usePinnedProjectsStore.getState();
-    if (pinned) pins.unpinProject(scoped);
-    else if (!pins.pinProject(scoped)) {
-      toastManager.add({
-        type: "warning",
-        title: "Project pin limit reached",
-        description: `You can pin up to ${MAX_PINNED_PROJECTS} projects.`,
-      });
-      return;
-    }
-    try {
-      await setHostProjectPinned(hostId, projectId, !pinned);
-    } catch (error) {
-      if (pinned) pins.pinProject(scoped);
-      else pins.unpinProject(scoped);
-      fail(`Could not ${pinned ? "unpin" : "pin"} the project on ${host}`, error);
-    }
-  };
-  const removeProject = () =>
-    void confirmRemoveHostProject({
-      hostId,
-      host,
-      projectId: project.id,
-      title: project.title,
-      threadCount: Object.values(summaries).filter((thread) => thread.projectId === projectId)
-        .length,
-    });
-  const onAction = (id: ProjectContextMenuId) => {
-    setMenuPosition(null);
-    if (id === "copy-path") copyPathToClipboard(project.workspaceRoot);
-    else if (id === "start-dev") projectRuns.openProjectRunDialog(projectId);
-    else if (id === "stop-dev") void projectRuns.handleStopProjectRun(projectId);
-    else if (id === "open-dev-server") void projectRuns.handleOpenProjectRunServer(projectId);
-    else if (id === "rename") setDialog("edit");
-    else if (id === "relocate") setDialog("relocate");
-    else if (id === "toggle-pin") void togglePin();
-    else if (id === "archive-threads" || id === "delete-threads") {
-      void confirmHostProjectThreads({
-        action: id === "archive-threads" ? "archive" : "delete",
-        hostId,
-        title: project.title,
-        threadIds: project.threads.map((thread) => thread.id as ThreadId),
-        removeHostThreads,
-      });
-    } else if (id === "delete") removeProject();
-  };
-  const saveProject = async (next: EditProjectValue) => {
-    hostHandle(hostId).store.getState().setProjectAppearanceLocally(projectId, next.appearance);
-    // The name is the host's own title; clearing it gives the folder's name back.
-    const title = next.name.trim() || folderName;
-    if (title === project.title) return;
-    try {
-      await renameHostProject(hostId, projectId, title);
-    } catch (error) {
-      fail(`Could not rename the project on ${host}`, error);
-    }
-  };
-  const folderName = stored?.folderName ?? project.title;
   const hoverAnchorId = `${hostId}:${project.id}`;
   return (
     <>
@@ -396,8 +245,8 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
               isPinned={isPinned}
               chatCount={project.threads.length}
               path={`${host}:${project.workspaceRoot}`}
-              onTogglePin={() => void togglePin()}
-              onEditProject={() => setDialog("edit")}
+              onTogglePin={togglePin}
+              onEditProject={editProject}
             />
           </PreviewCardPopup>
         )}
@@ -418,9 +267,9 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
             appearance={appearance}
             expanded={projectOpen}
             isPinned={isPinned}
-            isRunning={!offline && (hasProjectRun || devServer !== null)}
+            isRunning={!offline && isRunning}
             status={status}
-            onTogglePin={offline ? null : () => void togglePin()}
+            onTogglePin={offline ? null : togglePin}
             toolbar={
               <>
                 <SidebarIconButton
@@ -478,50 +327,13 @@ function RemoteProjectRowBody(props: RemoteProjectRowProps) {
               onContextMenu: (event) => {
                 event.preventDefault();
                 if (offline) return;
-                setMenuPosition({ x: event.clientX, y: event.clientY });
+                props.onMenuPositionChange({ x: event.clientX, y: event.clientY });
               },
             }}
           />
         </PreviewCardTrigger>
       </LazySidebarPreviewCard>
-      {menuPosition ? (
-        <ProjectContextMenu
-          position={menuPosition}
-          onClose={() => setMenuPosition(null)}
-          onAction={onAction}
-          pinLabel={pinActionLabel("project", isPinned)}
-          hasThreads={project.threads.length > 0}
-          devServer={{
-            isRunning: hasProjectRun,
-            hasOpenServer: devServer !== null && firstLocalServerUrl(devServer) !== null,
-          }}
-        />
-      ) : null}
-      {dialog === "edit" ? (
-        <EditProjectDialog
-          open
-          cwd={project.workspaceRoot}
-          folderName={folderName}
-          initialValue={{
-            name: project.title === folderName ? "" : project.title,
-            appearance,
-          }}
-          onOpenChange={(open) => {
-            if (!open) setDialog(null);
-          }}
-          onSave={(next) => void saveProject(next)}
-        />
-      ) : null}
-      {dialog === "relocate" ? (
-        <RelocateProjectDialog
-          projectId={projectId}
-          hostId={hostId}
-          workspaceRoot={project.workspaceRoot}
-          onOpenChange={(open) => {
-            if (!open) setDialog(null);
-          }}
-        />
-      ) : null}
+      {menu}
       {projectOpen ? (
         <SidebarMenu className={cn(SIDEBAR_NESTED_LIST_GAP_CLASS_NAME, "pt-0.5")}>
           {visibleEntries.map(({ thread }) => (
@@ -584,6 +396,7 @@ function RemoteHostGroup(props: {
   hostState: DesktopRemoteSshHostState | null;
   activeThreadParam: string | null;
   collapsed: ReturnType<typeof useRemoteCollapsed>;
+  spaces: SidebarSpaces;
 }) {
   const { host, hostKey, hostState, activeThreadParam, collapsed } = props;
   const hostId = sshHostId(hostKey);
@@ -640,7 +453,15 @@ function RemoteHostGroup(props: {
   const { settings } = useAppSettings();
   const isManualSort = settings.sidebarProjectSortOrder === "manual";
   const suppressClickRef = useRef(false);
-  const projectIds = catalog.projects.map((project) => ProjectId.makeUnsafe(project.id));
+  const spaceByProjectId = useRemoteProjectSpacesStore((store) => store.spaceByProjectId);
+  const allProjectIds = catalog.projects.map((project) => ProjectId.makeUnsafe(project.id));
+  const projectIds = allProjectIds.filter((projectId) =>
+    isRemoteProjectInSpace(
+      spaceByProjectId[scopeProject(hostId, projectId)],
+      props.spaces.activeSpaceId,
+      props.spaces.all,
+    ),
+  );
   const projectListClassName = cn(SIDEBAR_NESTED_LIST_GAP_CLASS_NAME, "pt-0.5");
   const renderProject = (projectId: ProjectId, dragHandleProps?: SortableProjectHandleProps) => {
     const project = catalog.projects.find((candidate) => candidate.id === projectId);
@@ -654,6 +475,7 @@ function RemoteHostGroup(props: {
         activeThreadParam={activeThreadParam}
         collapsed={collapsed}
         projectRuns={projectRuns}
+        spaces={props.spaces}
         menuPosition={menu?.projectId === projectId ? menu.position : null}
         onMenuPositionChange={(position) => setMenu(position && { projectId, position })}
         dragHandleProps={dragHandleProps}
@@ -728,12 +550,13 @@ function RemoteHostGroup(props: {
             }}
             onDragEnd={({ active, over }) => {
               if (!over) return;
+              // Reorders the whole list, so projects filed in other Spaces keep their place.
               const next = moveProjectInOrder(
-                projectIds,
+                allProjectIds,
                 active.id as ProjectId,
                 over.id as ProjectId,
               );
-              if (next !== projectIds) {
+              if (next !== allProjectIds) {
                 useRemoteProjectOrderStore.getState().setOrder(hostId, next);
               }
             }}
@@ -777,7 +600,7 @@ function RemoteHostStoreSyncFor(props: { state: DesktopRemoteSshState }) {
 }
 
 /** The Remote area: one collapsible group per host, after this computer's projects. */
-export function RemoteHostProjects(props: { state: DesktopRemoteSshState }) {
+export function RemoteHostProjects(props: { state: DesktopRemoteSshState; spaces: SidebarSpaces }) {
   const activeThreadParam = useActiveThreadParam();
   const collapsed = useRemoteCollapsed();
   return remoteHostRows(props.state).map((row) => {
@@ -795,6 +618,7 @@ export function RemoteHostProjects(props: { state: DesktopRemoteSshState }) {
         hostState={row.state}
         activeThreadParam={activeThreadParam}
         collapsed={collapsed}
+        spaces={props.spaces}
       />
     );
   });

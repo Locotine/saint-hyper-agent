@@ -48,6 +48,16 @@ pub fn ownership_scope(state: &AppState, client_scope: Option<&str>) -> Option<S
         .map(ToString::to_string)
 }
 
+/// The desktop that owns a thread, on a server that serves desktops elsewhere.
+pub(crate) fn desktop_of_thread(state: &AppState, thread_id: &str) -> Option<String> {
+    if !state.config.client_scoped {
+        return None;
+    }
+    ClientReadModel::load(state)
+        .thread_owner(thread_id)
+        .flatten()
+        .map(str::to_string)
+}
 pub fn folder_denied() -> RpcError {
     RpcError::new(FOLDER_DENIED)
 }
@@ -964,6 +974,8 @@ enum ItemCheck {
     Flow,
     Automation(&'static str),
     AutomationRun,
+    /// A folder the request may name anywhere on the host, except another client's.
+    OtherClientsPath(&'static str),
     OwnerOnly,
 }
 
@@ -1017,8 +1029,8 @@ fn item_checks(method: &str) -> &'static [ItemCheck] {
         }
         "terminal.open" | "terminal.write" | "terminal.ackOutput" | "terminal.resize"
         | "terminal.clear" | "terminal.restart" | "terminal.close" => &[Terminal],
+        "projectAgent.configure" => &[Project("projectId"), OtherClientsPath("libraryPath")],
         "projectAgent.getOverview"
-        | "projectAgent.configure"
         | "projectAgent.linkProject"
         | "projectAgent.unlinkProject"
         | "projectAgent.pause"
@@ -1047,6 +1059,7 @@ fn item_checks(method: &str) -> &'static [ItemCheck] {
         | "projectAgent.refreshDigest"
         | "projectAgent.resolveWorker"
         | "projectAgent.subscribe" => HUB,
+        _ if method.starts_with("projectAgent.library.") => PROJECT,
         _ => &[],
     }
 }
@@ -1118,6 +1131,26 @@ pub fn require_client_items(
                 });
                 project_ok(project.as_deref())
             }
+            ItemCheck::OtherClientsPath(field) => {
+                match str_field(payload, field)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    // A relative path is the handler's to refuse.
+                    Some(path) if Path::new(path).is_absolute() => {
+                        if !client_may_download_path(
+                            &model,
+                            scope,
+                            &state.config.worktrees_dir,
+                            path,
+                        ) {
+                            return Err(folder_denied());
+                        }
+                        true
+                    }
+                    _ => true,
+                }
+            }
             ItemCheck::OwnerOnly => {
                 return Err(RpcError::new(OWNER_ONLY));
             }
@@ -1157,6 +1190,17 @@ pub fn require_client_project(
         return Err(item_denied());
     }
     Ok(())
+}
+
+/// Narrows a `projectAgent.listSummaries` reply to the client's own hubs.
+pub fn scope_hub_summaries_to_client(state: &AppState, scope: &str, reply: &mut Value) {
+    let Some(summaries) = reply.get_mut("summaries").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let model = ClientReadModel::load(state);
+    summaries.retain(|summary| {
+        str_field(summary, "projectId").is_some_and(|id| model.owns_project(scope, id))
+    });
 }
 
 /// Whether [`require_client_items`] checks anything for `method`.
@@ -1626,6 +1670,47 @@ mod tests {
         create_thread(&fx, Some(CLIENT_A), "t-a3", "p-a", None)
             .await
             .expect("own project");
+    }
+
+    #[tokio::test]
+    async fn hubs_and_their_libraries_stay_with_the_client_that_made_them() {
+        let fx = fixture(true);
+        let a_root = dir(&fx, "a-hub");
+        let b_root = dir(&fx, "b-hub");
+        create_project(&fx, Some(CLIENT_A), "h-a", &a_root).await;
+        create_project(&fx, Some(CLIENT_B), "h-b", &b_root).await;
+        let payload = json!({ "projectId": "h-b", "relativePath": "x", "from": "x", "to": "y" });
+        for method in [
+            "projectAgent.library.list",
+            "projectAgent.library.status",
+            "projectAgent.library.history",
+            "projectAgent.library.mkdir",
+            "projectAgent.library.rename",
+            "projectAgent.library.delete",
+            "projectAgent.library.restore",
+            "projectAgent.getOverview",
+            "projectAgent.configure",
+        ] {
+            let refused = require_client_items(&fx.state, CLIENT_A, method, &payload)
+                .expect_err("another client's hub");
+            assert_eq!(refused.message, ITEM_DENIED, "{method}");
+            require_client_items(&fx.state, CLIENT_B, method, &payload).expect("own hub");
+        }
+
+        // A library may live outside the project, but not in or above another client's folder.
+        let configure = |path: &str| {
+            let payload = json!({ "projectId": "h-a", "libraryPath": path });
+            require_client_items(&fx.state, CLIENT_A, "projectAgent.configure", &payload)
+        };
+        configure(&dir(&fx, "elsewhere")).expect("an unclaimed folder");
+        for path in [b_root.clone(), format!("{b_root}/library"), dir(&fx, "")] {
+            let refused = configure(&path).expect_err("another client's folder");
+            assert_eq!(refused.message, FOLDER_DENIED, "{path}");
+        }
+
+        let mut reply = json!({ "summaries": [{ "projectId": "h-a" }, { "projectId": "h-b" }] });
+        scope_hub_summaries_to_client(&fx.state, CLIENT_A, &mut reply);
+        assert_eq!(reply, json!({ "summaries": [{ "projectId": "h-a" }] }));
     }
 
     #[tokio::test]

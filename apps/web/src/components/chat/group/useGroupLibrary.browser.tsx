@@ -15,7 +15,6 @@ const harness = vi.hoisted(() => ({
 vi.mock("~/nativeApi", () => ({
   readLocalNativeApi: () => ({ projectAgent: { library: harness.library } }),
 }));
-vi.mock("~/lib/wsHttpUrl", () => ({ resolveWsHttpUrl: (path: string) => path }));
 
 import { useGroupLibrary } from "./useGroupLibrary";
 

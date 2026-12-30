@@ -643,18 +643,20 @@ impl TabPage<'_> {
         Ok((value, size))
     }
 
-    /// `browser_upload`: gives an `input[type=file]` files of the workspace.
+    /// `browser_upload`: gives an `input[type=file]` the files.
     pub(crate) async fn upload(
         &self,
-        workspace_root: Option<&str>,
+        uploads: Uploads<'_>,
         target: &Value,
         paths: &[String],
     ) -> Result<Value, BrowserRpcError> {
         let steps = upload_steps(target)
             .ok_or_else(|| BrowserRpcError::of("BrowserInvalidArguments").at(self.tab_id))?;
-        let files = read_workspace_files(workspace_root, paths)
-            .await
-            .map_err(|code| BrowserRpcError::of(code).at(self.tab_id))?;
+        let files = match uploads {
+            Uploads::Workspace(root) => read_workspace_files(root, paths).await,
+            Uploads::Sent(files) => decode_sent_files(files),
+        }
+        .map_err(|code| BrowserRpcError::of(code).at(self.tab_id))?;
         let refused = |refusal: Refusal| refusal.error(self.tab_id);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let engine = base64::engine::general_purpose::STANDARD;
@@ -918,6 +920,48 @@ fn upload_steps(target: &Value) -> Option<Value> {
         _ => return None,
     };
     Some(json!([step]))
+}
+
+/// Where the files of `browser_upload` come from.
+#[derive(Clone, Copy)]
+pub(crate) enum Uploads<'a> {
+    /// The agent's workspace on this computer.
+    Workspace(Option<&'a str>),
+    /// A connected host read them from the agent's workspace there.
+    Sent(&'a [SentFile]),
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SentFile {
+    name: String,
+    /// Base64.
+    data: String,
+}
+
+fn decode_sent_files(files: &[SentFile]) -> Result<Vec<UploadFile>, &'static str> {
+    const UNSUPPORTED: &str = "BrowserUploadFileUnsupported";
+    let mut total = 0;
+    files
+        .iter()
+        .map(|file| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&file.data)
+                .map_err(|_| UNSUPPORTED)?;
+            total += bytes.len() as u64;
+            let name = Path::new(&file.name).file_name().ok_or(UNSUPPORTED)?;
+            if total > MAX_UPLOAD_BYTES {
+                return Err(UNSUPPORTED);
+            }
+            Ok(UploadFile {
+                name: name.to_string_lossy().into_owned(),
+                mime: mime_guess::from_path(name)
+                    .first_raw()
+                    .unwrap_or_default()
+                    .to_string(),
+                bytes,
+            })
+        })
+        .collect()
 }
 
 /// Reads the files, each a regular file that really lies inside the workspace.
@@ -1326,6 +1370,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn files_sent_by_a_host_keep_only_their_name() {
+        let sent = |name: &str, data: &str| SentFile {
+            name: name.into(),
+            data: data.into(),
+        };
+        let files = decode_sent_files(&[sent("../../a.txt", "aGk=")]).unwrap();
+        assert_eq!(files[0].name, "a.txt");
+        assert_eq!(files[0].mime, "text/plain");
+        assert_eq!(files[0].bytes, b"hi");
+        for bad in [sent("a.txt", "not base64!"), sent("..", "aGk=")] {
+            assert!(decode_sent_files(&[bad]).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn uploads_stay_inside_the_workspace() {
         let base = std::env::temp_dir().join(format!("saint-upload-{}", uuid::Uuid::new_v4()));

@@ -7,7 +7,7 @@
 use base64::Engine as _;
 #[cfg(all(target_os = "linux", not(test)))]
 use crate::browser_page::clean_dialog;
-use crate::browser_page::{Go, LoadState, TabPage};
+use crate::browser_page::{Go, LoadState, SentFile, TabPage, Uploads};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,6 +126,18 @@ fn is_page_url(url: &str) -> bool {
         .any(|scheme| lower.starts_with(scheme))
 }
 
+/// `BrowserRelayRequest` of the contract, without its type.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserHostToolInput {
+    request_id: String,
+    thread_id: String,
+    tool: String,
+    arguments: serde_json::Value,
+    #[serde(default)]
+    files: Vec<SentFile>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserRpcError {
     pub code: &'static str,
@@ -234,7 +246,8 @@ impl BrowserRpcError {
         Self::of("BrowserTabScopeViolation").at(&tab_id)
     }
 
-    fn to_json_rpc_error(&self, id: serde_json::Value) -> serde_json::Value {
+    /// The error as the contract's `BrowserAutomationError`.
+    fn to_contract(&self) -> serde_json::Value {
         let mut inner = serde_json::json!({
             "code": self.code,
             "message": self.message,
@@ -247,6 +260,10 @@ impl BrowserRpcError {
                 inner["tabId"] = serde_json::Value::String(tab_id.clone());
             }
         }
+        inner
+    }
+
+    fn to_json_rpc_error(&self, id: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -256,7 +273,7 @@ impl BrowserRpcError {
                 "data": {
                     "type": "saint_browser_error",
                     "version": 1,
-                    "error": inner,
+                    "error": self.to_contract(),
                 }
             }
         })
@@ -530,6 +547,8 @@ pub struct BrowserManager {
     /// One agent tool at a time per tab.
     tab_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     annotated_pages: Mutex<VecDeque<AnnotatedPage>>,
+    /// Running tool calls of agents on connected hosts, by request id.
+    host_tools: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     annotation_key: String,
     usage_clock: AtomicU64,
     /// Serializes native child-webview creation, bounds updates, navigation, and eviction
@@ -554,6 +573,7 @@ impl BrowserManager {
             page_events: Mutex::new(HashMap::new()),
             tab_turns: Mutex::new(HashMap::new()),
             annotated_pages: Mutex::new(VecDeque::new()),
+            host_tools: Mutex::new(HashMap::new()),
             annotation_key: Uuid::new_v4().simple().to_string(),
             usage_clock: AtomicU64::new(0),
             native_webview_lock: Mutex::new(()),
@@ -2029,13 +2049,13 @@ impl BrowserManager {
         });
     }
 
-    pub async fn execute_rpc_tool(
+    pub(crate) async fn execute_rpc_tool(
         self: &Arc<Self>,
         app_handle: Option<&tauri::AppHandle>,
         thread_id: &str,
         tool_name: &str,
         args: &serde_json::Value,
-        workspace_root: Option<&str>,
+        uploads: Uploads<'_>,
     ) -> Result<serde_json::Value, BrowserRpcError> {
         let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::to_string);
         let invalid = || BrowserRpcError::of("BrowserInvalidArguments");
@@ -2392,7 +2412,7 @@ impl BrowserManager {
                 let app =
                     app_handle.ok_or_else(|| BrowserRpcError::of("BrowserHostUnavailable"))?;
                 let (_turn, page) = self.agent_page(app, &tab, deadline).await?;
-                let result = page.upload(workspace_root, target, &paths).await?;
+                let result = page.upload(uploads, target, &paths).await?;
                 page.collect().await;
                 Ok(self.with_dialogs(&tab.id, result))
             }
@@ -2528,7 +2548,9 @@ impl BrowserManager {
                             thread_id,
                             tool_name,
                             &arguments,
-                            params.get("workspace_root").and_then(|v| v.as_str()),
+                            Uploads::Workspace(
+                                params.get("workspace_root").and_then(|v| v.as_str()),
+                            ),
                         )
                         .await
                     {
@@ -2552,6 +2574,45 @@ impl BrowserManager {
         };
 
         serde_json::to_string(&response).ok()
+    }
+
+    /// Runs a tool call that an agent on a connected host sent through the app's window.
+    pub(crate) async fn run_host_tool(
+        self: &Arc<Self>,
+        app: Option<&tauri::AppHandle>,
+        input: BrowserHostToolInput,
+    ) -> serde_json::Value {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        if let Ok(mut running) = self.host_tools.lock() {
+            running.insert(input.request_id.clone(), stop);
+        }
+        let uploads = Uploads::Sent(&input.files);
+        let tool = self.execute_rpc_tool(
+            app,
+            &input.thread_id,
+            &input.tool,
+            &input.arguments,
+            uploads,
+        );
+        // Dropping the tool stops it.
+        let outcome = tokio::select! {
+            outcome = tool => outcome,
+            Ok(()) = stopped => Err(BrowserRpcError::of("BrowserTimeout")),
+        };
+        if let Ok(mut running) = self.host_tools.lock() {
+            running.remove(&input.request_id);
+        }
+        match outcome {
+            Ok(result) => serde_json::json!({ "result": result }),
+            Err(error) => serde_json::json!({ "error": error.to_contract() }),
+        }
+    }
+
+    pub(crate) fn cancel_host_tool(&self, request_id: &str) {
+        let running = self.host_tools.lock().ok();
+        if let Some(stop) = running.and_then(|mut running| running.remove(request_id)) {
+            let _ = stop.send(());
+        }
     }
 
     pub fn start_rpc_pipe_server(self: &Arc<Self>, app_handle: tauri::AppHandle) {
@@ -2788,7 +2849,13 @@ mod tests {
             async move {
                 let args = serde_json::json!({ "annotationId": id });
                 manager
-                    .execute_rpc_tool(None, thread, "browser_navigate", &args, None)
+                    .execute_rpc_tool(
+                        None,
+                        thread,
+                        "browser_navigate",
+                        &args,
+                        Uploads::Workspace(None),
+                    )
                     .await
             }
         };
@@ -2803,9 +2870,52 @@ mod tests {
         manager.page_events(&tab_id, |events| events.annotating = Some(Instant::now()));
         assert!(navigate("t-1", "a-1").await.is_err());
         let tabs = manager
-            .execute_rpc_tool(None, "t-1", "browser_tabs", &serde_json::json!({}), None)
+            .execute_rpc_tool(
+                None,
+                "t-1",
+                "browser_tabs",
+                &serde_json::json!({}),
+                Uploads::Workspace(None),
+            )
             .await;
         assert!(tabs.is_ok());
+    }
+
+    #[tokio::test]
+    async fn runs_and_stops_the_tools_of_a_connected_host() {
+        let manager = Arc::new(BrowserManager::new());
+        let input = |id: &str, tool: &str, arguments: serde_json::Value| {
+            serde_json::from_value::<BrowserHostToolInput>(serde_json::json!({
+                "requestId": id, "threadId": "far", "tool": tool, "arguments": arguments,
+            }))
+            .unwrap()
+        };
+        let open = serde_json::json!({ "url": "https://example.com" });
+        let opened = manager.run_host_tool(None, input("1", "browser_open", open)).await;
+        assert_eq!(opened["result"]["disposition"], "created", "{opened}");
+        let file = serde_json::json!({ "url": "file:///etc/passwd" });
+        let blocked = manager.run_host_tool(None, input("2", "browser_open", file)).await;
+        assert_eq!(blocked["error"]["code"], "BrowserNavigationBlocked");
+        assert_eq!(blocked["error"]["phase"], "navigation");
+        assert!(manager.host_tools.lock().unwrap().is_empty());
+
+        // A tab that another call holds makes the next one wait, until its host stops it.
+        let tab = manager.get_state("far").active_tab_id.unwrap();
+        let turn = manager.tab_turn(&tab);
+        let _held = turn.lock().await;
+        let back = input("3", "browser_back", serde_json::json!({}));
+        let stop = async {
+            while !manager.host_tools.lock().unwrap().contains_key("3") {
+                tokio::task::yield_now().await;
+            }
+            manager.cancel_host_tool("3");
+        };
+        let run = manager.run_host_tool(None, back);
+        let limit = Duration::from_secs(5);
+        let (stopped, ()) = tokio::time::timeout(limit, async { tokio::join!(run, stop) })
+            .await
+            .unwrap();
+        assert_eq!(stopped["error"]["code"], "BrowserTimeout", "{stopped}");
     }
 
     #[test]

@@ -109,20 +109,26 @@ function readHostActivityThreads(hostId: HostId): readonly RemoteCatalogThread[]
   return result;
 }
 
-/** A host's projects and threads from its store, which `useRemoteHostStoreSync` keeps current. */
-export function useRemoteHostCatalog(hostKey: string | null): RemoteHostCatalog {
+/** The sidebar's sort settings, as they apply to one host's lists. */
+export function useRemoteCatalogSortOptions(hostId: HostId | null): RemoteCatalogSortOptions {
   const { settings } = useAppSettings();
-  const hostId = hostKey === null ? null : sshHostId(hostKey);
   const manualProjectOrder = useRemoteProjectOrderStore((store) =>
     hostId === null ? undefined : store.orderByHostId[hostId],
   );
-  const options: RemoteCatalogSortOptions = {
+  return {
     sortOrder: settings.sidebarThreadSortOrder,
     attentionFirst: settings.sidebarThreadAttentionFirst,
     projectSortOrder: settings.sidebarProjectSortOrder,
     manualProjectOrder,
     hideAutomationRunThreads: !settings.showAutomationRunThreads,
   };
+}
+
+/** A host's projects and threads from its store, which `useRemoteHostStoreSync` keeps current. */
+export function useRemoteHostCatalog(hostKey: string | null): RemoteHostCatalog {
+  const hostId = hostKey === null ? null : sshHostId(hostKey);
+  const options = useRemoteCatalogSortOptions(hostId);
+
   return useSyncExternalStore(hostStores.subscribe, () =>
     hostId === null ? LOADING : readHostCatalog(hostId, options),
   );

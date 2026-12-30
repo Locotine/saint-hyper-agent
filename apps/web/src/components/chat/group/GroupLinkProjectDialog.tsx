@@ -9,7 +9,7 @@ import type { Project } from "~/types";
 import { isOrdinarySpaceProject } from "~/lib/spaces";
 import { abbreviateHomePath } from "~/components/sidebarHoverCardAnchors";
 import { cn } from "~/lib/utils";
-import { useWorkspacePathsStore } from "~/workspacePathsStore";
+import { useHostWorkspacePaths } from "~/hooks/useHostWorkspacePaths";
 import { ProjectSidebarIcon } from "~/components/ProjectSidebarIcon";
 import {
   Dialog,
@@ -29,10 +29,7 @@ export function GroupLinkProjectDialog(props: {
   readonly onPick: (projectId: ProjectId) => void;
 }) {
   const [query, setQuery] = useState("");
-  const homeDir = useWorkspacePathsStore((state) => state.homeDir);
-  const chatWorkspaceRoot = useWorkspacePathsStore((state) => state.chatWorkspaceRoot);
-  const studioWorkspaceRoot = useWorkspacePathsStore((state) => state.studioWorkspaceRoot);
-  const groupsWorkspaceRoot = useWorkspacePathsStore((state) => state.groupsWorkspaceRoot);
+  const workspacePaths = useHostWorkspacePaths();
 
   useEffect(() => {
     if (!props.open) return;
@@ -46,26 +43,13 @@ export function GroupLinkProjectDialog(props: {
       .filter(
         (project) =>
           !linked.has(project.id) &&
-          isOrdinarySpaceProject(project, {
-            homeDir,
-            chatWorkspaceRoot,
-            studioWorkspaceRoot,
-            groupsWorkspaceRoot,
-          }) &&
+          isOrdinarySpaceProject(project, workspacePaths) &&
           (normalizedQuery.length === 0 ||
             project.name.toLocaleLowerCase().includes(normalizedQuery) ||
             project.cwd.toLocaleLowerCase().includes(normalizedQuery)),
       )
       .toSorted((left, right) => left.name.localeCompare(right.name));
-  }, [
-    chatWorkspaceRoot,
-    groupsWorkspaceRoot,
-    homeDir,
-    props.linkedProjectIds,
-    props.projects,
-    query,
-    studioWorkspaceRoot,
-  ]);
+  }, [props.linkedProjectIds, props.projects, query, workspacePaths]);
 
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
@@ -112,7 +96,7 @@ export function GroupLinkProjectDialog(props: {
                       </span>
                       <span className="min-w-0 flex-1 truncate">{project.name}</span>
                       <span className="max-w-40 truncate text-ui-sm text-muted-foreground">
-                        {abbreviateHomePath(project.cwd, homeDir)}
+                        {abbreviateHomePath(project.cwd, workspacePaths.homeDir)}
                       </span>
                     </button>
                   </li>

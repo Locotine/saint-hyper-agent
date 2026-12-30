@@ -1,6 +1,11 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 
+import {
+  NewAutomationDialog,
+  useCanCreateAutomation,
+} from "~/components/automation/NewAutomationDialog";
 import { CHAT_BACKGROUND_CLASS_NAME } from "~/components/chat/composerPickerStyles";
 import { Button } from "~/components/ui/button";
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
@@ -8,9 +13,7 @@ import { RouteSurfaceHeader } from "~/components/RouteSurface";
 import { CentralIcon } from "~/lib/central-icons";
 import { ClockIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
-import { useStore } from "~/store";
-import { useAutomations } from "./-automations.shared";
-import { AutomationCreateDialog } from "./-automations.list";
+import { automationQueryKey } from "./-automations.shared";
 
 export const Route = createFileRoute("/_chat/automations/")({
   component: AutomationsRouteView,
@@ -19,13 +22,9 @@ export const Route = createFileRoute("/_chat/automations/")({
 // The Automations panel lists every automation, so this page is the "pick one or create
 // one" landing instead of a second copy of the list.
 function AutomationsRouteView() {
-  const navigate = useNavigate();
-  const projects = useStore((state) => state.projects);
+  const queryClient = useQueryClient();
+  const canCreate = useCanCreateAutomation();
   const [dialogOpen, setDialogOpen] = useState(false);
-
-  const { refetch, createMutation } = useAutomations(
-    (threadId) => void navigate({ to: "/$threadId", params: { threadId } }),
-  );
 
   const openCreateDialog = () => setDialogOpen(true);
 
@@ -46,7 +45,8 @@ function AutomationsRouteView() {
               variant="ghost"
               aria-label="Refresh"
               title="Refresh"
-              onClick={() => void refetch()}
+              // Connected hosts' lists share this key's start, so they are read again too.
+              onClick={() => void queryClient.invalidateQueries({ queryKey: automationQueryKey })}
             >
               <CentralIcon name="arrow-rotate-clockwise" className="size-4" />
             </Button>
@@ -64,21 +64,14 @@ function AutomationsRouteView() {
             size="sm"
             className="mt-4"
             onClick={openCreateDialog}
-            disabled={projects.length === 0}
+            disabled={!canCreate}
           >
             New automation
           </Button>
         </main>
       </div>
 
-      <AutomationCreateDialog
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
-        createAutomation={(input, onCreated) =>
-          createMutation.mutate(input, { onSuccess: onCreated })
-        }
-        busy={createMutation.isPending}
-      />
+      <NewAutomationDialog open={dialogOpen} onOpenChange={setDialogOpen} />
     </RouteInsetSurface>
   );
 }

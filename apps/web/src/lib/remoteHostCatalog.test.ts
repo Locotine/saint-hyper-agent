@@ -1,4 +1,9 @@
-import type { DesktopRemoteSshHostState, OrchestrationShellSnapshot } from "@saint/contracts";
+import {
+  ProjectId,
+  ThreadId,
+  type DesktopRemoteSshHostState,
+  type OrchestrationShellSnapshot,
+} from "@saint/contracts";
 import { sshHostId } from "@saint/shared/hostId";
 import { describe, expect, it } from "vitest";
 
@@ -9,6 +14,8 @@ import {
   buildRemoteActivityThreadsFromState,
   buildRemoteCatalogFromState,
   buildRemoteCatalogProjects,
+  buildRemoteHubsFromState,
+  isHostHubThread,
   remoteHostSidebarStatus,
 } from "./remoteHostCatalog";
 
@@ -302,5 +309,57 @@ describe("remoteHostSidebarStatus", () => {
     expect(remoteHostSidebarStatus(state("reconnecting"))).toBe("connecting");
     expect(remoteHostSidebarStatus(state("connected"))).toBe("connected");
     expect(remoteHostSidebarStatus(state("error"))).toBe("error");
+  });
+});
+
+describe("a host's hubs", () => {
+  const ids = (...values: string[]) => values.map((value) => ThreadId.makeUnsafe(value));
+  const base = syncServerShellSnapshot(initialState, makeShellSnapshot(makeReadModelThread({})));
+  const baseProject = base.projects[0]!;
+  const baseSummary = Object.values(base.sidebarThreadSummaryById)[0]!;
+  const summary = (id: string, projectId: string) => ({
+    ...baseSummary,
+    id: ThreadId.makeUnsafe(id),
+    projectId: ProjectId.makeUnsafe(projectId),
+    parentThreadId: null,
+  });
+  const state = {
+    projects: [
+      { ...baseProject, id: ProjectId.makeUnsafe("hub"), name: "Hub", kind: "group" as const },
+      { ...baseProject, id: ProjectId.makeUnsafe("repo"), name: "Repo", kind: "project" as const },
+    ],
+    sidebarThreadSummaryById: Object.fromEntries(
+      [
+        summary("coordinator", "hub"),
+        summary("hub-chat", "hub"),
+        summary("worker", "repo"),
+        summary("repo-chat", "repo"),
+      ].map((entry) => [entry.id, entry]),
+    ),
+  };
+  const membership = new Map([
+    [
+      ProjectId.makeUnsafe("hub"),
+      { coordinatorThreadId: ThreadId.makeUnsafe("coordinator"), memberThreadIds: ids("worker") },
+    ],
+  ]);
+
+  it("lists a hub with its chats and its workers, without the coordinator", () => {
+    const hubs = buildRemoteHubsFromState(state, membership);
+    expect(hubs.map((hub) => hub.id)).toEqual(["hub"]);
+    expect(hubs[0]!.threads.map((entry) => entry.id).toSorted()).toEqual(["hub-chat", "worker"]);
+  });
+
+  it("knows a hub's chat, its coordinator and its worker from a project's chat", () => {
+    const [coordinator, hubChat, worker, repoChat] = ids(
+      "coordinator",
+      "hub-chat",
+      "worker",
+      "repo-chat",
+    );
+    for (const threadId of [coordinator!, hubChat!, worker!]) {
+      expect(isHostHubThread(state, membership, threadId)).toBe(true);
+    }
+    expect(isHostHubThread(state, membership, repoChat!)).toBe(false);
   });
 });

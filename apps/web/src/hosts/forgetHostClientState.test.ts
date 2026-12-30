@@ -16,6 +16,7 @@ import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
 import { usePinnedProjectsStore } from "../pinnedProjectsStore";
 import { usePinnedThreadsStore } from "../pinnedThreadsStore";
 import { useRecentViewsStore } from "../recentViewsStore";
+import { useRemoteProjectSpacesStore } from "../remoteProjectSpacesStore";
 import { useRightDockStore } from "../rightDockStore";
 import { GITHUB_INBOX_DOCK_HOST_ID } from "../rightDockStore.logic";
 import { useSplitViewStore } from "../splitViewStore";
@@ -36,6 +37,12 @@ describe("forgetHostClientState", () => {
     usePinnedThreadsStore.setState({ pinnedThreadIds: [local, forgotten, other] });
     usePinnedProjectsStore.setState({
       pinnedProjectIds: [scopeLocalProject(RAW_PROJECT), scopeProject(HOST, RAW_PROJECT)],
+    });
+    useRemoteProjectSpacesStore.setState({
+      spaceByProjectId: {
+        [scopeProject(HOST, RAW_PROJECT)]: null,
+        [scopeProject(OTHER_HOST, RAW_PROJECT)]: null,
+      },
     });
     useDiffRenderModeStore.setState({ modeByThreadId: { [local]: "split", [forgotten]: "split" } });
     useRightDockStore.getState().setDockOpen(GITHUB_INBOX_DOCK_HOST_ID, true);
@@ -77,6 +84,9 @@ describe("forgetHostClientState", () => {
     expect(usePinnedProjectsStore.getState().pinnedProjectIds).toEqual([
       scopeLocalProject(RAW_PROJECT),
     ]);
+    expect(useRemoteProjectSpacesStore.getState().spaceByProjectId).toEqual({
+      [scopeProject(OTHER_HOST, RAW_PROJECT)]: null,
+    });
     expect(useDiffRenderModeStore.getState().modeByThreadId).toEqual({ [local]: "split" });
     expect(useRightDockStore.getState().dockStateByThreadId[GITHUB_INBOX_DOCK_HOST_ID]?.open).toBe(
       true,
