@@ -25,7 +25,9 @@ for line in sys.stdin:
         response = msg["response"]
         waiting.discard(response["request_id"])
         note(response["request_id"], response.get("response", response.get("error")))
-        if not waiting: finish()
+        if (response.get("response") or {}).get("continue") is False:
+            out({"type": "result", "subtype": "success", "result": "", "terminal_reason": "hook_stopped"})
+        elif not waiting: finish()
     elif msg["type"] == "control_request":
         kind = msg["request"]["subtype"]
         response = {"still_queued": []} if kind == "interrupt" else {}
@@ -273,6 +275,7 @@ async fn a_long_shell_output_is_short_for_the_model_and_whole_in_the_transcript(
         { "line": { "type": "user", "message": { "content": [result] }, "tool_use_result": { "stdout": "short" } } },
         hook("read", "tu-2", "cat Cargo.toml", &full),
         hook("small", "tu-3", "cargo build", "ok"),
+        hook("huge", "tu-4", "cargo build", &full.repeat(3)),
     ]);
     f.send(&asks.to_string(), json!({})).await;
     f.wait("end", |f| f.turns_completed() == 1).await;
@@ -287,8 +290,79 @@ async fn a_long_shell_output_is_short_for_the_model_and_whole_in_the_transcript(
     let reminder = read["hookSpecificOutput"]["additionalContext"].as_str();
     assert!(reminder.unwrap().contains("saint_code_read"));
     assert_eq!(told(&f, "small"), json!({}));
+    assert_eq!(told(&f, "huge"), json!({}), "Claude keeps this one in a file");
     let rows = f.payloads("tool.completed");
     assert!(rows.iter().any(|row| row.to_string().contains("Compiling crate number 200")));
+}
+
+#[tokio::test]
+async fn a_command_claude_waits_for_goes_to_saints_shell() {
+    let f = provider_fixture("claudeAgent", "claude-sonnet-5-5", FAKE, "full-access");
+    let hook = |id: &str, input: Value, agent: Value| {
+        let mut hook = json!({ "tool_name": "Bash", "tool_input": input });
+        if !agent.is_null() {
+            hook["agent_id"] = json!("a");
+            hook["agent_type"] = agent;
+        }
+        json!({
+            "id": id, "subtype": "hook_callback", "callback_id": "saint-own-shell",
+            "tool_use_id": id, "input": hook,
+        })
+    };
+    let used = json!({ "type": "tool_use", "id": "tu-s", "name": "mcp__saint__saint_shell", "input": { "command": "git status" } });
+    let result = json!({ "type": "tool_result", "tool_use_id": "tu-s", "content": [{ "type": "text", "text": "clean" }] });
+    let asks = json!([
+        hook("wait", json!({ "command": "git status" }), json!(null)),
+        hook("build", json!({ "command": "git status" }), json!("build")),
+        hook("own-agent", json!({ "command": "git status" }), json!("mine")),
+        hook("background", json!({ "command": "npm run dev", "run_in_background": true }), json!(null)),
+        { "line": { "type": "assistant", "message": { "id": "m", "content": [used] } } },
+        { "line": { "type": "user", "message": { "content": [result] } } },
+    ]);
+    f.send(&asks.to_string(), json!({})).await;
+    f.wait("end", |f| f.turns_completed() == 1).await;
+    for (id, denied) in [("wait", true), ("build", true), ("own-agent", false), ("background", false)] {
+        let decision = &told(&f, id)["hookSpecificOutput"]["permissionDecision"];
+        assert_eq!(*decision == "deny", denied, "{id}");
+    }
+    // Its row is the one Claude's shell would have.
+    let row = &f.payloads("tool.completed")[0];
+    assert_eq!((&row["detail"], &row["itemType"]), (&json!("Bash: git status"), &json!("command_execution")));
+    assert_eq!((&row["data"]["toolName"], &row["data"]["result"]["content"]), (&json!("Bash"), &json!("clean")));
+}
+
+#[tokio::test]
+async fn a_batch_that_finishes_the_work_ends_the_turn_with_its_reply() {
+    let input = json!({ "calls": [{ "tool": "saint_run_check" }], "reply": "Fixed, and the tests pass." });
+    let batch = |ok: bool| {
+        let check = json!({ "tool": "saint_run_check", "ok": ok, "result": { "ok": ok } });
+        let body = json!({ "ok": ok, "results": [check] }).to_string();
+        let name = "mcp__saint__saint_batch";
+        let used = json!({ "type": "tool_use", "id": "tu-b", "name": name, "input": input });
+        json!([
+            { "line": { "type": "assistant", "message": { "id": "b", "content": [used] } } },
+            {
+                "id": "batch", "subtype": "hook_callback", "callback_id": "saint-batch-reply",
+                "tool_use_id": "tu-b",
+                "input": {
+                    "tool_name": name, "tool_input": input,
+                    "tool_response": [{ "type": "text", "text": body }],
+                },
+            },
+        ])
+        .to_string()
+    };
+    for (ok, answer) in [(true, "Fixed, and the tests pass."), (false, "done")] {
+        let f = provider_fixture("claudeAgent", "claude-sonnet-5-5", FAKE, "full-access");
+        f.send(&batch(ok), json!({})).await;
+        f.wait("end", |f| f.turns_completed() == 1).await;
+        assert_eq!(told(&f, "batch")["continue"].is_null(), !ok);
+        let events = f.events();
+        let said = events.iter().map(|event| &event["payload"]);
+        let said = said.filter(|message| message["role"] == "assistant" && message["streaming"] == false);
+        assert_eq!(said.map(|message| &message["text"]).fold(&Value::Null, |_, text| text), answer);
+        assert_eq!(f.payloads("turn.completed")[0]["state"], "completed");
+    }
 }
 
 #[tokio::test]

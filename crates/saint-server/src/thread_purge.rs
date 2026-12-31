@@ -570,12 +570,8 @@ pub(crate) async fn purge_thread(state: &AppState, thread_id: &str) -> Result<bo
         tx.commit().map_err(|e| e.to_string())?;
         cleanup
     };
-    for scope in crate::thread_lifecycle::terminal_scope_ids(thread_id) {
-        // What its terminals printed goes with it.
-        if let Err(err) = state.terminal.close_with_options(&scope, None, false, true) {
-            tracing::debug!(thread_id, %err, "could not delete the terminal history of a thread");
-        }
-    }
+    // What its terminals printed goes with it.
+    crate::thread_lifecycle::close_terminals(state, thread_id, true).await;
     let thread = thread_id.to_string();
     let deleted = tokio::task::spawn_blocking(move || delete_checkpoint_refs(&thread, &cleanup))
         .await
@@ -619,11 +615,7 @@ async fn cleanup_before_purge(state: &AppState, thread_id: &str) {
     // Before the worktree goes: the process works in it.
     state.claude_processes.retire_and_wait(thread_id).await;
     crate::rpc::orchestration::cancel_active_turn(state, thread_id).await;
-    for scope in crate::thread_lifecycle::terminal_scope_ids(thread_id) {
-        if let Err(err) = state.terminal.close(&scope, None) {
-            tracing::debug!(thread_id, %err, "thread lifecycle cleanup skipped terminal close");
-        }
-    }
+    crate::thread_lifecycle::close_terminals(state, thread_id, false).await;
 }
 
 /// TypeScript `processThreadDeleted`: terminals close, the managed worktree is reclaimed
@@ -633,6 +625,8 @@ pub(crate) fn spawn_after_delete(state: &AppState, thread_id: &str, command_id: 
     let thread_id = thread_id.to_string();
     let retention = command_id.is_some_and(|id| id.starts_with(RETENTION_COMMAND_ID_PREFIX));
     tokio::spawn(async move {
+        // First, since stopping the provider can take a while.
+        crate::thread_lifecycle::close_terminals(&state, &thread_id, false).await;
         cleanup_before_purge(&state, &thread_id).await;
         if let Err(err) = crate::managed_worktrees::prune_projected(&state).await {
             tracing::warn!(%thread_id, %err, "thread lifecycle cleanup skipped managed worktree prune");

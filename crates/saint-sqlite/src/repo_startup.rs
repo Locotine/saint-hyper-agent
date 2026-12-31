@@ -35,6 +35,17 @@ pub struct TaskActivity {
     pub payload: Value,
 }
 
+/// A turn that came before another one of its thread.
+pub struct EarlierTurn {
+    pub turn_id: String,
+    /// It was stopped or failed.
+    pub cut_short: bool,
+    /// What started it. A turn the provider began by itself has none.
+    pub prompt: Option<String>,
+    /// The provider said or did something in it, so it read the prompt.
+    pub answered: bool,
+}
+
 impl SqliteStore {
     pub fn open_interactions(&self) -> Result<Vec<OpenInteraction>, SqliteStoreError> {
         let mut rows = self.conn.prepare(
@@ -173,6 +184,58 @@ impl SqliteStore {
             },
         );
         Ok(row.optional()?)
+    }
+
+    /// The turns before `turn_id`, newest first.
+    pub fn turns_before(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<EarlierTurn>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT p.turn_id, p.state IN ('interrupted', 'error'), m.text,
+                    p.state = 'completed'
+                    OR EXISTS (SELECT 1 FROM projection_thread_messages said
+                      WHERE said.thread_id = ?1 AND said.turn_id = p.turn_id
+                        AND said.role = 'assistant')
+                    OR EXISTS (SELECT 1 FROM projection_thread_activities did
+                      WHERE did.thread_id = ?1 AND did.turn_id = p.turn_id
+                        AND did.kind LIKE 'tool.%')
+             FROM projection_turns p
+             LEFT JOIN projection_thread_messages m ON m.message_id = p.pending_message_id
+             WHERE p.thread_id = ?1 AND p.turn_id IS NOT NULL
+               AND p.row_id < (SELECT t.row_id FROM projection_turns t
+                 WHERE t.thread_id = ?1 AND t.turn_id = ?2)
+             ORDER BY p.row_id DESC LIMIT 50",
+        )?;
+        let rows = rows.query_map([thread_id, turn_id], |row| {
+            Ok(EarlierTurn {
+                turn_id: row.get(0)?,
+                cut_short: row.get(1)?,
+                prompt: row.get(2)?,
+                answered: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The tool rows of a turn, as kind and payload, oldest first.
+    pub fn tool_rows(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<(String, Value)>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT kind, payload_json FROM projection_thread_activities
+             WHERE thread_id = ?1 AND turn_id = ?2
+               AND kind IN ('tool.started', 'tool.updated', 'tool.completed')
+             ORDER BY sequence IS NOT NULL, sequence, created_at, rowid",
+        )?;
+        let rows = rows.query_map([thread_id, turn_id], |row| {
+            let payload: String = row.get(1)?;
+            Ok((row.get(0)?, serde_json::from_str(&payload).unwrap_or_default()))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Completes the handoffs that earlier servers saved without a time and a status. The app

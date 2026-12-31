@@ -74,8 +74,10 @@ export async function runEmptyRouteRestoreRefresh(input: {
   readonly applyShellSnapshot: (snapshot: OrchestrationShellSnapshot) => void;
   readonly hasThreads: () => boolean;
 }): Promise<boolean> {
+  let serverHasThreads = false;
   const applyFreshShellSnapshot = async () => {
     const snapshot = await input.getShellSnapshot();
+    serverHasThreads = snapshot.threads.length > 0;
     input.applyShellSnapshot(snapshot);
     return input.hasThreads();
   };
@@ -88,6 +90,13 @@ export async function runEmptyRouteRestoreRefresh(input: {
     if (attempt + 1 < EMPTY_ROUTE_PROJECTION_POLL_ATTEMPTS) {
       await delay(EMPTY_ROUTE_PROJECTION_POLL_INTERVAL_MS);
     }
+  }
+
+  // The server lists threads, so its projections are intact and the fence kept this older list
+  // out. The full snapshot would only repeat that, and with long threads it is hundreds of
+  // megabytes that hold up every other reply on the connection.
+  if (serverHasThreads) {
+    return input.hasThreads();
   }
 
   // The full projection is only a recovery probe. Applying it here would bypass

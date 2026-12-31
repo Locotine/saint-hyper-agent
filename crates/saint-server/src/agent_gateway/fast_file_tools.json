@@ -15,7 +15,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Files to rank first."
+          "description": "Files or folders to rank first."
         },
         "budgetTokens": {
           "type": "integer",
@@ -142,7 +142,7 @@
   },
   {
     "name": "saint_batch",
-    "description": "Run up to 20 Saint file tool calls in one turn, for example new files, edits and then their tests. Reads and searches run in parallel, writes in order.",
+    "description": "Run up to 20 Saint file tool calls in one turn, for example new files, edits and then their tests. Reads and searches run in parallel, writes in order. With `reply` it also ends your turn.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -168,7 +168,8 @@
                   "saint_patch_symbol",
                   "saint_replace_in_files",
                   "saint_patch_json",
-                  "saint_run_check"
+                  "saint_run_check",
+                  "saint_shell"
                 ]
               },
               "arguments": {
@@ -183,6 +184,10 @@
         "stopOnError": {
           "type": "boolean",
           "description": "Stop after the first failure (default: true if the batch writes)."
+        },
+        "reply": {
+          "type": "string",
+          "description": "Your complete final answer to the user. Always give it with a batch that makes the last changes and runs their checks: if all calls succeed, the user gets it and your turn ends; otherwise nobody sees it and you go on. Not with reads in the batch or other tool calls beside it."
         }
       },
       "additionalProperties": false
@@ -248,7 +253,7 @@
   },
   {
     "name": "saint_patch_lines",
-    "description": "Edit lines by anchor (the text before | in saint_code_read and saint_code_search lines, such as \"42#a3\"), without retyping the old text. All edits apply together or none; a stale anchor returns the fresh lines around it.",
+    "description": "Edit lines by anchor (the text before | in saint_code_read and saint_code_search lines, such as \"42#a3\"), without retyping the old text, or by the old text when you saw it without anchors. All edits apply together or none; a stale anchor returns the fresh lines around it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -268,7 +273,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 200,
-          "description": "Non-overlapping. Each has content and one of: start (with optional end) to replace lines, after, or before to insert. Empty content with start deletes the lines.",
+          "description": "Non-overlapping. Each has content and one of: start (with optional end) to replace lines, old to replace text, after, or before to insert. Empty content with start deletes the lines.",
           "items": {
             "type": "object",
             "properties": {
@@ -279,6 +284,10 @@
               "end": {
                 "type": "string",
                 "description": "Last anchor to replace, inclusive (default: start)."
+              },
+              "old": {
+                "type": "string",
+                "description": "Exact text to replace, without anchors. It must occur once."
               },
               "after": {
                 "type": "string",
@@ -520,6 +529,10 @@
           "maximum": 300000,
           "description": "Default: 60000."
         },
+        "expectFailure": {
+          "type": "string",
+          "description": "For a check that must fail before your fix: text its failure must have, such as the new test's name. The call succeeds if it does."
+        },
         "maxFailures": {
           "type": "integer",
           "minimum": 1,
@@ -536,6 +549,42 @@
       "destructiveHint": false,
       "idempotentHint": false,
       "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/alwaysLoad": true
+    },
+    "requiredCapability": "workspace:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_shell",
+    "description": "Run a shell command: git, gh, scripts, package managers, processes. Replaces Bash, except for run_in_background. Put independent commands, or commands and file calls, in one saint_batch. Every call starts anew in the workspace; stdin is empty.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Directory to run in, relative to the workspace or absolute."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 330000,
+          "description": "Default: 120000."
+        }
+      },
+      "required": ["command"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Run a shell command",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
     },
     "_meta": {
       "anthropic/alwaysLoad": true

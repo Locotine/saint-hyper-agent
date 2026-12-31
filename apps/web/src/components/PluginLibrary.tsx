@@ -513,7 +513,7 @@ export function PluginLibrary(props?: {
         />
       </div>
       <div className="flex-1" />
-      <div className="inline-flex rounded-full border border-border/60 bg-background/60 p-0.5">
+      <div className="inline-flex rounded-full border border-border/60 bg-background/60 p-0.5 max-md:min-w-0 max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:*:shrink-0">
         {enabledProviderOrder.map((provider) => {
           const capabilities = providerCapabilities[provider];
           const label = PROVIDER_DISPLAY_NAMES[provider];

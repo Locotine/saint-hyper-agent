@@ -30,6 +30,7 @@ use crate::{
 };
 
 mod acp;
+mod batch_reply;
 pub(crate) use shell_output::ShellOutputs;
 pub(crate) use acp::OWN_ENV as ANTIGRAVITY_ENV;
 pub(crate) mod opencode;
@@ -53,6 +54,7 @@ mod opencode_tests;
 mod waiting_messages_tests;
 mod project_folder;
 mod provider_handoff;
+mod stopped_calls;
 
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
@@ -63,6 +65,7 @@ mod turn_diff;
 mod unanswered;
 pub(crate) mod turn_tasks;
 mod user_requests;
+mod workspace_brief;
 pub mod sidechat;
 mod shell_output;
 mod subagent_effort;
@@ -133,17 +136,14 @@ fn snapshot_from(db: &saint_sqlite::SqliteStore, shell: bool) -> Result<Value, R
         db.list_threads_json()
     }.map_err(snapshot_error)?;
     let seq = db.orchestration_max_sequence().map_err(snapshot_error)?.max(0);
-    let mut snapshot = json!({
-        "snapshotSequence": seq,
-        "projects": projects,
-        "threads": threads,
-        "spaces": spaces,
-        "updatedAt": now_iso(),
-    });
+    let mut snapshot = json!({ "snapshotSequence": seq, "updatedAt": now_iso() });
     if shell {
         let repair = projects.is_empty() && threads.is_empty()
             && db.has_live_project_event().map_err(snapshot_error)?;
         snapshot["requiresEmptyProjectShellRepair"] = Value::Bool(repair);
+    }
+    for (key, rows) in [("projects", projects), ("threads", threads), ("spaces", spaces)] {
+        snapshot[key] = Value::Array(rows);
     }
     Ok(snapshot)
 }
@@ -445,11 +445,13 @@ fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Result<Val
             .map_err(snapshot_error)?
             .max(0);
         let history_revision_seq = thread_history_revision_sequence(db, thread_id, snapshot_seq)?;
-        Ok(json!({
+        let mut snapshot = json!({
             "snapshotSequence": snapshot_seq,
-            "thread": thread,
             "historyRevisionSequence": history_revision_seq,
-        }))
+        });
+        // Moved in: inside `json!` the whole chat would be copied.
+        snapshot["thread"] = thread;
+        Ok(snapshot)
     })
 }
 
@@ -494,15 +496,16 @@ fn replay_events(
     from_sequence_exclusive: i64,
     thread_id: Option<&str>,
 ) -> Result<Value, RpcError> {
-    let guard = snapshot_db(state)?;
     let from = from_sequence_exclusive.max(0);
-    let rows = match thread_id {
-        Some(tid) => guard.list_thread_orchestration_events_after(tid, from, i64::MAX),
-        None => guard.list_orchestration_events_after(from, i64::MAX),
-    }
-    .map_err(|err| {
-        tracing::warn!(%err, "orchestration.replayEvents failed");
-        RpcError::new("Failed to replay orchestration events")
+    let rows = read_snapshot(state, |db| {
+        match thread_id {
+            Some(tid) => db.list_thread_orchestration_events_after(tid, from, i64::MAX),
+            None => db.list_orchestration_events_after(from, i64::MAX),
+        }
+        .map_err(|err| {
+            tracing::warn!(%err, "orchestration.replayEvents failed");
+            RpcError::new("Failed to replay orchestration events")
+        })
     })?;
     Ok(Value::Array(
         rows.into_iter().map(event_row_to_json).collect(),
@@ -2382,6 +2385,7 @@ pub(crate) async fn dispatch_command_scoped(
                     runtime_mode: effective_runtime_mode,
                     interaction_mode: effective_interaction_mode,
                     prompt: full_prompt,
+                    aside: None,
                     image_attachments,
                     all_attachment_paths,
                     cwd: effective_cwd,
@@ -3601,6 +3605,7 @@ fn start_turn_execution(
         runtime_mode: queued.runtime_mode,
         interaction_mode: queued.interaction_mode,
         prompt: queued.prompt,
+        aside: None,
         image_attachments: queued.image_attachments,
         all_attachment_paths: queued.all_attachment_paths,
         cwd: queued.cwd,
@@ -4286,7 +4291,11 @@ pub async fn handle_with_scope(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let replayed = replay_events(&state, from_seq, thread_filter);
+            let thread = thread_filter.map(ToString::to_string);
+            let replayed = snapshot_off_thread(&state, move |state| {
+                replay_events(state, from_seq, thread.as_deref())
+            })
+            .await;
             RpcOutcome::Unary(match (scope.as_deref(), replayed) {
                 (Some(scope), Ok(Value::Array(events))) => {
                     let model = crate::client_access::ClientReadModel::load(&state);
@@ -4341,11 +4350,10 @@ pub async fn handle_with_scope(
                 };
             let snap_seq = snapshot["snapshotSequence"].as_i64().unwrap_or(0);
             let handle = tokio::spawn(async move {
+                let mut item = json!({ "kind": "snapshot" });
+                item["snapshot"] = snapshot;
                 if out_tx
-                    .send(encode_chunk(
-                        &request_id,
-                        json!({ "kind": "snapshot", "snapshot": snapshot }),
-                    ))
+                    .send(encode_chunk(&request_id, item))
                     .await
                     .is_err()
                 {
@@ -4436,10 +4444,9 @@ pub async fn handle_with_scope(
                     ));
                 }
                 let sequence = snap["snapshotSequence"].as_i64().unwrap_or(0);
-                Ok((
-                    sequence,
-                    vec![json!({ "kind": "snapshot", "snapshot": snap })],
-                ))
+                let mut item = json!({ "kind": "snapshot" });
+                item["snapshot"] = snap;
+                Ok((sequence, vec![item]))
             })
             .await;
             let (high_water, initial_items): (i64, Vec<Value>) = match start {
@@ -4695,6 +4702,8 @@ struct LiveTurnRequest {
     runtime_mode: String,
     interaction_mode: String,
     prompt: String,
+    /// What the agent has to know besides a native command, which has to be the whole prompt.
+    aside: Option<String>,
     image_attachments: Vec<(PathBuf, String)>,
     all_attachment_paths: Vec<PathBuf>,
     cwd: Option<String>,
@@ -4720,6 +4729,7 @@ impl LiveTurnRequest {
             runtime_mode: self.runtime_mode.clone(),
             interaction_mode: self.interaction_mode.clone(),
             prompt: String::new(),
+            aside: None,
             image_attachments: Vec::new(),
             all_attachment_paths: Vec::new(),
             cwd: self.cwd.clone(),
@@ -5717,6 +5727,10 @@ struct FastToolsMcpTurnConfig {
     computer: bool,
     /// The thread is offered the desktop app's browser.
     browser: bool,
+    /// The session runs its commands with `saint_shell`.
+    shell: bool,
+    /// What the user's settings leave to Claude's own tools.
+    rules: crate::agent_gateway::claude_rules::ClaudeRules,
 }
 
 impl FastToolsMcpTurnConfig {
@@ -5802,6 +5816,11 @@ fn prepare_fast_tools_mcp_config(
         let turn = caller.turn_id.as_deref();
         state.computer.is_on(&caller.thread_id, turn)
     });
+    let shell = caller.as_ref().is_some_and(|caller| {
+        crate::agent_gateway::shell_tool::offered(state, caller)
+    });
+    let rules = caller.as_ref().filter(|_| provider == "claudeAgent");
+    let rules = rules.map(|caller| crate::agent_gateway::claude_rules::of(state, &caller.thread_id));
     let connector_state = super::server_and_provider::mcp::for_thread(
         state,
         caller.as_ref().map(|caller| caller.thread_id.as_str()),
@@ -5854,6 +5873,8 @@ fn prepare_fast_tools_mcp_config(
         writable,
         computer,
         browser,
+        shell,
+        rules: rules.unwrap_or_default(),
     })
 }
 
@@ -6095,13 +6116,19 @@ fn build_provider_command(
             }
             // Saint's host policy and subagents, as the TypeScript adapter gave the SDK session.
             // Passed as files: a multi-line argument does not survive a `.cmd` shim on Windows.
+            let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
+                provider,
+                fast_tools_mcp.is_some(),
+                fast_tools_mcp.is_some_and(|mcp| mcp.writable),
+                fast_tools_mcp.is_some_and(|mcp| mcp.browser),
+            );
             let mut policy = crate::harness_policy::claude_system_prompt_append(
-                crate::harness_policy::HarnessCapabilities::for_provider(
-                    provider,
-                    fast_tools_mcp.is_some(),
-                    fast_tools_mcp.is_some_and(|mcp| mcp.writable),
-                    fast_tools_mcp.is_some_and(|mcp| mcp.browser),
-                ),
+                crate::harness_policy::HarnessCapabilities {
+                    shell: fast_tools_mcp.is_some_and(|mcp| mcp.shell),
+                    outside_files: fast_tools_mcp.is_some_and(|mcp| !mcp.rules.files),
+                    reply: fast_tools_mcp.is_some_and(|mcp| !mcp.rules.stop),
+                    ..capabilities
+                },
             );
             // A process of a turn with other tools does not fit, because this file differs.
             if fast_tools_mcp.is_some_and(|mcp| mcp.computer) {
@@ -6475,6 +6502,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
     let carried = unanswered::carry_over(&mut req, &provider, current_resume_id.as_deref());
+    stopped_calls::tell(&mut req, &provider);
     if current_resume_id.is_none() {
         history::bring_along(&mut req, &carried);
     }
@@ -6703,6 +6731,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     resume_id: current_resume_id.as_deref(),
                     preamble: &host_context,
                     prompt: &req.prompt,
+                    aside: req.aside.as_deref(),
                     images: &req.image_attachments,
                     gateway,
                     connectors,
@@ -6732,6 +6761,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     resume_id: current_resume_id.as_deref(),
                     preamble: &host_context,
                     prompt: &req.prompt,
+                    aside: req.aside.as_deref(),
                     images: &req.image_attachments,
                     has_attachments: !req.all_attachment_paths.is_empty(),
                     gateway,
@@ -6868,7 +6898,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             }
         }
 
-        let (mut cmd, stdin_payload) = build_provider_command(
+        let (mut cmd, mut stdin_payload) = build_provider_command(
             &bin_path,
             &provider,
             &instance_id,
@@ -6889,6 +6919,13 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             req.cwd.as_deref(),
             fast_tools_mcp.as_ref(),
         );
+        let opens_chat = provider == "claudeAgent"
+            && current_resume_id.is_none()
+            && fast_tools_mcp.as_ref().is_some_and(|mcp| !mcp.rules.files)
+            && !crate::harness_policy::is_native_slash_command(&prompt);
+        if let Some(payload) = stdin_payload.as_mut().filter(|_| opens_chat) {
+            workspace_brief::add(payload, req.cwd.as_deref()).await;
+        }
         // The gateway token reaches each provider only through its own MCP config (Claude
         // headers, Codex's excluded variable): an inherited variable would let the model's shell
         // commands read it.
@@ -7143,6 +7180,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         let mut claude_account_error = false;
         let mut claude_assistant_error: Option<String> = None;
         let mut claude_requests = claude_requests::ClaudeRequests::default();
+        let mut claude_reply = batch_reply::BatchReply::default();
         // Claude says something nobody asked for: news of a background task.
         let mut claude_own_answer = false;
         // The turn is over once Claude has nothing left to say and nothing to ask.
@@ -7341,6 +7379,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                 notices: &mut claude_notices,
                                                 calls: &mut claude_calls,
                                                 agents: &mut claude_agents,
+                                                reply: Some(&mut claude_reply),
                                             };
                                             if let Some(answer) = claude_hooks::answer(&req, &mut work, &val) {
                                                 if let Some(pipe) = claude_live_stdin.as_mut() {
@@ -7355,6 +7394,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                             if matches!(ev_type, "assistant" | "stream_event") && claude_unanswered.is_empty() {
                                                 claude_own_answer = true;
                                             }
+                                            claude_reply.on_line(&val);
                                             let waited = claude_task_requests.on_line(&val);
                                             send_task_request(&mut claude_live_stdin, &mut claude_task_requests, waited).await;
                                             match ev_type {
@@ -7630,6 +7670,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                     }
                                                 }
                                                 "result" => {
+                                                    if let Some(lines) = claude_reply.answer(&val) {
+                                                        for line in lines.into_iter().rev() {
+                                                            skipped_lines.push_front(line);
+                                                        }
+                                                        continue;
+                                                    }
                                                     if let Some(session) = claude_session.as_mut() {
                                                         session.usage.on_result(&val);
                                                         claude_fast_mode = fast_mode_change(&mut session.fast_mode, &val)
@@ -9409,6 +9455,29 @@ mod ts_parity_tests {
             refused.iter().all(Option::is_none),
             "too long, ahead, and no such thread"
         );
+    }
+
+    #[test]
+    fn opening_a_chat_copies_nothing_that_was_read() {
+        let state = AppState::with_db(None, None);
+        seed_thread(&state, "t-big");
+        let db = state.db.as_ref().unwrap();
+        let payload = json!({ "data": { "rows": vec![json!({ "text": "x" }); 2_000] } }).to_string();
+        db.lock()
+            .unwrap()
+            .insert_thread_activity(
+                "a", "t-big", None, "tool", "tool.completed", "Ran", &payload, None,
+                "2026-12-31T00:00:00Z",
+            )
+            .unwrap();
+        let (parsed, _) = crate::rpc_ws::allocations::during(|| {
+            serde_json::from_str::<Value>(&payload).unwrap()
+        });
+        let (opened, snapshot) = crate::rpc_ws::allocations::during(|| {
+            build_thread_detail_snapshot(&state, "t-big").unwrap()
+        });
+        assert_eq!(snapshot["thread"]["activities"][0]["payload"].to_string(), payload);
+        assert!(opened < parsed + parsed / 2, "{opened} allocations, {parsed} to parse the payload");
     }
 
     #[test]

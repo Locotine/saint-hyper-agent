@@ -47,7 +47,7 @@ while True:
             if option["id"] == params["configId"]: option["currentValue"] = params["value"]
         result = {"configOptions": config}
     elif method == "session/prompt":
-        text = params["prompt"][-1]["text"]
+        text = next(block["text"] for block in params["prompt"] if block["type"] == "text")
         steps = json.loads(text[text.index("steps [") + 6:]) if "steps [" in text else []
         stopped = False
         for number, step in enumerate(steps):
@@ -370,6 +370,38 @@ async fn an_interrupt_tells_the_agent_to_stop() {
     f.wait("end", |f| !f.payloads("turn.completed").is_empty())
         .await;
     assert_ne!(f.payloads("turn.completed")[0]["state"], "completed");
+}
+
+#[tokio::test]
+async fn a_message_or_command_after_a_stop_names_the_cut_off_call() {
+    let f = agent("auto", "full-access", json!({}));
+    let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "execute",
+        "title": "Run", "status": "in_progress", "rawInput": { "command": "deploy it" } });
+    f.send(&steps(json!([call, null])), json!({})).await;
+    f.wait("the call", |f| !f.payloads("tool.updated").is_empty())
+        .await;
+    dispatch_command(
+        f.state.clone(),
+        json!({ "type": "thread.turn.interrupt", "commandId": "stop", "threadId": THREAD, "createdAt": now_iso() }),
+    )
+    .await
+    .unwrap();
+    f.wait("end", |f| f.turns_completed() == 1).await;
+
+    f.run("/plan-it now", json!({})).await;
+    f.run("go on", json!({})).await;
+    f.run("and on", json!({})).await;
+    let prompts = sent(&f, "session/prompt");
+    let texts = |at: usize| -> Vec<String> {
+        let blocks = prompts[at]["prompt"].as_array().unwrap().iter();
+        blocks.map(|block| block["text"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(texts(1)[0], "/plan-it now");
+    for note in [&texts(1)[1], &texts(2)[0]] {
+        assert!(note.contains("<stopped_calls>") && note.contains(": deploy it\n"), "{note}");
+    }
+    assert!(texts(2)[0].ends_with("go on"));
+    assert!(!texts(3)[0].contains("<stopped_calls>"));
 }
 
 #[tokio::test]

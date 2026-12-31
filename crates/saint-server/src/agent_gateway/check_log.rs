@@ -844,6 +844,22 @@ pub(super) fn filter_check_log(input: &CheckLogInput<'_>) -> Value {
     out
 }
 
+/// Whether a test runner that ended well had nothing to run, such as after a filter that matches
+/// no test.
+pub(super) fn ran_no_tests(log: &str) -> bool {
+    static RE: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [none, cargo, some] = RE.get_or_init(|| {
+        [
+            // node:test, bun and Vitest.
+            r"(?m)^\S?\s*tests 0\s*$|^\s*0 pass\s*$|No test files found",
+            r"(?m)^test result: ok\. 0 passed",
+            r"(?m)^test result: ok\. [1-9]\d* passed",
+        ]
+        .map(|pattern| Regex::new(pattern).expect("fixed pattern"))
+    });
+    none.is_match(log) || (cargo.is_match(log) && !some.is_match(log))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +890,24 @@ mod tests {
                 max_failures: input["maxFailures"].as_i64(),
             });
             assert_eq!(output, case["output"], "case {index}");
+        }
+    }
+
+    #[test]
+    fn a_run_without_tests_is_told_from_one_with_tests() {
+        let cargo = "test result: ok. 0 passed; 0 failed\n";
+        for (log, none) in [
+            ("ℹ tests 0\nℹ pass 0\n", true),
+            ("# tests 0\n# pass 0\n", true),
+            ("ℹ tests 10\nℹ pass 10\n", false),
+            (" 0 pass\n 0 fail\n", true),
+            (" 10 pass\n 0 fail\n", false),
+            ("No test files found, exiting with code 0\n", true),
+            (cargo, true),
+            (&format!("{cargo}test result: ok. 3 passed; 0 failed\n"), false),
+            ("Finished\n", false),
+        ] {
+            assert_eq!(ran_no_tests(log), none, "{log}");
         }
     }
 }

@@ -42,30 +42,44 @@ pub(crate) fn close_terminals_opened_before(
 }
 
 /// TypeScript `cleanupArchivedThread`, then retention. A stale archive (the thread was
-/// restored since) closes nothing.
+/// restored since) closes nothing. The archive does not wait for it.
 pub(crate) fn after_thread_archived(state: &AppState, thread_id: &str, archived_at: &str) {
-    let still_archived = state
-        .db
-        .as_ref()
-        .and_then(|db| db.lock().ok()?.live_thread_archived_at(thread_id).ok())
-        .flatten()
-        .is_some();
-    if still_archived {
-        if let Err(err) = close_terminals_opened_before(state, thread_id, archived_at) {
-            tracing::warn!(thread_id, %err, "thread archive cleanup skipped terminal close");
+    let (state, thread_id) = (state.clone(), thread_id.to_string());
+    let archived_at = archived_at.to_string();
+    tokio::task::spawn_blocking(move || {
+        let still_archived = state
+            .db
+            .as_ref()
+            .and_then(|db| db.lock().ok()?.live_thread_archived_at(&thread_id).ok())
+            .flatten()
+            .is_some();
+        if still_archived {
+            if let Err(err) = close_terminals_opened_before(&state, &thread_id, &archived_at) {
+                tracing::warn!(thread_id, %err, "thread archive cleanup skipped terminal close");
+            }
         }
+        crate::managed_worktrees::spawn_prune(&state, "thread.archived");
+    });
+}
+
+/// Closes every terminal of a thread, away from the threads that serve requests.
+pub(crate) async fn close_terminals(state: &AppState, thread_id: &str, delete_history: bool) {
+    let (terminal, thread_id) = (state.terminal.clone(), thread_id.to_string());
+    let closed = tokio::task::spawn_blocking(move || {
+        for scope in terminal_scope_ids(&thread_id) {
+            if let Err(err) = terminal.close_with_options(&scope, None, false, delete_history) {
+                tracing::debug!(thread_id, %err, "thread lifecycle cleanup skipped terminal close");
+            }
+        }
+    });
+    if let Err(err) = closed.await {
+        tracing::warn!(%err, "closing the terminals of a thread failed");
     }
-    crate::managed_worktrees::spawn_prune(state, "thread.archived");
 }
 
 /// TypeScript `processThreadDeleted`: close every terminal, then reclaim the worktree while
-/// the soft-deleted row still names it.
+/// the soft-deleted row still names it. The delete does not wait for it.
 pub(crate) fn after_thread_deleted(state: &AppState, thread_id: &str, command_id: Option<&str>) {
-    for scope in terminal_scope_ids(thread_id) {
-        if let Err(err) = state.terminal.close(&scope, None) {
-            tracing::debug!(thread_id, %err, "thread lifecycle cleanup skipped terminal close");
-        }
-    }
     crate::attachment_cleanup::release(
         state,
         thread_id,
@@ -108,6 +122,16 @@ mod tests {
         ids
     }
 
+    /// The cleanup runs after the command was answered.
+    async fn no_terminals(state: &AppState) {
+        for _ in 0..200 {
+            if open_terminals(state).is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("still open: {:?}", open_terminals(state));
+    }
     #[tokio::test]
     async fn archive_closes_older_terminals_and_delete_closes_all() {
         let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
@@ -141,12 +165,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(open_terminals(&state).is_empty());
+        no_terminals(&state).await;
 
         // A terminal opened after the archive survives a late archive cleanup.
         std::thread::sleep(std::time::Duration::from_millis(20));
         open(&state, "t-life", "after");
         after_thread_archived(&state, "t-life", &now);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(
             open_terminals(&state),
             vec![("t-life".to_string(), "after".to_string())]
@@ -158,7 +183,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(open_terminals(&state).is_empty());
+        no_terminals(&state).await;
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

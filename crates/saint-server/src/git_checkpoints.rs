@@ -280,10 +280,32 @@ fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<Value>, String>
 }
 
 /// The patch between two checkpoints; `None` when one of them is gone.
-pub(crate) fn diff(cwd: &Path, from: &str, to: &str, ignore_whitespace: bool) -> Option<String> {
+/// No screen shows a longer diff, and one reply holds up all others on its connection.
+const MAX_DIFF_BYTES: usize = 20_000_000;
+
+pub(crate) fn diff(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    ignore_whitespace: bool,
+) -> Result<String, String> {
+    diff_up_to(cwd, from, to, ignore_whitespace, MAX_DIFF_BYTES)
+}
+
+fn diff_up_to(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+    ignore_whitespace: bool,
+    limit: usize,
+) -> Result<String, String> {
     let git = git(cwd);
-    let (from, to) = (git.commit(from)?, git.commit(to)?);
-        let mut args = vec![
+    let unavailable = || "Checkpoint ref is unavailable for diff operation.".to_string();
+    let from = git.commit(from).ok_or_else(unavailable)?;
+    let to = git.commit(to).ok_or_else(unavailable)?;
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--relative",
         "--patch",
@@ -296,8 +318,17 @@ pub(crate) fn diff(cwd: &Path, from: &str, to: &str, ignore_whitespace: bool) ->
         args.push("--ignore-all-space");
     }
     args.extend([from.as_str(), to.as_str()]);
-    let patch = git.run(&args).ok()?;
-    Some(String::from_utf8_lossy(&patch).into_owned())
+    let diff = saint_git::git_diff_output(cwd, &args, limit).map_err(|error| {
+        tracing::warn!(%error, "Could not read a checkpoint diff");
+        unavailable()
+    })?;
+    if diff.truncated {
+        return Err(format!(
+            "These changes are too large to show (over {} MB).",
+            limit / 1_000_000
+        ));
+    }
+    Ok(diff.patch)
 }
 
 pub(crate) fn copy(cwd: &Path, from: &str, to: &str) -> Result<(), String> {
@@ -448,6 +479,19 @@ fn merge_reverse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_diff_over_the_limit_is_refused_instead_of_sent() {
+        let repo = Repo::new();
+        repo.write("big.txt", &"line\n".repeat(1_000));
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-qm", "big"]);
+        let diff = |limit| diff_up_to(repo.dir(), "HEAD~1", "HEAD", true, limit);
+        assert!(diff(1_000_000).unwrap().contains("+line"));
+        assert!(diff(1_000).unwrap_err().contains("too large to show"));
+        let gone = diff_up_to(repo.dir(), "nope", "HEAD", true, 1_000);
+        assert!(gone.unwrap_err().contains("unavailable"));
+    }
 
     struct Repo(Scratch);
 

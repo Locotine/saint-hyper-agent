@@ -352,7 +352,11 @@ pub async fn handle_native_ws_feature(
         .as_ref()
         .map_or_else(|| !state.config.requires_auth(), |s| s.role == "owner");
     let client_scope = extract_client_scope(&headers, &pairs, auth_session.as_ref());
-    ws.on_upgrade(move |socket| {
+    // A browser sends a message as one frame. The default frame limit (16 MiB) would close the
+    // whole connection, with every request on it, over one large save.
+    ws.max_frame_size(MAX_MESSAGE_BYTES)
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
         serve_ws_loop(
             socket,
             state,
@@ -452,8 +456,7 @@ async fn serve_ws_loop(
         }
     });
 
-    let active_tasks: Arc<tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>> =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let active_tasks = ActiveTasks::default();
 
     // Requests run side by side, except those of one lane (`ordered_lane`).
     let mut lanes: HashMap<String, tokio::sync::oneshot::Receiver<()>> = HashMap::new();
@@ -490,9 +493,7 @@ async fn serve_ws_loop(
                         }
                         "Interrupt" => {
                             if let Some(req_id) = frame.get("requestId").map(value_to_id) {
-                                if let Some(handle) = active_tasks.lock().await.remove(&req_id) {
-                                    handle.abort();
-                                }
+                                active_tasks.cancel(&req_id);
                             }
                         }
                         "Request" => {
@@ -649,8 +650,8 @@ async fn serve_ws_loop(
                                 let (done, wait) = tokio::sync::oneshot::channel();
                                 (lanes.insert(lane, wait), done)
                             });
-                            let mut tasks_guard = active_tasks.lock().await;
-                            let handle = tokio::spawn(async move {
+                            let started = std::time::Instant::now();
+                            active_tasks.start(req_id, async move {
                                 // Dropped when this request is done, which lets the next one go.
                                 let _done = match turn {
                                     Some((before, done)) => {
@@ -669,7 +670,7 @@ async fn serve_ws_loop(
                                 };
                                 let outcome = crate::rpc::dispatch_with_scope(
                                     state_c,
-                                    method,
+                                    method.clone(),
                                     payload,
                                     req_id_c.clone(),
                                     out_tx_c.clone(),
@@ -678,22 +679,21 @@ async fn serve_ws_loop(
                                 .await;
                                 match outcome {
                                     RpcOutcome::Unary(Ok(val)) => {
+                                        note_request(&method, started.elapsed(), None);
                                         let _ = out_tx_c.send(encode_exit_ok(&req_id_c, val)).await;
-                                        tasks_c.lock().await.remove(&req_id_c);
+                                        tasks_c.finish(&req_id_c);
                                     }
                                     RpcOutcome::Unary(Err(err)) => {
+                                        note_request(&method, started.elapsed(), Some(&err));
                                         let _ =
                                             out_tx_c.send(encode_exit_err(&req_id_c, &err)).await;
-                                        tasks_c.lock().await.remove(&req_id_c);
+                                        tasks_c.finish(&req_id_c);
                                     }
                                     RpcOutcome::Stream(stream_handle) => {
-                                        let mut guard = tasks_c.lock().await;
-                                        guard.insert(req_id_c.clone(), stream_handle);
+                                        tasks_c.follow(&req_id_c, stream_handle);
                                     }
                                 }
                             });
-                            tasks_guard.insert(req_id, handle);
-                            drop(tasks_guard);
                         }
                         _ => {}
                     }
@@ -705,11 +705,71 @@ async fn serve_ws_loop(
         }
     }
 
-    for (_, handle) in active_tasks.lock().await.drain() {
-        handle.abort();
-    }
+    active_tasks.cancel_all();
     drop(out_tx);
     writer_task.abort();
+}
+
+/// The largest message a client may send: tungstenite's own message limit.
+const MAX_MESSAGE_BYTES: usize = 64 << 20;
+
+/// A request that takes this long is worth a line in the log.
+const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Leaves a trace of failed and slow requests in the local log: the method, the time and the
+/// error code, never the payload or the message.
+fn note_request(method: &str, took: std::time::Duration, error: Option<&RpcError>) {
+    let ms = took.as_millis();
+    match error {
+        Some(error) => {
+            let code = error.code.as_deref().or(error.tag.as_deref()).unwrap_or("WsRpcError");
+            tracing::warn!(%method, ms, code, "RPC failed");
+        }
+        None if took >= SLOW_REQUEST => tracing::warn!(%method, ms, "RPC was slow"),
+        None => {}
+    }
+}
+
+/// The running requests and streams of one connection, by request id.
+#[derive(Clone, Default)]
+struct ActiveTasks(Arc<std::sync::Mutex<HashMap<String, JoinHandle<()>>>>);
+
+impl ActiveTasks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The task cannot remove itself before it is registered: it needs the lock held here.
+    fn start(&self, id: String, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.lock();
+        let handle = tokio::spawn(task);
+        tasks.insert(id, handle);
+    }
+
+    /// Puts the stream a request opened in the place of the request. A request cancelled while
+    /// it opened the stream has no place any more, and the stream ends with it.
+    fn follow(&self, id: &str, stream: JoinHandle<()>) {
+        match self.lock().get_mut(id) {
+            Some(task) => *task = stream,
+            None => stream.abort(),
+        }
+    }
+
+    fn finish(&self, id: &str) {
+        self.lock().remove(id);
+    }
+
+    fn cancel(&self, id: &str) {
+        if let Some(task) = self.lock().remove(id) {
+            task.abort();
+        }
+    }
+
+    fn cancel_all(&self) {
+        for (_, task) in self.lock().drain() {
+            task.abort();
+        }
+    }
 }
 
 /// How long a command waits for the one before it on the same thread.
@@ -735,16 +795,27 @@ fn value_to_id(v: &Value) -> String {
     }
 }
 
+// These two borrow the value: `json!({ "value": value })` would copy all of it first, which for a
+// long chat took longer than reading the chat from the database.
 pub fn encode_exit_ok(request_id: &str, value: Value) -> String {
-    json!({
-        "_tag": "Exit",
-        "requestId": request_id,
-        "exit": {
-            "_tag": "Success",
-            "value": value,
-        }
-    })
-    .to_string()
+    #[derive(serde::Serialize)]
+    struct Success<'a> {
+        _tag: &'a str,
+        value: &'a Value,
+    }
+    #[derive(serde::Serialize)]
+    struct Exit<'a> {
+        _tag: &'a str,
+        exit: Success<'a>,
+        #[serde(rename = "requestId")]
+        request_id: &'a str,
+    }
+    let exit = Success { _tag: "Success", value: &value };
+    frame(&Exit { _tag: "Exit", exit, request_id })
+}
+
+fn frame(frame: &impl serde::Serialize) -> String {
+    serde_json::to_string(frame).expect("a frame has string keys only")
 }
 
 #[test]
@@ -796,12 +867,61 @@ pub fn encode_exit_err(request_id: &str, err: &RpcError) -> String {
 }
 
 pub fn encode_chunk(request_id: &str, value: Value) -> String {
-    json!({
-        "_tag": "Chunk",
-        "requestId": request_id,
-        "values": [value],
-    })
-    .to_string()
+    #[derive(serde::Serialize)]
+    struct Chunk<'a> {
+        _tag: &'a str,
+        #[serde(rename = "requestId")]
+        request_id: &'a str,
+        values: [&'a Value; 1],
+    }
+    frame(&Chunk { _tag: "Chunk", request_id, values: [&value] })
+}
+
+/// Counts what each thread of the unit tests allocates, so that a test can tell a copy of a large
+/// value from a loan without measuring time.
+#[cfg(test)]
+pub(crate) mod allocations {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    struct Counting;
+
+    thread_local!(static COUNT: Cell<usize> = const { Cell::new(0) });
+
+    // SAFETY: every call goes on to the system allocator unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+            System.dealloc(block, layout)
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    pub fn during<T>(work: impl FnOnce() -> T) -> (usize, T) {
+        let before = COUNT.with(Cell::get);
+        let done = work();
+        (COUNT.with(Cell::get) - before, done)
+    }
+}
+
+#[test]
+fn frames_keep_their_form_and_do_not_copy_the_value() {
+    let value = json!(vec![json!({ "text": "x" }); 1_000]);
+    let exit = json!({ "_tag": "Exit", "requestId": "7", "exit": { "_tag": "Success", "value": value } });
+    let chunk = json!({ "_tag": "Chunk", "requestId": "7", "values": [value] });
+    for (encode, expected) in [(encode_exit_ok as fn(&str, Value) -> String, exit), (encode_chunk, chunk)] {
+        let value = value.clone();
+        let (allocations, frame) = allocations::during(|| encode("7", value));
+        assert_eq!(frame, expected.to_string());
+        assert!(allocations < 100, "{allocations} allocations for 1,000 rows");
+    }
 }
 
 #[test]
@@ -816,4 +936,20 @@ fn commands_of_one_thread_and_typing_in_one_terminal_share_a_lane() {
     let write = json!({ "threadId": "a", "terminalId": "1", "data": "x" });
     assert!(ordered_lane("terminal.write", &write).is_some_and(|lane| Some(lane) != start));
     assert_eq!(ordered_lane("orchestration.getSnapshot", &json!({ "threadId": "a" })), None);
+}
+
+#[tokio::test]
+async fn a_stream_opened_by_a_cancelled_request_ends() {
+    let tasks = ActiveTasks::default();
+    let (alive, mut ended) = mpsc::channel::<()>(1);
+    let stream = tokio::spawn(async move {
+        let _alive = alive;
+        std::future::pending::<()>().await;
+    });
+    tasks.start("1".into(), std::future::pending());
+    tasks.cancel("1");
+    tasks.follow("1", stream);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), ended.recv()).await;
+    assert_eq!(closed, Ok(None));
+    assert!(tasks.lock().is_empty());
 }

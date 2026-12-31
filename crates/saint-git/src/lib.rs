@@ -103,7 +103,12 @@ pub fn git_has_origin_remote(cwd: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn git_per_file_numstat(cwd: &Path) -> HashMap<String, (u32, u32)> {
+/// Lines added and removed per file. `new_files` are the files git does not track that the caller
+/// shows: status lists a new folder as one entry, and reading everything inside it is wasted.
+pub fn git_per_file_numstat<'a>(
+    cwd: &Path,
+    new_files: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, (u32, u32)> {
     let mut map: HashMap<String, (u32, u32)> = HashMap::new();
     let parse_z_numstat = |raw: &str, out: &mut HashMap<String, (u32, u32)>| {
         let mut iter = raw.split('\0');
@@ -140,19 +145,16 @@ pub fn git_per_file_numstat(cwd: &Path) -> HashMap<String, (u32, u32)> {
         parse_z_numstat(&staged, &mut map);
         parse_z_numstat(&unstaged, &mut map);
     }
-    // Include untracked files line counts as insertions so workingTree stats match TS.
-    if let Ok(untracked_raw) = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]) {
-        for rel in untracked_raw.split('\0').filter(|s| !s.is_empty()) {
-            let full = cwd.join(rel);
-            if let Ok(meta) = std::fs::metadata(&full) {
-                if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
-                    if let Ok(bytes) = std::fs::read(&full) {
-                        if !bytes.contains(&0) {
-                            let lines = bytes.iter().filter(|&&b| b == b'\n').count() as u32
-                                + u32::from(!bytes.is_empty() && *bytes.last().unwrap_or(&b'\n') != b'\n');
-                            let entry = map.entry(rel.to_string()).or_insert((0, 0));
-                            entry.0 = entry.0.saturating_add(lines);
-                        }
+    for rel in new_files {
+        let full = cwd.join(rel);
+        if let Ok(meta) = std::fs::metadata(&full) {
+            if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+                if let Ok(bytes) = std::fs::read(&full) {
+                    if !bytes.contains(&0) {
+                        let lines = bytes.iter().filter(|&&b| b == b'\n').count() as u32
+                            + u32::from(!bytes.is_empty() && *bytes.last().unwrap_or(&b'\n') != b'\n');
+                        let entry = map.entry(rel.to_string()).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(lines);
                     }
                 }
             }
@@ -1021,8 +1023,10 @@ mod tests {
         assert_eq!(changed, ["[a].txt", "old.txt", "a.txt", "new.txt"]);
         assert_eq!(files(git_status(&app).unwrap()).len(), 6);
 
-        let lines = git_per_file_numstat(&app);
+        let lines = git_per_file_numstat(&app, ["a.txt", "new.txt"]);
         assert_eq!(lines.len(), 4);
+        // Only the new files asked for are read.
+        assert_eq!(git_per_file_numstat(&app, []).len(), 2);
         let patch = git_read_working_tree_diff(&app, "workingTree", None, None, 10_000).unwrap();
         assert!(!patch.patch.contains("outside"), "{}", patch.patch);
         let stats = git_working_tree_diff_stats(&app, "workingTree", None).unwrap();

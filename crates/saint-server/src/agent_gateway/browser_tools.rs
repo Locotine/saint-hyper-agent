@@ -120,7 +120,7 @@ pub(super) async fn call(
     }
 }
 
-fn provider_of(state: &AppState, caller: &GatewayCaller) -> Option<String> {
+pub(super) fn provider_of(state: &AppState, caller: &GatewayCaller) -> Option<String> {
     let shell = super::require_thread_shell(state, &caller.thread_id).ok()?;
     shell["session"]["providerName"]
         .as_str()

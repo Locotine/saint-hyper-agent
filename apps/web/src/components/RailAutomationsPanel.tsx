@@ -36,8 +36,9 @@ export function RailAutomationsPanel({
   createOpen: boolean;
   onCreateOpenChange: (open: boolean) => void;
 }) {
+  const navigate = useNavigate();
+  const sidebar = useOptionalSidebar();
   const canCreate = useCanCreateAutomation();
-  const remoteHostIds = useRemoteHostIds();
 
   return (
     <>
@@ -48,23 +49,41 @@ export function RailAutomationsPanel({
             icon={AddPlusIcon}
             label="New automation"
             disabled={!canCreate}
-            onClick={() => onCreateOpenChange(true)}
+            onClick={() => {
+              onCreateOpenChange(true);
+              if (!sidebar?.isMobile) return;
+              // The drawer closes with the panel in it, so the Automations page shows the dialog.
+              void navigate({ to: "/automations" });
+              sidebar.setOpenMobile(false);
+            }}
           />
         </SidebarMenu>
       </SidebarGroup>
       <SidebarGroup className="gap-2 px-1.5 py-1.5">
-        <AutomationSections />
-        {remoteHostIds.map((hostId) => (
-          <HostScope key={hostId} hostId={hostId}>
-            <HostAutomationSections />
-          </HostScope>
-        ))}
-        {/* Shown only while no computer has a row or a loading line of its own. */}
-        <div className="hidden px-2 pt-4 text-center text-ui text-muted-foreground/58 only:block">
-          No automations yet
-        </div>
+        <AllAutomationSections />
       </SidebarGroup>
-      <NewAutomationDialog open={createOpen} onOpenChange={onCreateOpenChange} />
+      {sidebar?.isMobile ? null : (
+        <NewAutomationDialog open={createOpen} onOpenChange={onCreateOpenChange} />
+      )}
+    </>
+  );
+}
+
+/** Every computer's automations; the caller's box holds nothing else, for the empty line. */
+export function AllAutomationSections() {
+  const remoteHostIds = useRemoteHostIds();
+  return (
+    <>
+      <AutomationSections />
+      {remoteHostIds.map((hostId) => (
+        <HostScope key={hostId} hostId={hostId}>
+          <HostAutomationSections />
+        </HostScope>
+      ))}
+      {/* Shown only while no computer has a row or a loading line of its own. */}
+      <div className="hidden px-2 pt-4 text-center text-ui text-muted-foreground/58 only:block">
+        No automations yet
+      </div>
     </>
   );
 }

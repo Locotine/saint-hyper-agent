@@ -14,16 +14,18 @@ node scripts/benchmark-saint.ts --compare before.json after.json
 
 The comparison is a Markdown table. It says so when the two files are not comparable, or when there are too few runs to trust a small difference.
 
-| Option                              | Meaning                                                                                                 |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `--server`                          | The `saint-server` binary to measure (`.exe` on Windows)                                                |
-| `--model`, `--effort`, `--provider` | What every compared version uses. The provider is `claudeAgent` unless you name another                 |
-| `--max-cost-usd`                    | Required with a real model. No new task starts once this much was spent; the running one may go over it |
-| `--repeat`                          | Runs per task (1). Use 5 or more to compare                                                             |
-| `--tasks`                           | Only these task ids, separated by commas                                                                |
-| `--timeout-minutes`                 | Limit per task (10)                                                                                     |
-| `--label`, `--out`                  | Name shown in the comparison, and where to save the result                                              |
-| `--fake`                            | A stand-in CLI that solves every task, to try the benchmark for free. Needs `bun` on Windows            |
+| Option                              | Meaning                                                                                                     |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `--server`                          | The `saint-server` binary to measure (`.exe` on Windows)                                                    |
+| `--model`, `--effort`, `--provider` | What every compared version uses. The provider is `claudeAgent` unless you name another                     |
+| `--max-cost-usd`                    | Required with a real model. No new task starts once this much was spent; the running one may go over it     |
+| `--repeat`                          | Runs per task (1). Use 5 or more to compare                                                                 |
+| `--tasks`                           | Only these task ids, separated by commas                                                                    |
+| `--group`                           | `tuned`, `held-out`, or `all` (default). Never tune a change on the held-out tasks                          |
+| `--parallel`                        | Tasks at the same time (1). Compare only results measured with the same number and an equally busy computer |
+| `--timeout-minutes`                 | Limit per task (10)                                                                                         |
+| `--label`, `--out`                  | Name shown in the comparison, and where to save the result                                                  |
+| `--fake`                            | A stand-in CLI that solves every task, to try the benchmark for free. Needs `bun` on Windows                |
 
 ## What it does and does not measure
 
@@ -32,6 +34,9 @@ The comparison is a Markdown table. It says so when the two files are not compar
 - Cost comes from the provider. Codex and others that report none show `?`, and `--max-cost-usd` cannot stop them; use `--repeat` and `--tasks` there.
 - Model calls are counted from Claude's session files, so they show `?` for other providers.
 - The tasks are small. They show a change in overhead well and say little about long sessions.
+- Some tasks are chats of several messages. The pauses between messages are not counted as time.
+- `V` is passed tasks ÷ (total cost × total seconds). Read it next to cost, time and pass rate, which the table shows separately; a version that passes fewer tasks is not better, whatever its `V`.
+- Every workspace here is small enough for the brief that Saint sends with the first message. In a large repository that part of a gain does not exist.
 
 Tasks are in `tasks/suite.json`. Each one needs a `solution` that passes its own `check`; `scripts/lib/saint-benchmark.test.ts` tests that, and that the untouched files fail.
 

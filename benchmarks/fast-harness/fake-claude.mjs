@@ -18,6 +18,7 @@ if (args[0] === "auth") {
 
 const home = process.env.CLAUDE_CONFIG_DIR;
 const { tasks } = JSON.parse(readFileSync(path.join(home, "suite.json"), "utf8"));
+const steps = tasks.flatMap((task) => [task, ...(task.then ?? [])]);
 const session = `fake-${process.pid}`;
 const out = (value) => console.log(JSON.stringify({ session_id: session, ...value }));
 let turns = 0;
@@ -44,11 +45,13 @@ function answer(message) {
   const text = parts
     .map((part) => (typeof part === "string" ? part : (part.text ?? "")))
     .join("\n");
-  const task = tasks.find((candidate) => text.includes(candidate.prompt));
+  const task = steps.find((candidate) => text.includes(candidate.prompt));
   if (turns === 0) out({ type: "system", subtype: "init", model: "claude-fake" });
   turns += 1;
   if (task?.solution.files) {
-    say([{ type: "tool_use", id: `use-${turns}`, name: "Write", input: { file_path: task.id } }]);
+    say([
+      { type: "tool_use", id: `use-${turns}`, name: "Write", input: { file_path: "solution" } },
+    ]);
     for (const [file, content] of Object.entries(task.solution.files)) writeFileSync(file, content);
     const done = { type: "tool_result", tool_use_id: `use-${turns}`, content: "ok" };
     out({ type: "user", message: { role: "user", content: [done] } });

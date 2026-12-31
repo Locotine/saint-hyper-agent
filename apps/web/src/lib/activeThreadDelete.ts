@@ -15,6 +15,7 @@ import { getThreadFromState, getThreadsFromState } from "../threadDerivation";
 import type { Thread } from "../types";
 import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
 import { reconcileDeletedThreadFromClient } from "./deletedThreadClientReconciliation";
+import { isRequestOutcomeUnknown } from "./requestOutcome";
 import { newCommandId } from "./utils";
 
 // The terminal runtime pulls in xterm and its addons (~223 KB gzip). Importing it
@@ -99,11 +100,17 @@ export async function deleteActiveThreadFromClient<TPrepared = undefined>(input:
   // Worktree removal happens only after the entire requested subtree was accepted.
   for (const deletedThread of threadsToDelete) {
     const prepared = input.prepareForDelete?.(deletedThread);
-    await api.orchestration.dispatchCommand({
-      type: "thread.delete",
-      commandId: newCommandId(),
-      threadId: deletedThread.id,
-    });
+    try {
+      await api.orchestration.dispatchCommand({
+        type: "thread.delete",
+        commandId: newCommandId(),
+        threadId: deletedThread.id,
+      });
+    } catch (error) {
+      // Only the answer got lost when the server already announced that the thread is gone.
+      const gone = !getThreadFromState(store.getState(), deletedThread.id);
+      if (!gone || !isRequestOutcomeUnknown(error)) throw error;
+    }
     // Provider and terminal cleanup are owned by the server-side lifecycle
     // reactor. Dispose only the local renderer after the durable delete intent
     // was accepted, so a rejected delete never tears down a live client session.

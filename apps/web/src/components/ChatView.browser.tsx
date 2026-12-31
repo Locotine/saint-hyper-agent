@@ -11430,6 +11430,16 @@ describe("ChatView transcript geometry (full app)", () => {
         useComposerDraftStore.getState().getDraftThread(scopeLocalThread(newThreadId))?.projectId,
       ).toBe(PROJECT_ID);
       await expect.element(page.getByText("Type path", { exact: true })).not.toBeInTheDocument();
+
+      // Clicked again with that chat still unsent: it stays, and the cursor shows the click took.
+      (document.activeElement as HTMLElement | null)?.blur();
+      await newThreadButton.click();
+      await vi.waitFor(() =>
+        expect(document.activeElement).toBe(
+          document.querySelector('[data-testid="composer-editor"]'),
+        ),
+      );
+      expect(mounted.router.state.location.pathname).toBe(newThreadPath);
     } finally {
       await mounted.cleanup();
     }

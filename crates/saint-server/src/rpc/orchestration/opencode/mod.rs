@@ -168,6 +168,8 @@ pub(crate) struct OpenCodeTurn<'a> {
     /// What Saint says before the user's prompt.
     pub preamble: &'a str,
     pub prompt: &'a str,
+    /// What Saint says besides a command.
+    pub aside: Option<&'a str>,
     pub images: &'a [(PathBuf, String)],
     /// URL and token of Saint's MCP server.
     pub gateway: Option<(&'a str, &'a str)>,
@@ -431,6 +433,14 @@ impl<'a> Session<'a> {
             return Err(Stop::Broken(format!(
                 "{NAME} turns require text input or at least one attachment."
             )));
+        }
+        if let Some(aside) = turn.aside {
+            // A command takes files, and no text but its arguments.
+            let data = base64::engine::general_purpose::STANDARD.encode(aside);
+            parts.push(json!({
+                "type": "file", "mime": "text/plain", "filename": "stopped_calls.txt",
+                "url": format!("data:text/plain;base64,{data}"),
+            }));
         }
         // The mode names the agent: a user's own default may be the planning one.
         let picked = turn.agent.map(str::trim).filter(|agent| !agent.is_empty());

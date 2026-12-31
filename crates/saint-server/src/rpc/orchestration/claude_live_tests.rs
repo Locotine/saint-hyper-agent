@@ -85,6 +85,13 @@ for line in sys.stdin:
         waiting = msg["uuid"]
         out({"type": "assistant", "message": {"id": "slow", "usage": {"input_tokens": 7, "output_tokens": 1}, "content": [{"type": "text", "text": "working"}]}})
         continue
+    if "cut off" in text and "<stopped_calls>" not in text:
+        # Stopped in the middle of its second command; the first one failed by itself.
+        for call in ("done", "open"):
+            out({"type": "assistant", "message": {"id": call, "content": [{"type": "tool_use", "id": call, "name": "Bash", "input": {"command": "deploy " + call}}]}})
+            if call == "done":
+                out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": call, "is_error": True, "content": "no"}]}})
+        continue
     if "read midway" in text:
         # Taken up between two tool calls, once the test lets it.
         out({"type": "command_lifecycle", "command_uuid": msg["uuid"], "state": "queued"})
@@ -138,6 +145,10 @@ for line in sys.stdin:
         continue
     if "emit [" in text:
         for value in json.loads(text[text.index("["):]): out(value)
+        result()
+        continue
+    if text.startswith("/ask-hook"):
+        out({"type": "control_request", "request_id": "h", "request": {"subtype": "hook_callback", "callback_id": "saint-stopped-calls", "input": {"prompt": text}}})
         result()
         continue
     if text == "/compact":
@@ -209,7 +220,8 @@ pub(crate) fn provider_fixture(
     std::fs::create_dir_all(state.config.settings_path.parent().unwrap()).unwrap();
     std::fs::write(
         &state.config.settings_path,
-        json!({ "providers": { provider: { "binaryPath": cli } } }).to_string(),
+        // An account folder of its own: that of whoever runs the tests may have rules and hooks.
+        json!({ "providers": { provider: { "binaryPath": cli, "configDir": root.join("claude") } } }).to_string(),
     )
     .unwrap();
     let workspace = root.join("ws");
@@ -656,6 +668,46 @@ async fn an_interrupted_turn_keeps_the_process_unless_claude_is_stuck() {
     );
     f.run("again", json!({})).await;
     assert_eq!(f.launches(), 2);
+}
+
+#[tokio::test]
+async fn the_turn_after_a_stop_hears_which_calls_have_an_unknown_outcome() {
+    let f = fixture();
+    f.send("cut off", json!({})).await;
+    f.wait("both calls", |f| f.payloads("tool.started").len() == 2)
+        .await;
+    f.interrupt().await;
+    f.wait("interrupt", |f| f.turns_completed() == 1).await;
+    let said = |f: &Fixture| {
+        f.log("prompt")
+            .pop()
+            .unwrap()
+            .1
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // A command stays as it is; the note comes through the prompt hook, and again after it.
+    f.run("/ask-hook now", json!({})).await;
+    assert_eq!(said(&f), "/ask-hook now");
+    f.wait("the hook's answer", |f| f.log("answer").len() == 1).await;
+    let told = f.log("answer").remove(0).1["response"]["hookSpecificOutput"].clone();
+    assert_eq!(told["hookEventName"], "UserPromptSubmit");
+    let told = told["additionalContext"].as_str().unwrap().to_string();
+    assert!(told.contains("- Bash: deploy open\n"), "{told}");
+
+    f.run("after", json!({})).await;
+    let next = said(&f);
+    assert!(
+        next.starts_with("<stopped_calls>") && next.ends_with("\n\nafter"),
+        "{next}"
+    );
+    assert!(
+        next.contains("- Bash: deploy open\n") && !next.contains("deploy done"),
+        "{next}"
+    );
+    f.run("again", json!({})).await;
+    assert_eq!(said(&f), "again");
 }
 
 #[tokio::test]

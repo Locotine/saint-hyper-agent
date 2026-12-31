@@ -30,7 +30,6 @@ fn an_output_without_much_to_leave_out_stays_whole() {
     let errors = vec!["error: this one matters"; 500].join("\n");
     assert!(shorten(&errors).is_none(), "every line is an error");
     assert!(shorten(&"x".repeat(9_000)).is_none(), "one line cannot be paged");
-    assert!(shorten(&log(900, 0)).is_none(), "Claude keeps this one in a file");
 }
 
 #[test]

@@ -23,12 +23,16 @@ const DELTA_MIN_FILE_LINES: usize = 12;
 const DELTA_CONTEXT_LINES: usize = 2;
 const BATCH_MAX_CALLS: usize = 20;
 const BATCH_READ_CONCURRENCY: usize = 6;
+/// How long a batch may work. Its caller stops waiting at `TOOL_CALL_LIMIT` and then learns nothing
+/// about what was already written, so the batch answers well before that.
+const BATCH_TIME: std::time::Duration = std::time::Duration::from_secs(330);
+const BATCH_OUT_OF_TIME: &str = "Not run: the batch ran out of time. Run it in a call of its own.";
 const MAX_NEW_DIAGNOSTICS: usize = 25;
 /// Up to this size `saint_repo_map` returns the files themselves.
 const SMALL_WORKSPACE_FILES: usize = 20;
 const SMALL_WORKSPACE_BYTES: u64 = 12 * 1024;
 /// The tools `saint_batch` runs, in TypeScript `baseTools` order.
-const BATCHABLE: [&str; 9] = [
+const BATCHABLE: [&str; 10] = [
     "saint_repo_map",
     "saint_code_read",
     "saint_code_search",
@@ -38,6 +42,7 @@ const BATCHABLE: [&str; 9] = [
     "saint_replace_in_files",
     "saint_patch_json",
     "saint_run_check",
+    super::shell_tool::NAME,
 ];
 
 pub(super) fn tools() -> Vec<GatewayTool> {
@@ -62,7 +67,7 @@ async fn run_base(
     name: &str,
     args: &Value,
 ) -> ToolResult {
-    match name {
+    let mut result = match name {
         "saint_repo_map" => repo_map(state, caller, args).await,
         "saint_code_read" => code_read(state, caller, args).await,
         "saint_code_search" => code_search(state, caller, args).await,
@@ -72,8 +77,16 @@ async fn run_base(
         "saint_replace_in_files" => replace_in_files(state, caller, args).await,
         "saint_patch_json" => patch_json(state, caller, args).await,
         "saint_run_check" => run_check(state, caller, args).await,
+        super::shell_tool::NAME => super::shell_tool::run(state, caller, args).await,
         other => Err(format!("Unknown Saint tool \"{other}\".").into()),
+    }?;
+    // A file outside the workspace was named by its whole path, and keeps that name.
+    if let Some(path) = args["path"].as_str().filter(|path| std::path::Path::new(path).is_absolute()) {
+        if result["path"].is_string() {
+            result["path"] = json!(path);
+        }
     }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -112,7 +125,7 @@ fn request<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, FastToolsE
 }
 
 /// TypeScript `readIntArg`.
-fn read_int(
+pub(super) fn read_int(
     args: &Value,
     name: &str,
     required: bool,
@@ -150,7 +163,7 @@ fn put(target: &mut Value, key: &str, value: Option<impl Into<Value>>) {
 }
 
 /// TypeScript `resolveWorkspaceRoot`: the caller thread's workspace directory.
-fn require_workspace_cwd(state: &AppState, caller: &GatewayCaller) -> Result<String, ToolFailure> {
+pub(super) fn require_workspace_cwd(state: &AppState, caller: &GatewayCaller) -> Result<String, ToolFailure> {
     let root = super::require_thread_shell(state, &caller.thread_id)
         .ok()
         .and_then(|thread| {
@@ -159,6 +172,48 @@ fn require_workspace_cwd(state: &AppState, caller: &GatewayCaller) -> Result<Str
             super::thread_write_tools::thread_workspace_cwd(&thread, &project)
         });
     root.ok_or_else(|| "This thread has no workspace directory.".into())
+}
+
+/// The file a call names: the directory the engine works in and the path below it. A session
+/// that may run any command may also name a file outside the workspace, by its absolute path.
+struct Target {
+    cwd: String,
+    path: String,
+    /// No language server is started for a file of another project.
+    in_workspace: bool,
+}
+
+fn target(state: &AppState, caller: &GatewayCaller, args: &Value) -> Result<Target, ToolFailure> {
+    let raw = read_string(args, "path", true)?.unwrap_or_default();
+    let given = std::path::Path::new(raw.trim());
+    let inside = |cwd, path: &str| Ok(Target { cwd, path: normalize(path)?, in_workspace: true });
+    if !given.is_absolute() {
+        let path = normalize(&raw)?;
+        return inside(require_workspace_cwd(state, caller)?, &path);
+    }
+    let cwd = require_workspace_cwd(state, caller)?;
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let folder = given.parent().map(real).unwrap_or_default();
+    let name = given.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let place = folder.join(name);
+    if let Ok(path) = place.strip_prefix(real(std::path::Path::new(&cwd))) {
+        return inside(cwd, &path.to_string_lossy());
+    }
+    let allowed = super::caller_capabilities(state, caller).contains(&"workspace:write");
+    let claude = super::browser_tools::provider_of(state, caller).as_deref() == Some("claudeAgent");
+    if allowed && claude && super::claude_rules::of(state, &caller.thread_id).files {
+        return Err("The user has rules for your built-in file tools. Use those for files outside the workspace.".into());
+    }
+    let hidden = place.components().any(|part| part.as_os_str() == ".git");
+    match folder.to_str().filter(|_| allowed && !hidden && !name.is_empty()) {
+        Some(folder) => Ok(Target {
+            cwd: folder.to_string(),
+            path: normalize(name)?,
+            in_workspace: false,
+        }),
+        // Refuses it with the reason a relative path has to be given.
+        None => inside(cwd, &raw),
+    }
 }
 
 fn string_content(args: &Value) -> Result<String, ToolFailure> {
@@ -730,7 +785,7 @@ async fn engine_read(cwd: &str, req: Value) -> Result<Value, ToolFailure> {
 
 /// TypeScript `saint_code_read`.
 async fn code_read(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
-    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let Target { cwd, path, .. } = target(state, caller, args)?;
     let mode = read_string(args, "mode", false)?.unwrap_or_else(|| "lines".into());
     if !matches!(mode.as_str(), "lines" | "outline" | "symbol") {
         return Err("Argument \"mode\" must be \"lines\", \"outline\", or \"symbol\".".into());
@@ -740,7 +795,6 @@ async fn code_read(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) 
     let symbol = read_string(args, "symbol", mode == "symbol")?;
     let if_none_match = read_string(args, "ifNoneMatch", false)?;
     let full = read_bool(args, "full")? == Some(true);
-    let cwd = require_workspace_cwd(state, caller)?;
     // What a snippet reads was not shown to the model, so it neither uses nor fills the cache:
     // the next direct read would answer "unchanged" for a file the model never saw.
     let whole = mode == "lines" && start.is_none() && end.is_none();
@@ -950,15 +1004,19 @@ fn line_edits(args: &Value) -> Result<Vec<Value>, ToolFailure> {
                     .map(str::to_string)
             };
             let (start, after, before) = (anchor("start"), anchor("after"), anchor("before"));
-            let modes = [&start, &after, &before].iter().filter(|m| m.is_some()).count();
+            // Text, not an anchor: its spaces count.
+            let old = item["old"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+            let modes = [&start, &old, &after, &before].iter().filter(|m| m.is_some()).count();
             if modes != 1 {
-                return Err(format!("Argument \"edits[{index}]\" must specify exactly one of \"start\" (replace), \"after\" (insert after), or \"before\" (insert before).").into());
+                return Err(format!("Argument \"edits[{index}]\" must specify exactly one of \"start\" (replace), \"old\" (replace this text), \"after\" (insert after), or \"before\" (insert before).").into());
             }
             Ok(if let Some(start) = start {
                 let mut edit = json!({ "start": start });
                 put(&mut edit, "end", anchor("end"));
                 edit["content"] = json!(content);
                 edit
+            } else if let Some(old) = old {
+                json!({ "old": old, "content": content })
             } else if let Some(after) = after {
                 json!({ "after": after, "content": content })
             } else {
@@ -970,11 +1028,10 @@ fn line_edits(args: &Value) -> Result<Vec<Value>, ToolFailure> {
 
 /// TypeScript `saint_patch_lines`.
 async fn patch_lines(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
-    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let Target { cwd, path, in_workspace } = target(state, caller, args)?;
     let etag = read_string(args, "etag", false)?;
-    let verify = read_bool(args, "verify")? != Some(false);
+    let verify = read_bool(args, "verify")? != Some(false) && in_workspace;
     let edits = line_edits(args)?;
-    let cwd = require_workspace_cwd(state, caller)?;
     let verification = Verification::start(state, &cwd, &path, verify).await;
     let mut req = json!({ "cwd": cwd, "path": path });
     put(&mut req, "etag", etag);
@@ -1003,12 +1060,11 @@ async fn patch_lines(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value
 
 /// TypeScript `saint_patch_symbol`: replaces one named symbol's full span.
 async fn patch_symbol(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
-    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let Target { cwd, path, in_workspace } = target(state, caller, args)?;
     let symbol = read_string(args, "symbol", true)?.unwrap_or_default();
     let content = string_content(args)?;
     let etag = read_string(args, "etag", false)?;
-    let verify = read_bool(args, "verify")? != Some(false);
-    let cwd = require_workspace_cwd(state, caller)?;
+    let verify = read_bool(args, "verify")? != Some(false) && in_workspace;
     let read = engine_read(
         &cwd,
         json!({ "cwd": cwd, "path": path, "mode": "symbol", "symbol": symbol }),
@@ -1090,13 +1146,12 @@ async fn patch_symbol(state: &Arc<AppState>, caller: &GatewayCaller, args: &Valu
 
 /// TypeScript `saint_write_file`.
 async fn write_file(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
-    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let Target { cwd, path, in_workspace } = target(state, caller, args)?;
     let content = string_content(args)?;
     let overwrite = read_bool(args, "overwrite")?;
     let create_dirs = read_bool(args, "createDirs")?;
     let etag = read_string(args, "etag", false)?;
-    let verify = read_bool(args, "verify")? != Some(false);
-    let cwd = require_workspace_cwd(state, caller)?;
+    let verify = read_bool(args, "verify")? != Some(false) && in_workspace;
     let verification = Verification::start(state, &cwd, &path, verify).await;
     let mut req = json!({ "cwd": cwd, "path": path, "content": content });
     put(&mut req, "overwrite", overwrite);
@@ -1218,7 +1273,7 @@ fn structured_ops(args: &Value) -> Result<Vec<Value>, ToolFailure> {
 
 /// TypeScript `saint_patch_json`.
 async fn patch_json(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
-    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let Target { cwd, path, .. } = target(state, caller, args)?;
     let etag = read_string(args, "etag", false)?;
     let format = read_string(args, "format", false)?;
     if format
@@ -1228,7 +1283,6 @@ async fn patch_json(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value)
         return Err("Argument \"format\" must be \"json\", \"jsonc\", or \"toml\".".into());
     }
     let ops = structured_ops(args)?;
-    let cwd = require_workspace_cwd(state, caller)?;
     let mut req = json!({ "cwd": cwd, "path": path });
     put(&mut req, "etag", etag);
     put(&mut req, "format", format);
@@ -1364,22 +1418,24 @@ async fn run_check_process(
     // Its own process group, so a timeout kill reaches every process the check started.
     #[cfg(unix)]
     cmd.process_group(0);
-    let (mut child, tree) = saint_providers::process_tree::spawn(&mut cmd).map_err(|e| {
+    let (child, tree) = saint_providers::process_tree::spawn(&mut cmd).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ToolFailure::from(format!("Command not found: {command}"))
         } else {
             ToolFailure::from(format!("Failed to run {label}: {e}"))
         }
     })?;
-    let stdout = child.stdout.take().map(|p| tokio::spawn(read_capped(p)));
-    let stderr = child.stderr.take().map(|p| tokio::spawn(read_capped(p)));
+    let mut running = super::shell_tool::Running { child, tree, ended: false };
+    let stdout = running.child.stdout.take().map(|p| tokio::spawn(read_capped(p)));
+    let stderr = running.child.stderr.take().map(|p| tokio::spawn(read_capped(p)));
     let (status, timed_out) = tokio::select! {
-        status = child.wait() => (status.ok(), false),
+        status = running.child.wait() => (status.ok(), false),
         () = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
-            crate::rpc::features::flow_gate::kill_gate_tree(&mut child, &tree);
-            (child.wait().await.ok(), true)
+            crate::rpc::features::flow_gate::kill_gate_tree(&mut running.child, &running.tree);
+            (running.child.wait().await.ok(), true)
         }
     };
+    running.ended = true;
     let collect = |handle: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>| async move {
         let Some(handle) = handle else {
             return (String::new(), false);
@@ -1415,6 +1471,16 @@ async fn run_check_process(
 fn utf16_prefix(text: &str, max: usize) -> String {
     let units: Vec<u16> = text.encode_utf16().take(max).collect();
     String::from_utf16_lossy(&units)
+}
+
+/// Whether any text of a failure holds `expected`.
+fn mentions(failure: &Value, expected: &str) -> bool {
+    match failure {
+        Value::String(text) => text.contains(expected),
+        Value::Array(items) => items.iter().any(|item| mentions(item, expected)),
+        Value::Object(fields) => fields.values().any(|item| mentions(item, expected)),
+        _ => false,
+    }
 }
 
 /// TypeScript `saint_run_check`.
@@ -1472,6 +1538,7 @@ async fn run_check(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) 
     )?
     .unwrap_or(RUN_CHECK_DEFAULT_TIMEOUT_MS);
     let max_failures = read_int(args, "maxFailures", false, Some(1), Some(100))?;
+    let expect_failure = read_string(args, "expectFailure", false)?;
 
     let root = require_workspace_cwd(state, caller)?;
     let (cwd, relative_dir) = resolve_workspace_directory(&root, cwd_subdir.as_deref())?;
@@ -1526,6 +1593,25 @@ async fn run_check(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) 
     result["durationMs"] = json!(duration_ms);
     if run.truncated {
         result["outputTruncated"] = json!(true);
+    }
+    if run.code == Some(0) && super::check_log::ran_no_tests(&raw) {
+        result["noTestsRan"] = json!(true);
+    }
+    if let Some(expected) = expect_failure {
+        // The failures alone when the runner names them: a test's name is in its log either way.
+        let named = result["failures"].as_array().filter(|failures| !failures.is_empty());
+        let shown = named.map_or_else(
+            || raw.contains(&expected),
+            |failures| failures.iter().any(|failure| mentions(failure, &expected)),
+        );
+        let failed = run.code.is_some_and(|code| code != 0) && !run.timed_out;
+        result["ok"] = json!(failed && shown);
+        if failed && shown {
+            result["failedAsExpected"] = json!(true);
+        } else {
+            let what = if failed { "failed for another reason" } else { "did not fail" };
+            result["error"] = json!(format!("Expected a failure with \"{expected}\", but the check {what}."));
+        }
     }
     if let Some(handle) = handle {
         result["fullLogHandle"] = json!(handle);
@@ -1613,8 +1699,34 @@ fn new_files(text: &str) -> Result<Vec<(String, String)>, ToolFailure> {
     Ok(files)
 }
 
-/// TypeScript `saint_batch`: contiguous reads run as one parallel wave, writes run in order.
 async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    batch_within(state, caller, args, BATCH_TIME).await
+}
+
+/// The arguments of a check or command that ends within `left`, and whether that is less than it asked for.
+fn check_within(args: &Value, default: i64, left: std::time::Duration) -> (Value, bool) {
+    let mut args = args.clone();
+    let left = i64::try_from(left.as_millis()).unwrap_or(i64::MAX);
+    // A limit that is no number is refused by the check itself.
+    let asked = match &args["timeoutMs"] {
+        Value::Null => Some(default),
+        asked => asked.as_i64(),
+    };
+    let cut = asked.is_some_and(|asked| asked > left);
+    if cut {
+        args["timeoutMs"] = json!(left);
+    }
+    (args, cut)
+}
+
+/// TypeScript `saint_batch`: contiguous reads run as one parallel wave, writes run in order.
+async fn batch_within(
+    state: &Arc<AppState>,
+    caller: &GatewayCaller,
+    args: &Value,
+    time: std::time::Duration,
+) -> ToolResult {
+    let started = std::time::Instant::now();
     let files = new_files(&read_string(args, "newFiles", false)?.unwrap_or_default())?;
     let none = Vec::new();
     let raw = match &args["calls"] {
@@ -1649,7 +1761,8 @@ async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> T
         if !BATCHABLE.contains(&tool) {
             return Err(format!(
                 "Unsupported batch tool \"{tool}\" at calls[{index}]. Allowed: {}.",
-                BATCHABLE.join(", ")
+                // The shell is not in every session.
+                BATCHABLE[..BATCHABLE.len() - 1].join(", ")
             )
             .into());
         }
@@ -1666,9 +1779,16 @@ async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> T
     let mut aborted = false;
     let mut cursor = 0;
     while cursor < calls.len() {
-        if aborted {
+        let left = time.saturating_sub(started.elapsed());
+        // A check takes no limit below a second.
+        let late = left < std::time::Duration::from_secs(1);
+        if aborted || late {
             let (index, tool, _) = &calls[cursor];
-            results.push(json!({ "index": index, "tool": tool, "ok": false, "skipped": true }));
+            let mut skipped = json!({ "index": index, "tool": tool, "ok": false, "skipped": true });
+            if late && !aborted {
+                skipped["error"] = json!(BATCH_OUT_OF_TIME);
+            }
+            results.push(skipped);
             cursor += 1;
             continue;
         }
@@ -1694,7 +1814,22 @@ async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> T
         }
         let (index, tool, args) = &calls[cursor];
         cursor += 1;
-        let result = sub_call(state, caller, *index, tool, args).await;
+        let limit = match tool.as_str() {
+            "saint_run_check" => Some(RUN_CHECK_DEFAULT_TIMEOUT_MS),
+            super::shell_tool::NAME => Some(super::shell_tool::DEFAULT_TIMEOUT_MS),
+            _ => None,
+        };
+        let result = if let Some(limit) = limit {
+            let (args, cut) = check_within(args, limit, left);
+            let mut result = sub_call(state, caller, *index, tool, &args).await;
+            if cut && result["result"]["timedOut"] == true {
+                result["error"] =
+                    json!("Stopped early: the batch ran out of time. Run it in a call of its own.");
+            }
+            result
+        } else {
+            sub_call(state, caller, *index, tool, args).await
+        };
         if stop_on_error && result["ok"] != true {
             aborted = true;
         }
@@ -2059,10 +2194,13 @@ pub(super) mod tests {
         let stale = body_of(
             &call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "etag": read["etag"], "edits": [{ "start": second, "content": "    3" }] })).await,
         );
+        let by_text = json!({ "path": "src/lib.rs", "edits": [{ "old": "    2", "content": "    4" }] });
+        let by_text = body_of(&call_with(&state, "t-1", true, "saint_patch_lines", by_text).await);
+        assert_eq!(by_text["ok"], true, "{by_text}");
         assert_eq!(stale["ok"], false);
         assert_eq!(
             text_of(&call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "edits": [{ "start": "1#aa", "after": "1#aa", "content": "" }] })).await),
-            "Argument \"edits[0]\" must specify exactly one of \"start\" (replace), \"after\" (insert after), or \"before\" (insert before)."
+            "Argument \"edits[0]\" must specify exactly one of \"start\" (replace), \"old\" (replace this text), \"after\" (insert after), or \"before\" (insert before)."
         );
         // A bare line number is named as the mistake it is.
         assert!(
@@ -2191,6 +2329,57 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_answers_before_its_caller_stops_waiting() {
+        use std::time::Duration;
+        assert!(BATCH_TIME < crate::rpc::server_and_provider::mcp::TOOL_CALL_LIMIT);
+        assert!(BATCH_TIME.as_millis() as i64 >= RUN_CHECK_MAX_TIMEOUT_MS);
+        let left = Duration::from_secs(90);
+        assert_eq!(check_within(&json!({}), RUN_CHECK_DEFAULT_TIMEOUT_MS, left), (json!({}), false));
+        assert_eq!(
+            check_within(&json!({ "timeoutMs": 300_000 }), RUN_CHECK_DEFAULT_TIMEOUT_MS, left),
+            (json!({ "timeoutMs": 90_000 }), true)
+        );
+
+        let (state, tmp, root) = setup();
+        let caller = GatewayCaller {
+            thread_id: "t-1".into(),
+            turn_id: Some("t-1:turn".into()),
+            workspace_write: true,
+            background_turn: None,
+        };
+        let write = |path: &str| json!({ "tool": "saint_write_file", "arguments": { "path": path, "content": "x" } });
+        let run = |calls: Value, time: Duration| {
+            let (state, caller) = (&state, &caller);
+            async move {
+                let done = batch_within(state, caller, &json!({ "calls": calls }), time).await;
+                done.unwrap_or_else(|_| panic!("the batch was refused"))
+            }
+        };
+        let none = run(json!([write("late.txt")]), Duration::ZERO).await;
+        assert_eq!(none["results"][0]["error"], BATCH_OUT_OF_TIME, "{none}");
+        assert!(!root.join("late.txt").exists());
+
+        if saint_providers::generic_cli::resolve_binary_path("node").is_some() {
+            let check = json!({ "tool": "saint_run_check", "arguments": {
+                "command": "node", "args": ["-e", "setInterval(() => {}, 1000)"], "timeoutMs": 300_000 } });
+            let calls = json!([write("first.txt"), check, write("last.txt")]);
+            let part = run(calls, Duration::from_secs(4)).await;
+            let results = &part["results"];
+            assert_eq!(results[0]["ok"], true, "{part}");
+            assert_eq!(results[1]["result"]["timedOut"], true, "{part}");
+            assert!(
+                results[1]["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Stopped early"),
+                "{part}"
+            );
+            assert_eq!(results[2]["skipped"], true, "{part}");
+            assert!(root.join("first.txt").exists() && !root.join("last.txt").exists());
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+    #[tokio::test]
     async fn typescript_writes_report_parser_errors_and_new_diagnostics() {
         let (state, tmp, _root) = setup();
         let write = |path: String| {
@@ -2293,6 +2482,18 @@ pub(super) mod tests {
             assert_eq!(failed["exitCode"], 3);
             assert_eq!(failed["runner"], "generic");
             assert_eq!(failed["summary"], "Error: boom");
+            // A test that has to fail before the fix, and only for the reason that was named.
+            let expect = |code: &str, text: &str| {
+                check(json!({ "command": "node", "args": ["-e", code], "expectFailure": text }))
+            };
+            let boom = "console.error('Error: boom'); process.exit(3)";
+            let red = body_of(&expect(boom, "boom").await);
+            assert_eq!((&red["ok"], &red["failedAsExpected"]), (&json!(true), &json!(true)), "{red}");
+            for (code, why) in [(boom, "for another reason"), ("console.log('other')", "did not fail")] {
+                let wrong = body_of(&expect(code, "other").await);
+                assert_eq!(wrong["ok"], false, "{wrong}");
+                assert!(wrong["error"].as_str().unwrap().contains(why), "{wrong}");
+            }
             let slow = body_of(
                 &check(json!({
                     "command": "node",

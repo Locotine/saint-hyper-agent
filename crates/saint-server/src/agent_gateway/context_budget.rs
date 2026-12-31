@@ -8,9 +8,9 @@ use crate::harness_policy::{
     claude_system_prompt_append, codex_harness_instructions, HarnessCapabilities,
 };
 
-const CLAUDE_INSTRUCTIONS: usize = 4_950;
+const CLAUDE_INSTRUCTIONS: usize = 5_600;
 const CODEX_INSTRUCTIONS: usize = 5_600;
-const TOOL_LIST: usize = 39_000;
+const TOOL_LIST: usize = 39_800;
 
 #[test]
 fn a_session_starts_within_its_budget() {
@@ -18,6 +18,9 @@ fn a_session_starts_within_its_budget() {
         gateway_control: true,
         workspace_write: true,
         browser: true,
+        shell: true,
+        outside_files: true,
+        reply: true,
     };
     // An ordinary chat with full access, without Computer.
     let mut listed: Vec<Value> = tools()

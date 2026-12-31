@@ -1120,10 +1120,10 @@ impl SqliteStore {
                     "checkpointTurnCount": r.get::<_, i64>(1)?.max(0),
                     "checkpointRef": r.get::<_, String>(2)?,
                     "status": status,
-                    "files": files,
                     "assistantMessageId": r.get::<_, Option<String>>(5)?,
                     "completedAt": r.get::<_, String>(7)?,
                 });
+                obj["files"] = files;
                 if let Some(started_at) = r.get::<_, Option<String>>(6)? {
                     obj["startedAt"] = Value::String(started_at);
                 }
@@ -1222,6 +1222,9 @@ impl SqliteStore {
                       SELECT 1 FROM orchestration_events AS appended
                       WHERE appended.sequence = activity.sequence
                         AND appended.event_type = 'thread.activity-appended'
+                        -- Before the payload, which is long: runtime sequences of a thread meet
+                        -- the events of others all the time.
+                        AND appended.stream_id = activity.thread_id
                         AND json_extract(appended.payload_json, '$.activity.id') = activity.activity_id
                         AND json_extract(appended.payload_json, '$.activity.sequence') IS NULL
                     ) THEN 1 ELSE 0 END
@@ -1234,7 +1237,7 @@ impl SqliteStore {
         let rows = stmt
             .query_map(params![thread_id, from_sequence, from_rowid], |r| {
                 let payload: Value =
-                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
+                    serde_json::from_str(r.get_ref(4)?.as_str()?).unwrap_or_else(|_| json!({}));
                 let tone_raw = r.get::<_, String>(1)?;
                 let tone = match tone_raw.as_str() {
                     "info" | "tool" | "approval" | "error" => tone_raw,
@@ -1245,10 +1248,11 @@ impl SqliteStore {
                     "tone": tone,
                     "kind": r.get::<_, String>(2)?,
                     "summary": r.get::<_, String>(3)?,
-                    "payload": payload,
                     "turnId": r.get::<_, Option<String>>(5)?,
                     "createdAt": r.get::<_, String>(7)?,
                 });
+                // Moved in: inside `json!` it would be copied.
+                obj["payload"] = payload;
                 if let Some(seq) = r.get::<_, Option<i64>>(6)? {
                     obj["sequence"] = json!(seq.max(0));
                     if r.get::<_, i64>(8)? != 0 {

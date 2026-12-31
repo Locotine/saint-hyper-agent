@@ -277,6 +277,35 @@ fn spawn_filtered_project_agent_stream(
     RpcOutcome::Stream(handle)
 }
 
+/// Every automation with its runs and memories. A failed read is an error, never an empty list:
+/// that would show the user that their automations are gone.
+async fn list_automations(
+    state: &Arc<AppState>,
+    project_id: Option<&str>,
+    include_archived: bool,
+) -> Result<Value, RpcError> {
+    let state = state.clone();
+    let project_id = project_id.map(ToString::to_string);
+    let read = move || {
+        let project_id = project_id.as_deref();
+        let db = state.db.as_ref().ok_or("no database")?;
+        let db = db.lock().map_err(|error| error.to_string())?;
+        let failed = |error: saint_sqlite::SqliteStoreError| error.to_string();
+        Ok(json!({
+            "definitions": db.list_automations_full(project_id, include_archived).map_err(failed)?,
+            "runs": db.list_automation_runs_json(project_id).map_err(failed)?,
+            "memories": db.list_automation_memories_json(project_id).map_err(failed)?,
+        }))
+    };
+    tokio::task::spawn_blocking(read)
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+        .map_err(|error: String| {
+            tracing::warn!(%error, "Could not read the automations");
+            RpcError::new("Could not read the automations.")
+        })
+}
+
 pub async fn handle(
     state: Arc<AppState>,
     method: &str,
@@ -308,33 +337,13 @@ pub async fn handle_with_scope(
             out_tx,
         ),
         "automation.subscribe" => {
-            let (definitions, runs, memories) = state
-                .db
-                .as_ref()
-                .and_then(|db| {
-                    let g = db.lock().ok()?;
-                    Some((
-                        g.list_automations_full(None, false)
-                            .ok()
-                            .unwrap_or_default(),
-                        g.list_automation_runs_json(None).ok().unwrap_or_default(),
-                        g.list_automation_memories_json(None)
-                            .ok()
-                            .unwrap_or_default(),
-                    ))
-                })
-                .unwrap_or_default();
-            spawn_snapshot_broadcast_stream(
-                json!({
-                    "type": "snapshot",
-                    "definitions": definitions,
-                    "runs": runs,
-                    "memories": memories,
-                }),
-                state.events.automations.subscribe(),
-                request_id,
-                out_tx,
-            )
+            let events = state.events.automations.subscribe();
+            let mut initial = match list_automations(&state, None, false).await {
+                Ok(lists) => lists,
+                Err(error) => return RpcOutcome::Unary(Err(error)),
+            };
+            initial["type"] = json!("snapshot");
+            spawn_snapshot_broadcast_stream(initial, events, request_id, out_tx)
         }
         "projectAgent.subscribe" => {
             let project_id = match req_str(&payload, "projectId") {
@@ -548,29 +557,7 @@ pub async fn handle_with_scope(
                 .get("includeArchived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (definitions, runs, memories) = state
-                .db
-                .as_ref()
-                .and_then(|db| {
-                    let g = db.lock().ok()?;
-                    Some((
-                        g.list_automations_full(project_id, include_archived)
-                            .ok()
-                            .unwrap_or_default(),
-                        g.list_automation_runs_json(project_id)
-                            .ok()
-                            .unwrap_or_default(),
-                        g.list_automation_memories_json(project_id)
-                            .ok()
-                            .unwrap_or_default(),
-                    ))
-                })
-                .unwrap_or_default();
-            RpcOutcome::Unary(Ok(json!({
-                "definitions": definitions,
-                "runs": runs,
-                "memories": memories,
-            })))
+            RpcOutcome::Unary(list_automations(&state, project_id, include_archived).await)
         }
         "automation.update" => {
             let res = (|| {
@@ -5551,6 +5538,31 @@ pub(crate) mod tests {
                 .map(|dir| dir.count())
                 .unwrap_or(0);
             assert_eq!(worktrees_after, worktrees_before);
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn automations_that_cannot_be_read_are_an_error_not_an_empty_list() {
+        let (state, tmp) = test_state();
+        let call = |method: &'static str| {
+            handle(state.clone(), method, json!({}), "1".into(), mpsc::channel(8).0)
+        };
+        let RpcOutcome::Unary(Ok(lists)) = call("automation.list").await else {
+            panic!("a readable list")
+        };
+        assert_eq!(lists, json!({ "definitions": [], "runs": [], "memories": [] }));
+        let db = state.db.as_ref().unwrap();
+        db.lock()
+            .unwrap()
+            .connection()
+            .execute_batch("ALTER TABLE automation_runs RENAME TO gone")
+            .unwrap();
+        for method in ["automation.list", "automation.subscribe"] {
+            let RpcOutcome::Unary(Err(error)) = call(method).await else {
+                panic!("{method} hid the failure")
+            };
+            assert_eq!(error.message, "Could not read the automations.");
         }
         let _ = std::fs::remove_dir_all(tmp);
     }

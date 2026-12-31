@@ -7,6 +7,7 @@ pub mod hashline;
 pub mod patch;
 pub mod paths;
 pub mod read;
+mod references;
 pub mod replace;
 pub mod repomap;
 pub mod search;

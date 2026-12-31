@@ -6,6 +6,7 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use super::hashline::{compute_file_etag, format_anchor, format_hash_line, split_file_text};
@@ -378,9 +379,36 @@ fn find_ts_item_end_line(lines: &[String], start_idx: usize, in_text: &[bool]) -
     last + 1
 }
 
+/// The names that `export { a, b as c }` lists, as the file itself calls them.
+fn listed_exports(lines: &[String]) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    let mut inside = false;
+    for line in lines {
+        let list = match line.strip_prefix("export {") {
+            Some(rest) => {
+                inside = true;
+                rest
+            }
+            None => line.as_str(),
+        };
+        if !inside {
+            continue;
+        }
+        let list = list.split("//").next().unwrap_or_default();
+        inside = !list.contains('}');
+        let list = list.split('}').next().unwrap_or_default();
+        names.extend(list.split(',').filter_map(|name| {
+            let name = name.trim();
+            name.strip_prefix("type ").unwrap_or(name).split_whitespace().next()
+        }));
+    }
+    names
+}
+
 fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutlineSymbol>) {
     let re = ts_regexes();
     let in_text = lines_in_text(lines, false);
+    let listed = listed_exports(lines);
     let mut imports = Vec::new();
     let mut symbols = Vec::new();
 
@@ -470,8 +498,8 @@ fn extract_ts_js_outline(lines: &[String]) -> (Vec<String>, Vec<FastToolsOutline
                     anchor: format_anchor(start_line, raw),
                 });
             } else if let Some(caps) = re.var_decl.captures(trimmed) {
-                let is_exported = caps.get(1).is_some();
                 let name = caps[2].to_string();
+                let is_exported = caps.get(1).is_some() || listed.contains(name.as_str());
                 let rest = &caps[3];
                 let end_line = find_ts_item_end_line(lines, idx, &in_text);
                 // The arrow may come after parameters on lines of their own.
@@ -934,6 +962,16 @@ pub fn execute_read(request: &FastToolsReadRequest) -> Result<FastToolsReadRespo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_constant_that_the_export_list_names_is_a_symbol() {
+        let text = "const own = 1;\nconst Dialog = Primitive.Root;\nconst manager = make();\n\
+                    export { Dialog, type Props };\nexport {\n  manager as toastManager, // shared\n};\n";
+        let lines = split_file_text(text).lines;
+        let (_, _, symbols) = extract_outline("a.tsx", text, &lines);
+        let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+        assert_eq!(names, ["Dialog", "manager"]);
+    }
 
     fn outline(path: &str, text: &str) -> Vec<String> {
         let lines = split_file_text(text).lines;

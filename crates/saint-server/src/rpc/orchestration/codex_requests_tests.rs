@@ -224,6 +224,49 @@ async fn codex_plans_first_and_remembers_a_session_wide_approval() {
     );
 }
 
+/// Starts a command on "go" and says nothing more; answers anything else.
+const FAKE_WORKER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+log = open(__file__ + ".log", "a")
+def tell(method, params):
+    print(json.dumps({"jsonrpc": "2.0", "method": method, "params": {"threadId": "codex-thread", "turnId": "codex-turn", **params}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if "id" not in msg or not method: continue
+    result = {}
+    if method in ("thread/start", "thread/resume"): result = {"thread": {"id": "codex-thread"}}
+    if method == "turn/start": result = {"turn": {"id": "codex-turn"}}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+    if method == "turn/start":
+        text = msg["params"]["input"][0]["text"]
+        log.write(json.dumps(["said", os.getpid(), text]) + "\n"); log.flush()
+        if text.endswith("\n\ngo") or text == "go":
+            tell("item/started", {"item": {"type": "commandExecution", "id": "c", "command": "deploy it"}})
+        else:
+            tell("item/agentMessage/delta", {"itemId": "m1", "delta": "finished"})
+            tell("turn/completed", {"turn": {"id": "codex-turn", "status": "completed"}})
+"#;
+
+#[tokio::test]
+async fn codex_hears_of_a_cut_off_command_with_a_command_or_a_message() {
+    let f = provider_fixture("codex", "gpt-5.4", FAKE_WORKER, "full-access");
+    f.send("go", json!({})).await;
+    f.wait("the call", |f| f.payloads("tool.started").len() == 1)
+        .await;
+    respond(&f, json!({ "type": "thread.turn.interrupt" })).await;
+    f.wait("the stop", |f| f.turns_completed() == 1).await;
+    for text in ["/check it", "go on", "and on"] {
+        f.run(text, json!({})).await;
+    }
+    let said: Vec<Value> = f.log("said").into_iter().map(|e| e.1).collect();
+    let said: Vec<&str> = said.iter().map(|text| text.as_str().unwrap()).collect();
+    let named = |text: &str| text.contains("<stopped_calls>") && text.contains(": deploy it\n");
+    assert!(said[1].starts_with("/check it\n\n") && named(said[1]), "{}", said[1]);
+    assert!(said[2].ends_with("\n\ngo on") && named(said[2]), "{}", said[2]);
+    assert!(!said[3].contains("<stopped_calls>"), "{}", said[3]);
+}
+
 /// Asks a question in its answer and goes on.
 const FAKE_ASKER: &str = r#"#!/usr/bin/env python3
 import json, os, sys

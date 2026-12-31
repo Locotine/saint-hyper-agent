@@ -1608,6 +1608,7 @@ export default function Sidebar() {
   }, [isMobile, sidebarContext]);
   const railActiveItem = useRailShellStore((store) => store.activeItem);
   const railPanelView = useRailShellStore((store) => store.panelView);
+  const setKeepDrawerOnNavigate = useRailShellStore((store) => store.setKeepDrawerOnNavigate);
   const railSpacesProjectId = useRailShellStore((store) => store.spacesProjectId);
   const selectRailPanelItem = useRailShellStore((store) => store.selectPanelItem);
   const selectRailRouteItem = useRailShellStore((store) => store.selectRouteItem);
@@ -1918,11 +1919,12 @@ export default function Sidebar() {
   useEffect(() => () => setCreateProjectDialogOpen(false), [setCreateProjectDialogOpen]);
   const [createProjectSpaceId, setCreateProjectSpaceId] = useState<SpaceId | null | undefined>();
   const [searchPaletteOpen, setSearchPaletteOpen] = useState(false);
-  const [automationCreateOpen, setAutomationCreateOpen] = useState(false);
+  const automationCreateOpen = useRailShellStore((store) => store.automationCreateOpen);
+  const setAutomationCreateOpen = useRailShellStore((store) => store.setAutomationCreateOpen);
   useEffect(() => {
     // Match the dialog's previous panel-local lifetime when leaving Automations.
     if (!isOnAutomations) setAutomationCreateOpen(false);
-  }, [isOnAutomations]);
+  }, [isOnAutomations, setAutomationCreateOpen]);
   const [searchPaletteMode, setSearchPaletteMode] = useState<SidebarSearchPaletteMode>("search");
   const projectAdditionLockRef = useRef(false);
   const [renameDialogThreadId, setRenameDialogThreadId] = useState<ThreadId | null>(null);
@@ -6852,6 +6854,7 @@ export default function Sidebar() {
           // index route), Home and Spaces return to the last thread instead of staying
           // on that section or opening an empty Void chat.
           if (!isOnThreadsSection || (id === "home" && routeThreadId === null)) {
+            setKeepDrawerOnNavigate(true);
             handleSidebarViewChange("threads");
           }
         },
@@ -6876,9 +6879,7 @@ export default function Sidebar() {
       onSelect: () => {
         selectRailRouteItem(id);
         item.onClick();
-        if (id !== "automations") {
-          closeMobileSidebar();
-        }
+        closeMobileSidebar();
       },
       onMouseEnter: item.onMouseEnter,
       onFocus: item.onFocus,
@@ -7033,6 +7034,7 @@ export default function Sidebar() {
       active: railActiveItem === "settings",
       onSelect: () => {
         selectRailRouteItem("settings");
+        if (!isOnSettings) setKeepDrawerOnNavigate(true);
         void navigate({ to: "/settings" });
       },
     },

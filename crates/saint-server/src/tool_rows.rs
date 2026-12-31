@@ -18,6 +18,8 @@ pub(crate) const MAX_DETAIL_CHARS: usize = 180;
 const MAX_DATA_CHARS: usize = 16_000;
 pub(crate) const MAX_STRING_CHARS: usize = 2_000;
 const TRUNCATED: &str = "__saintTruncated";
+/// It stands in for Claude's own shell, and its row looks the same.
+const SAINT_SHELL: &str = "mcp__saint__saint_shell";
 /// How often a running call may update its row; its completion always does.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -97,6 +99,88 @@ pub(crate) fn call_id(payload: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// Whether a row says how its call ended. A provider that is stopped leaves the row open, or
+/// closes it as failed without a word of what the tool did.
+fn tells_outcome(kind: &str, payload: &Value) -> bool {
+    let data = &payload["data"];
+    let status = payload["status"].as_str();
+    if status == Some("completed") {
+        // Codex completes an item it gave up on in the state it had.
+        return data["item"]["status"] != "inProgress";
+    }
+    if kind != "tool.completed" || status != Some("failed") {
+        return kind == "tool.completed";
+    }
+    let said = |value: &Value| match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    if let Some(error) = data["state"]["error"].as_str() {
+        // OpenCode: "Tool execution aborted", "Tool execution was interrupted".
+        let error = error.to_lowercase();
+        let stopped = ["aborted", "interrupted"].iter().any(|word| error.ends_with(word));
+        return !(error.starts_with("tool") && stopped);
+    }
+    let item = &data["item"];
+    if item["type"] == "commandExecution" {
+        return !item["exitCode"].is_null();
+    }
+    item.is_object() || said(&data["result"]) || said(&data["rawOutput"]) || said(&data["content"])
+}
+
+/// What a call was to do, as `Bash: ls -l`.
+fn call_summary(payload: &Value) -> String {
+    let data = &payload["data"];
+    let item = &data["item"];
+    let title = [&data["toolName"], &data["tool"], &item["tool"], &payload["title"]];
+    let title = title.into_iter().find_map(text).unwrap_or("Tool");
+    // Claude's detail already names the tool.
+    if let Some(detail) = text(&payload["detail"]).filter(|said| said.starts_with(&format!("{title}: "))) {
+        return detail.to_string();
+    }
+    let input = [&data["input"], &data["rawInput"], &item["arguments"]];
+    let input = input.into_iter().find(|input| !input.is_null()).unwrap_or(&Value::Null);
+    let command = [&item["command"], &data["command"], &input["command"], &input["CommandLine"]];
+    let changes = item["changes"].as_array().into_iter().flatten();
+    let changed: Vec<&str> = changes.filter_map(|change| text(&change["path"])).collect();
+    let about = command.into_iter().find_map(command_value);
+    let about = about
+        .or_else(|| (!changed.is_empty()).then(|| changed.join(", ")))
+        .or_else(|| {
+            let keys = ["filePath", "file_path", "path", "url", "query", "pattern", "description"];
+            keys.iter().find_map(|key| text(&input[*key])).map(str::to_string)
+        })
+        .or_else(|| location_subject(&data["locations"]))
+        .or_else(|| match input {
+            Value::Object(fields) if !fields.is_empty() => Some(input.to_string()),
+            _ => None,
+        });
+    match about {
+        Some(about) => format!("{title}: {about}"),
+        None => title.to_string(),
+    }
+}
+
+/// The calls among a turn's rows, which are oldest first, whose outcome nobody reported.
+pub(crate) fn unsettled_calls(rows: &[(String, Value)]) -> Vec<String> {
+    let mut calls: Vec<(&str, &Value, bool)> = Vec::new();
+    for (kind, payload) in rows {
+        let Some(id) = call_id(payload) else { continue };
+        let told = tells_outcome(kind, payload);
+        match calls.iter_mut().find(|(known, ..)| *known == id) {
+            Some((_, last, settled)) => {
+                *last = payload;
+                *settled |= told;
+            }
+            None => calls.push((id, payload, told)),
+        }
+    }
+    let open = calls.into_iter().filter(|(.., settled)| !settled);
+    open.map(|(_, payload, _)| call_summary(payload)).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Claude
 // ---------------------------------------------------------------------------
@@ -152,7 +236,15 @@ impl ClaudeCalls {
             self.agents
                 .insert(id.to_string(), (tool.clone(), input.clone()));
         }
-        extra.insert("result".into(), block.clone());
+        let mut result = block.clone();
+        if tool == SAINT_SHELL {
+            // Views read the output of a command where Claude's own shell puts it.
+            if let Some(parts) = block["content"].as_array() {
+                let texts: Vec<&str> = parts.iter().filter_map(|part| part["text"].as_str()).collect();
+                result["content"] = json!(texts.join("\n"));
+            }
+        }
+        extra.insert("result".into(), result);
         let status = if block["is_error"] == true {
             "failed"
         } else {
@@ -270,6 +362,7 @@ fn claude_row(
     extra: Map<String, Value>,
     status: &str,
 ) -> Option<ToolRow> {
+    let tool = if tool == SAINT_SHELL { "Bash" } else { tool };
     let item_type = claude_item_type(tool);
     let mut data = json!({ "toolCallId": id, "callId": id, "toolName": tool, "input": input });
     let fields = data.as_object_mut()?;
@@ -1085,7 +1178,25 @@ pub(crate) fn bounded_data(value: &Value) -> Value {
             return bounded;
         }
     }
-    marked(json!({ "preview": cut(&value.to_string(), MAX_STRING_CHARS, "... [truncated]") }))
+    let mut kept = json!({ "preview": cut(&value.to_string(), MAX_STRING_CHARS, "... [truncated]") });
+    // Which call it was, and that it has a result, must not get lost.
+    for key in ["toolName", "toolCallId", "callID", "callId"] {
+        if let Some(id) = value[key].as_str() {
+            kept[key] = json!(cut(id, MAX_DETAIL_CHARS, "..."));
+        }
+    }
+    if let Some(id) = value["item"]["id"].as_str() {
+        kept["item"] = json!({ "id": cut(id, MAX_DETAIL_CHARS, "...") });
+        for key in ["type", "status", "exitCode"] {
+            kept["item"][key] = truncated(&value["item"][key], &Limits { string: 200, items: 0, keys: 0 }, 0);
+        }
+    }
+    for key in ["result", "rawOutput"] {
+        if !value[key].is_null() {
+            kept[key] = json!({ TRUNCATED: true });
+        }
+    }
+    marked(kept)
 }
 
 fn truncated(value: &Value, limits: &Limits, depth: usize) -> Value {
@@ -1163,6 +1274,51 @@ const KEY_ORDER: [&str; 32] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_without_an_outcome_is_named_whatever_the_provider() {
+        let row = |kind: &str, status: &str, data: Value| {
+            (kind.to_string(), json!({ "status": status, "title": "Ran", "data": data }))
+        };
+        let codex = |id: &str, exit: Value| {
+            json!({ "item": { "id": id, "type": "commandExecution", "command": id, "exitCode": exit } })
+        };
+        let open_code = |id: &str, state: Value| {
+            json!({ "toolCallId": id, "tool": "bash", "input": { "command": id }, "state": state })
+        };
+        let rows = [
+            // Claude: its result is there, or not.
+            row("tool.completed", "failed", json!({ "toolCallId": "a", "toolName": "Bash", "result": { "is_error": true } })),
+            row("tool.completed", "failed", json!({ "toolCallId": "b", "toolName": "Edit", "input": { "file_path": "b.rs" } })),
+            // Codex: never completed, given up on, and failed by itself.
+            row("tool.started", "inProgress", codex("sleep 9", Value::Null)),
+            row("tool.completed", "failed", codex("make", Value::Null)),
+            row("tool.completed", "failed", codex("false", json!(1))),
+            // OpenCode: aborted, and refused by the tool.
+            row("tool.completed", "failed", open_code("npm i", json!({ "error": "Tool execution aborted" }))),
+            row("tool.completed", "failed", open_code("nope", json!({ "error": "command not found" }))),
+            // Antigravity: closed without output, and with it.
+            row("tool.completed", "failed", json!({ "toolCallId": "g", "command": "deploy", "rawInput": {} })),
+            row("tool.completed", "failed", json!({ "toolCallId": "h", "rawOutput": { "output": "Exit code 2" } })),
+            // Done, with news of its subagent later.
+            row("tool.completed", "completed", json!({ "toolCallId": "i", "toolName": "Agent" })),
+            row("tool.updated", "inProgress", json!({ "toolCallId": "i", "toolName": "Agent" })),
+        ];
+        assert_eq!(
+            unsettled_calls(&rows),
+            ["Edit: b.rs", "Ran: sleep 9", "Ran: make", "bash: npm i", "Ran: deploy"]
+        );
+    }
+
+    #[test]
+    fn a_payload_cut_to_a_preview_still_says_which_call_it_was() {
+        let many: Map<String, Value> =
+            (0..64).map(|n| (format!("k{n}"), json!("x".repeat(3_000)))).collect();
+        let data = bounded_data(&json!({ "toolCallId": "a", "input": many, "result": { "content": "ok" } }));
+        assert!(data["preview"].is_string(), "{data}");
+        assert_eq!(call_id(&json!({ "data": data })), Some("a"));
+        assert!(tells_outcome("tool.completed", &json!({ "status": "failed", "data": data })));
+    }
 
     #[test]
     fn a_claude_call_and_its_result_share_one_identity() {

@@ -42,6 +42,8 @@ vi.mock("~/hosts/hostApi", () => ({
 }));
 
 import { hostStores } from "~/hosts/hostStores";
+import { useRailShellStore } from "~/railShellStore";
+import { Route as AutomationsRoute } from "~/routes/_chat.automations.index";
 import { makeState, makeThread } from "~/storeTestFixtures";
 import { RailAutomationsPanel } from "../RailAutomationsPanel";
 import { SidebarProvider } from "../ui/sidebar";
@@ -153,5 +155,35 @@ it("starts on the host when only it has a project, and renders before any projec
   hostStores.get(HOST).setState({ projects: there });
   await create.click();
   await expect.element(page.getByRole("button", { name: "There app" })).toBeVisible();
+  await screen.unmount();
+});
+
+const mountPhonePage = async () => {
+  await page.viewport(390, 844);
+  const AutomationsPage = AutomationsRoute.options.component!;
+  return render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <SidebarProvider>
+        <AutomationsPage />
+      </SidebarProvider>
+    </QueryClientProvider>,
+  );
+};
+
+it("lists every computer's automations on the page itself on a phone", async () => {
+  const screen = await mountPhonePage();
+  await expect.element(page.getByText("Local digest")).toBeVisible();
+  await expect.element(page.getByText("Host digest")).toBeVisible();
+  await screen.unmount();
+});
+
+it("shows on a phone the dialog that search or the drawer asked for", async () => {
+  const screen = await mountPhonePage();
+  useRailShellStore.getState().setAutomationCreateOpen(true);
+  await expect.element(page.getByLabelText("Automation title")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  expect(useRailShellStore.getState().automationCreateOpen).toBe(false);
   await screen.unmount();
 });

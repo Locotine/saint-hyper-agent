@@ -1035,8 +1035,9 @@ impl RemoteSshManager {
         drop(process.into());
     }
 
-    /// Drops exited tunnels; a connected host whose tunnel exited turns `reconnecting` and is
-    /// returned so the monitor can bring it back.
+    /// Drops exited tunnels; a connected host whose tunnel exited turns `reconnecting`. Returns
+    /// every `reconnecting` host nothing brings back yet, for the monitor: most callers only want
+    /// the state and ignore the answer, so a host must not depend on who noticed its loss.
     fn reconcile_tunnels(&self) -> Vec<String> {
         let mut dead_hosts: Vec<(String, String)> = Vec::new();
         if let Ok(mut tunnels) = self.tunnels.lock() {
@@ -1072,31 +1073,26 @@ impl RemoteSshManager {
         }
         let mut transitioned = false;
         let mut reconnect_hosts = Vec::new();
-        if !dead_hosts.is_empty() {
-            if let Ok(mut live) = self.live_hosts.lock() {
-                for entry in live.iter_mut() {
-                    if let Some((_, reason)) = dead_hosts.iter().find(|(h, _)| h == &entry.host) {
-                        if entry.phase == "connected" {
-                            eprintln!(
-                                "[remote-ssh] {} tunnel closed ({reason}), reconnecting",
-                                entry.host
-                            );
-                            entry.phase = "reconnecting".to_string();
-                            entry.local_port = None;
-                            entry.message = None;
-                            transitioned = true;
-                        }
-                    }
+        if let Ok(mut live) = self.live_hosts.lock() {
+            for entry in live.iter_mut() {
+                let dead = dead_hosts.iter().find(|(host, _)| host == &entry.host);
+                if let (Some((_, reason)), "connected") = (dead, entry.phase.as_str()) {
+                    eprintln!(
+                        "[remote-ssh] {} tunnel closed ({reason}), reconnecting",
+                        entry.host
+                    );
+                    entry.phase = "reconnecting".to_string();
+                    entry.local_port = None;
+                    entry.message = None;
+                    transitioned = true;
                 }
-                for (host, _) in dead_hosts {
-                    if live
-                        .iter()
-                        .any(|e| e.host == host && e.phase == "reconnecting")
-                    {
-                        reconnect_hosts.push(host);
-                    }
+                if entry.phase == "reconnecting" {
+                    reconnect_hosts.push(entry.host.clone());
                 }
             }
+        }
+        if let Ok(active) = self.reconnecting.lock() {
+            reconnect_hosts.retain(|host| !active.contains(host));
         }
         if transitioned {
             self.notify_state_change();
@@ -2687,9 +2683,14 @@ impl RemoteSshManager {
         self.close_master(host);
     }
 
-    /// Ends this desktop's master to `host`, which closes every forward it holds.
+    /// Ends this desktop's master to `host`, which closes every forward it holds. Those are
+    /// forgotten too: the next master does not carry them, however alive it is.
     fn close_master(&self, host: &str) {
-        if let Some(master) = self.masters.lock().ok().and_then(|mut m| m.remove(host)) {
+        let master = self.masters.lock().ok().and_then(|mut m| m.remove(host));
+        if let Ok(mut forwards) = self.port_forwards.lock() {
+            forwards.retain(|(forwarded, _), (_, _, own)| forwarded != host || own.is_some());
+        }
+        if let Some(master) = master {
             Self::kill_and_reap(master);
         }
     }
@@ -4619,6 +4620,67 @@ mod tests {
         }
         manager.kill_all_tunnels();
         assert!(manager.port_forwards.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forward_does_not_outlive_the_connection_that_carried_it() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("saint-ssh-forward-master-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let manager = RemoteSshManager::new(SaintPaths::from_base_dir(temp_dir.clone()));
+        let master = || -> SshProcess {
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("failed to spawn sleep")
+                .into()
+        };
+        let connect = || manager.masters.lock().unwrap().insert("devbox".to_string(), master());
+        connect();
+        {
+            let mut forwards = manager.port_forwards.lock().unwrap();
+            forwards.insert(("devbox".to_string(), 5173), (41001, "127.0.0.1", None));
+            // This one has an ssh of its own, which a new shared connection leaves alone.
+            forwards.insert(("devbox".to_string(), 3000), (41002, "127.0.0.1", Some(master())));
+        }
+        assert!(manager.live_forward_url("devbox", 5173).is_some());
+
+        // The connection is replaced, as every reconnect does.
+        manager.close_master("devbox");
+        connect();
+        assert_eq!(manager.live_forward_url("devbox", 5173), None);
+        assert!(manager.live_forward_url("devbox", 3000).is_some());
+
+        manager.kill_all_tunnels();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_host_is_brought_back_whoever_noticed_it_first() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("saint-ssh-lost-host-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let manager = RemoteSshManager::new(SaintPaths::from_base_dir(temp_dir.clone()));
+        manager.set_phase("devbox", "hk-devbox", ".saint", "connected", None);
+        let mut exited = Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        manager.masters.lock().unwrap().insert("devbox".to_string(), exited.into());
+
+        // A window asks for the state before the monitor looks.
+        assert_eq!(manager.get_state().hosts[0].phase, "reconnecting");
+        assert_eq!(manager.reconcile_tunnels(), vec!["devbox".to_string()]);
+
+        // Not twice while its reconnect runs, and no longer once the user disconnected.
+        manager.reconnecting.lock().unwrap().insert("devbox".to_string());
+        assert!(manager.reconcile_tunnels().is_empty());
+        manager.reconnecting.lock().unwrap().clear();
+        manager.disconnect("devbox").unwrap();
+        assert!(manager.reconcile_tunnels().is_empty());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

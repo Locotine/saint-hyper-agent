@@ -1008,7 +1008,9 @@ impl TerminalManager {
         if st.detached {
             return;
         }
-        lock(&st.writer).take();
+        // Not taken out of its lock: a write nobody reads can hold that one for good, and this
+        // terminal's lock with it would stop every other terminal.
+        st.writer = Writer::default();
         st.ended();
         st.snapshot.exit_code = code;
         st.snapshot.exit_signal = signal;
@@ -1895,6 +1897,39 @@ mod tests {
             let opened = mgr.open(options(&dir.0, "/bin/sh")).unwrap();
             assert!(!opened.history.contains("kept-42"));
             mgr.close_all();
+        }
+
+        /// A program that does not read its input makes a write wait. When the shell ends while a
+        /// background program keeps the terminal open, that wait goes on.
+        #[test]
+        fn input_nobody_reads_does_not_keep_other_terminals_from_closing() {
+            let dir = folder();
+            let mgr = TerminalManager::new();
+            mgr.open(options(&dir.0, "/bin/sh")).unwrap();
+            let (ready, end) = (dir.0.join("ready"), dir.0.join("end"));
+            let line = format!(
+                "stty raw -echo; (trap '' HUP; sleep 20) & echo > {}; while ! [ -e {} ]; do sleep 0.05; done; exit\r",
+                ready.display(),
+                end.display()
+            );
+            mgr.write("t", "default", &line).unwrap();
+            eventually("ready", || ready.exists());
+            let writing = mgr.clone();
+            std::thread::spawn(move || writing.write("t", "default", &"x".repeat(4 << 20)));
+            let session = mgr.session("t", "default").unwrap();
+            let writer = lock(&session).writer.clone();
+            eventually("the write waits", || writer.try_lock().is_err());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(writer.try_lock().is_err(), "the write did not wait");
+
+            std::fs::write(&end, "").unwrap();
+            // The shell's end is noticed shortly after it.
+            std::thread::sleep(LAST_OUTPUT + Duration::from_secs(1));
+            let (closed, done) = std::sync::mpsc::channel();
+            let closing = mgr.clone();
+            std::thread::spawn(move || closed.send(closing.close("another", None).is_ok()));
+            assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true));
+            assert_eq!(lock(&session).snapshot.status, "exited");
         }
 
         #[test]

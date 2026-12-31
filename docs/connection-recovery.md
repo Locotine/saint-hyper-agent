@@ -39,6 +39,10 @@ stream-budget change emits the existing `WsRpcError` shape with that code and
 `retryable: true`. It does not send a new cursor. Servers without this error continue
 to use the existing recovery behavior.
 
+Every subscription that begins with a snapshot (configuration, settings, provider statuses,
+automations, dev servers) uses the same code when it falls behind and loses events, so the client
+opens it again and gets a fresh snapshot instead of keeping old data.
+
 Only the failed subscription restarts, preserving its last applied cursor and all
 other subscriptions on the socket. Retry delays are 250 ms, 500 ms, 1 s, 2 s, 4 s,
 8 s, 16 s and 16 s, for **eight retries maximum**. A stream that remains alive for
@@ -68,3 +72,14 @@ the gap. The sequence counts only while the store still holds the messages it wa
 recorded with; after an eviction, a stream failure or a reconnect the thread starts
 over with a snapshot. `useThreadPrewarmIntent` loads the one thread the pointer rests
 on, local or remote, and drops it after ten seconds if it is not opened.
+
+## Large messages
+
+One reply holds up every other reply on its connection until it is sent. A turn diff over 20 MB is
+therefore refused with an error, and the full snapshot is not requested while the server lists
+threads. A client may send messages of up to 64 MB; a longer one closes the connection.
+
+## Failed requests in the log
+
+The server log has a line for each request that failed or took 5 seconds or longer, with the
+method, the time and the error code. It never holds the payload or the error message.

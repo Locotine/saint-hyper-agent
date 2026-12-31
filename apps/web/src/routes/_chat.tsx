@@ -607,11 +607,17 @@ function MobileSidebarAutoCloseOnNavigate() {
   const previousRouteKeyRef = useRef(routeKey);
 
   useEffect(() => {
+    const { keepDrawerOnNavigate, setKeepDrawerOnNavigate } = useRailShellStore.getState();
+    // The request belongs to the drawer it was made in.
+    if (!openMobile && keepDrawerOnNavigate) setKeepDrawerOnNavigate(false);
     if (previousRouteKeyRef.current === routeKey) return;
     previousRouteKeyRef.current = routeKey;
-    if (isMobile && openMobile) {
-      setOpenMobile(false);
+    if (!isMobile || !openMobile) return;
+    if (keepDrawerOnNavigate) {
+      setKeepDrawerOnNavigate(false);
+      return;
     }
+    setOpenMobile(false);
   }, [isMobile, openMobile, routeKey, setOpenMobile]);
 
   return null;

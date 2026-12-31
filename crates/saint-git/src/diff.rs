@@ -124,6 +124,11 @@ fn capture(
     })
 }
 
+/// Runs a git command that prints a diff and keeps at most `limit` bytes of it.
+pub fn git_diff_output(cwd: &Path, args: &[&str], limit: usize) -> Result<GitPatch, GitError> {
+    capture(cwd, args, None, &[], limit)
+}
+
 /// What a scope compares the working tree with, and whether files git does not track belong to it.
 fn compared(
     cwd: &Path,

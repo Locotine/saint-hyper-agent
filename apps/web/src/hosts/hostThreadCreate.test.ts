@@ -16,9 +16,12 @@ const refreshProviders = vi.fn(async () => ({
 }));
 const getConfig = vi.fn(async () => ({ providers: hostProviders }));
 let hostThread: Record<string, unknown> | null = null;
+/** A chat in another project of the host. */
+let otherHostThread: Record<string, unknown> | null = null;
 vi.mock("../threadDerivation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../threadDerivation")>()),
-  getThreadFromState: () => hostThread,
+  getThreadFromState: (_state: unknown, id: string) =>
+    id === "thread-other" ? otherHostThread : hostThread,
 }));
 let storedSettings: Record<string, unknown> = {
   defaultProvider: "claudeAgent" as const as string,
@@ -60,7 +63,10 @@ vi.mock("./hostScope", () => ({
             defaultModelSelection: { provider: "codex", model: "gpt-5" },
           },
         ],
-        threadIds: hostThread ? ["thread-1"] : [],
+        threadIds: [
+          ...(hostThread ? ["thread-1"] : []),
+          ...(otherHostThread ? ["thread-other"] : []),
+        ],
       }),
     },
   }),
@@ -102,6 +108,7 @@ beforeEach(() => {
   refreshProviders.mockClear();
   getConfig.mockClear();
   hostThread = null;
+  otherHostThread = null;
 
   hostProviders = [];
   refreshedHostProviders = null;
@@ -166,6 +173,28 @@ describe("createHostThread", () => {
     );
   });
 
+  it("joins the same request while the host is still creating the thread", async () => {
+    hostProviders = [status("claudeAgent", true)];
+    const [first, again, terminal] = await Promise.all([
+      createHostThread(hostId, projectId),
+      createHostThread(hostId, projectId),
+      createHostThread(hostId, projectId, { entryPoint: "terminal" }),
+    ]);
+    expect(again).toBe(first);
+    expect(terminal).not.toBe(first);
+    expect(dispatchCommand).toHaveBeenCalledTimes(2);
+
+    // Once it exists, the next click asks for another one.
+    expect(await createHostThread(hostId, projectId)).not.toBe(first);
+    expect(dispatchCommand).toHaveBeenCalledTimes(3);
+  });
+
+  it("tries again after a request that failed", async () => {
+    hostProviders = [status("claudeAgent", true)];
+    dispatchCommand.mockRejectedValueOnce(new Error("host is busy"));
+    await expect(createHostThread(hostId, projectId)).rejects.toThrow("host is busy");
+    await expect(createHostThread(hostId, projectId)).resolves.toBeTruthy();
+  });
   it("asks the host nothing when its last chat already ran the default provider", async () => {
     hostThread = {
       projectId,
@@ -186,6 +215,18 @@ describe("createHostThread", () => {
     hostProviders = [status("claudeAgent", true)];
     await createHostThread(hostId, projectId);
     expect(getConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks the host nothing when another project's chat already ran the default provider", async () => {
+    otherHostThread = {
+      projectId: "project-2",
+      updatedAt: "2026-12-30T00:00:00.000Z",
+      modelSelection: { provider: "claudeAgent", model: "claude-opus-5-5" },
+      latestTurn: { state: "completed" },
+    };
+    await createHostThread(hostId, projectId);
+    expect(getConfig).not.toHaveBeenCalled();
+    expect(refreshProviders).not.toHaveBeenCalled();
   });
 
   it("starts with Settings' default provider when the host has it", async () => {

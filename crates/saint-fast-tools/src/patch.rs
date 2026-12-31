@@ -23,6 +23,8 @@ const STALE_WINDOW_RADIUS: usize = 5;
 pub struct FastToolsLineEditInput {
     pub start: Option<String>,
     pub end: Option<String>,
+    /// Text that occurs once in the file, in place of anchors.
+    pub old: Option<String>,
     pub after: Option<String>,
     pub before: Option<String>,
     pub content: String,
@@ -183,6 +185,54 @@ fn check_anchor(
     Ok((parsed.line, None))
 }
 
+/// The lines that `old` touches and what they become. `old` may start and end inside a line. When
+/// it is not there exactly once, the lines around the likeliest place.
+fn find_text(
+    lines: &[String],
+    old: &str,
+    content: &str,
+) -> Result<(usize, usize, Vec<String>), FastToolsAnchorWindow> {
+    let text = lines.join("\n");
+    let normalized = old.replace("\r\n", "\n");
+    let (wanted, whole_lines) = match normalized.strip_suffix('\n') {
+        Some(wanted) if !wanted.is_empty() => (wanted, true),
+        _ => (normalized.as_str(), false),
+    };
+    let line_at = |at: usize| text[..at].matches('\n').count() + 1;
+    let found: Vec<usize> = text.match_indices(wanted).map(|(at, _)| at).collect();
+    let [at] = found[..] else {
+        let label: String = wanted.lines().next().unwrap_or_default().chars().take(60).collect();
+        let first = wanted.lines().map(str::trim).find(|line| !line.is_empty());
+        let (line, reason) = match found.first() {
+            Some(first) => {
+                let places: Vec<String> =
+                    found.iter().take(5).map(|at| line_at(*at).to_string()).collect();
+                let places = places.join(", ");
+                (line_at(*first), format!("This text occurs {} times, at lines {places}. Add a line next to it, or use anchors.", found.len()))
+            }
+            None => (
+                lines.iter().position(|line| Some(line.trim()) == first).map_or(1, |at| at + 1),
+                "This text is not in the file. Copy it exactly, or use the anchors of these lines.".to_string(),
+            ),
+        };
+        return Err(build_fresh_window(lines, &label, line, reason));
+    };
+    let end = at + wanted.len();
+    let line_start = text[..at].rfind('\n').map_or(0, |before| before + 1);
+    let line_end = text[end..].find('\n').map_or(text.len(), |after| end + after);
+    let content = content.replace("\r\n", "\n");
+    let content = match content.strip_suffix('\n') {
+        Some(content) if whole_lines || end == line_end => content,
+        _ => content.as_str(),
+    };
+    let next = format!("{}{content}{}", &text[line_start..at], &text[end..line_end]);
+    let next = match next.is_empty() {
+        true => Vec::new(),
+        false => next.split('\n').map(String::from).collect(),
+    };
+    Ok((line_at(at), line_at(end), next))
+}
+
 fn assert_non_overlapping(ops: &[NormalizedLineOp]) -> Result<(), FastToolsError> {
     let mut replaces: Vec<&NormalizedLineOp> = ops
         .iter()
@@ -262,6 +312,7 @@ pub fn execute_patch_lines(
                         .as_deref()
                         .or(edit.after.as_deref())
                         .or(edit.before.as_deref())
+                        .or(edit.old.as_deref())
                         .unwrap_or("1#00");
                     let line = parse_anchor(anchor).map(|p| p.line).unwrap_or(1);
                     build_fresh_window(
@@ -288,12 +339,13 @@ pub fn execute_patch_lines(
 
     for (idx, edit) in request.edits.iter().enumerate() {
         let mode_count = usize::from(edit.start.is_some())
+            + usize::from(edit.old.is_some())
             + usize::from(edit.after.is_some())
             + usize::from(edit.before.is_some());
         if mode_count != 1 {
             return Err(FastToolsError::new(
                 "invalid_input",
-                format!("Edit #{idx} must specify exactly one of start, after, or before."),
+                format!("Edit #{idx} must specify exactly one of start, old, after, or before."),
             ));
         }
         if let Some(ref start_anchor) = edit.start {
@@ -322,6 +374,17 @@ pub fn execute_patch_lines(
                     new_lines: split_edit_replacement_lines(&edit.content, true),
                     order_index: idx,
                 });
+            }
+        } else if let Some(ref old) = edit.old {
+            match find_text(&split.lines, old, &edit.content) {
+                Ok((start_line, end_line, new_lines)) => ops.push(NormalizedLineOp {
+                    kind: LineOpKind::Replace,
+                    start_line,
+                    end_line,
+                    new_lines,
+                    order_index: idx,
+                }),
+                Err(window) => stale_windows.push(window),
             }
         } else if let Some(ref after_anchor) = edit.after {
             let (line, win) = check_anchor(&split.lines, after_anchor, true)?;
@@ -450,4 +513,65 @@ pub fn execute_patch_lines(
         new_etag,
         syntax,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replace(text: &str, edits: &[(&str, &str)]) -> Result<String, String> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("saint-patch-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.js"), text).unwrap();
+        let edit = |(old, content): &(&str, &str)| FastToolsLineEditInput {
+            start: None,
+            end: None,
+            old: Some(old.to_string()),
+            after: None,
+            before: None,
+            content: content.to_string(),
+        };
+        let request = FastToolsPatchLinesRequest {
+            cwd: dir.to_string_lossy().into_owned(),
+            path: "a.js".into(),
+            etag: None,
+            edits: edits.iter().map(edit).collect(),
+        };
+        let answer = execute_patch_lines(&request);
+        let after = std::fs::read_to_string(dir.join("a.js")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        match answer.map_err(|error| error.message)? {
+            FastToolsPatchLinesResponse::Applied { .. } => Ok(after),
+            FastToolsPatchLinesResponse::Stale { windows, .. } => {
+                Err(format!("{} {:?}", windows[0].reason, windows[0].lines))
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_replaced_wherever_it_starts_and_ends() {
+        let text = "const a = { x: 1, y: 2 };\nif (a) {\n  b();\n}\n";
+        for (old, content, expected) in [
+            ("x: 1", "x: 9", "const a = { x: 9, y: 2 };\nif (a) {\n  b();\n}\n"),
+            ("if (a) {\n  b();\n}", "b();", "const a = { x: 1, y: 2 };\nb();\n"),
+            ("  b();\n", "  c();\n  d();\n", "const a = { x: 1, y: 2 };\nif (a) {\n  c();\n  d();\n}\n"),
+            ("  b();\n", "", "const a = { x: 1, y: 2 };\nif (a) {\n}\n"),
+            ("y: 2 };\nif (a)", "y: 2 };\n\nif (!a)", "const a = { x: 1, y: 2 };\n\nif (!a) {\n  b();\n}\n"),
+        ] {
+            assert_eq!(replace(text, &[(old, content)]).as_deref(), Ok(expected), "{old:?}");
+        }
+        let both = replace(text, &[("x: 1", "x: 3"), ("  b();", "  c();")]);
+        assert_eq!(both.as_deref(), Ok("const a = { x: 3, y: 2 };\nif (a) {\n  c();\n}\n"));
+        assert_eq!(replace("é = 1;\r\nb\r\n", &[("= 1;\nb", "= 2;\nb")]).as_deref(), Ok("é = 2;\r\nb\r\n"));
+    }
+
+    #[test]
+    fn text_that_is_missing_or_not_unique_changes_nothing_and_shows_the_lines() {
+        let missing = replace("a\nfoo(1);\n", &[("  foo(1);\nbar();", "x")]).unwrap_err();
+        assert!(missing.contains("not in the file") && missing.contains("foo(1);"), "{missing}");
+        let twice = replace("a\nb\na\n", &[("a", "c")]).unwrap_err();
+        assert!(twice.contains("occurs 2 times, at lines 1, 3"), "{twice}");
+    }
 }

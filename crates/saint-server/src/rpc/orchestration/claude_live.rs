@@ -812,6 +812,8 @@ pub(super) struct ClaudeWork<'a> {
     pub notices: &'a mut ClaudeNotices,
     pub calls: &'a mut ClaudeCalls,
     pub agents: &'a mut ClaudeAgentIds,
+    /// Only while a turn runs that a `saint_batch` can end.
+    pub reply: Option<&'a mut super::batch_reply::BatchReply>,
 }
 
 /// What a turn leaves to its process, so that background tasks can go on without it.
@@ -859,6 +861,7 @@ impl Background {
                     notices: &mut self.notices,
                     calls: &mut self.calls,
                     agents: &mut self.agents,
+                    reply: None,
                 };
                 if let Some(answer) = claude_hooks::answer(&self.turn, &mut work, &line) {
                     return Heard::Reply(answer);
@@ -886,6 +889,7 @@ impl Background {
             notices: &mut self.notices,
             calls: &mut self.calls,
             agents: &mut self.agents,
+            reply: None,
         };
         if !route_claude_line(&self.turn, &mut work, &mut line) {
             return Heard::Nothing;

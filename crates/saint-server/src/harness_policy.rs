@@ -8,14 +8,22 @@
 
 use serde_json::{json, Map, Value};
 
-pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-30.1";
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-31.1";
 
 const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or files you just read; call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report. Choose the simplest solution that fully meets the request: reuse what exists and add no unrequested option, layer, or dependency, but never drop a required case, error check, or test. Before changing behavior, find what the code around it guarantees and keep it; prove a fix or feature with a check that failed without it.";
 
 /// Models with their own file tools (Claude above all) never call Saint's unless a rule names the
 /// built-in tool each one replaces. Only for a full-access session: elsewhere each Saint tool may
 /// ask the user first, while the provider's own reads do not.
-const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call, use Saint's tools, not your built-in ones or a shell command that prints or writes files: saint_code_search, not Grep/Glob/rg; saint_code_read, not Read/cat/sed/Get-Content; saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed; saint_write_file or saint_batch's newFiles, not Write or heredoc; saint_run_check for tests, type checks, lint, and builds, not Bash. Take few rounds, each one saint_batch: first all you need to know (saint_repo_map if unfamiliar, the failing check, several searches at once), then all new files (newFiles), edits, tests, and docs, ending with the check that proves them. Run git, and other commands Saint has no tool for, in your own shell. Use other built-in tools only for images, PDFs, notebooks, and outside paths, or after a Saint tool returned an error you cannot correct.";
+const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call, use Saint's tools, not your built-in ones or a shell command that prints or writes files: saint_code_search, not Grep/Glob/rg; saint_code_read, not Read/cat/sed/Get-Content; saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed; saint_write_file or saint_batch's newFiles, not Write or heredoc; saint_run_check for tests, type checks, lint, and builds, not Bash. Take few rounds, each one saint_batch: first all you need to know (saint_repo_map if unfamiliar, the failing check, several searches at once), then all new files (newFiles), edits, tests, and docs, ending with the check that proves them. Run git, and other commands Saint has no tool for, in your own shell. Outside files: absolute path. Use built-in tools only for images, PDFs, and notebooks, or after a Saint tool returned an error you cannot correct.";
+
+/// The part of the rule above for commands, and what it says where Saint runs them.
+const OWN_SHELL_RULE: &str = "Run git, and other commands Saint has no tool for, in your own shell.";
+const SAINT_SHELL_RULE: &str = "Run git and every other command with saint_shell, in a saint_batch with whatever does not wait for its result; Bash only with run_in_background:true, for what outlives the turn or five minutes.";
+
+/// Files outside the workspace, and what the rule says where the user made rules for Claude's tools.
+const OUTSIDE_RULE: &str = "Outside files: absolute path. Use built-in tools only for images,";
+const OWN_FILES_RULE: &str = "Use built-in tools only for files outside the workspace, images,";
 
 /// What a provider session can reach (TypeScript `SaintHarnessCapabilities`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,6 +34,12 @@ pub struct HarnessCapabilities {
     pub workspace_write: bool,
     /// The desktop app's browser is within reach, so `browser_*` and the E2E workflow are served.
     pub browser: bool,
+    /// Commands run with `saint_shell`.
+    pub shell: bool,
+    /// Saint's file tools reach files outside the workspace.
+    pub outside_files: bool,
+    /// A `saint_batch` can end the turn with its `reply`.
+    pub reply: bool,
 }
 
 impl HarnessCapabilities {
@@ -41,6 +55,9 @@ impl HarnessCapabilities {
                 && crate::provider_instances::PROVIDER_KINDS.contains(&provider),
             workspace_write,
             browser,
+            shell: false,
+            outside_files: true,
+            reply: false,
         }
     }
 }
@@ -165,15 +182,30 @@ const CODEX_WRITE_ARGUMENTS: &str = "Arguments of the tools that change files: s
 /// change files through Bash. Sessions that got that note hardly used Saint's file tools.
 const CLAUDE_SHELL_NOTE: &str = "Claude Code may add that in bypass permissions mode Bash is fine for file work. It does not know Saint's tools: the workspace files rule stands.";
 
+/// Every further round sends the whole conversation again. `rpc/orchestration/batch_reply.rs` ends
+/// the turn.
+const CLAUDE_LAST_ROUND: &str = "Finish in the round that does the work, in every turn: the saint_batch that makes the last changes and runs the checks that prove them also carries your complete final answer as `reply`. If everything passes, the user gets it and the turn is over; never add a round only to confirm or summarize.";
+const CLAUDE_RED_FIRST: &str = "To show that a test fails without the fix, put the test, its check with `expectFailure`, the fix and the final check in that order in one batch.";
+
 /// Claude's `--append-system-prompt` (TypeScript `buildEmbeddedClaudeSystemPromptAppend`).
 pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String {
+    let works = capabilities.gateway_control && capabilities.workspace_write;
+    let mut policy = render_saint_harness_policy(capabilities);
+    if capabilities.shell {
+        policy = policy.replace(OWN_SHELL_RULE, SAINT_SHELL_RULE);
+    }
+    if !capabilities.outside_files {
+        policy = policy.replace(OUTSIDE_RULE, OWN_FILES_RULE);
+    }
     [
         "Saint is a coding app that embeds the Claude Agent SDK; do not present it as Claude Code unless the user asks about Claude Code.",
         "The current working directory is the active workspace: for questions about the project, inspect it before asking the user where to look.",
         "When spawning subagents, set the Agent tool's `model` to match the task: mechanical work → haiku, standard work → sonnet, hard reasoning → opus or fable. Leave reasoning effort out: Saint matches it to each task.",
         "Honor the user's explicit model or effort for a subagent verbatim; set an effort with the subagent type worker-low, worker-medium, worker-high, or worker-xhigh.",
-        &render_saint_harness_policy(capabilities),
-        if capabilities.gateway_control && capabilities.workspace_write { CLAUDE_SHELL_NOTE } else { "" },
+        &policy,
+        if works && capabilities.reply { CLAUDE_LAST_ROUND } else { "" },
+        if works { CLAUDE_RED_FIRST } else { "" },
+        if works { CLAUDE_SHELL_NOTE } else { "" },
     ]
     .join("\n")
 }
@@ -223,7 +255,7 @@ const SAINT_READ_TOOLS: [&str; 3] = [
     "mcp__saint__saint_code_read",
     "mcp__saint__saint_code_search",
 ];
-const SAINT_WRITE_TOOLS: [&str; 7] = [
+const SAINT_WRITE_TOOLS: [&str; 8] = [
     "mcp__saint__saint_batch",
     "mcp__saint__saint_write_file",
     "mcp__saint__saint_patch_lines",
@@ -231,6 +263,7 @@ const SAINT_WRITE_TOOLS: [&str; 7] = [
     "mcp__saint__saint_patch_json",
     "mcp__saint__saint_replace_in_files",
     "mcp__saint__saint_run_check",
+    "mcp__saint__saint_shell",
 ];
 
 const CLAUDE_WORKER_EFFORT_TIERS: [&str; 4] = ["low", "medium", "high", "xhigh"];
@@ -480,7 +513,7 @@ mod tests {
     #[test]
     fn policy_is_truthful_about_gateway_control() {
         let none = render_saint_harness_policy(HarnessCapabilities::default());
-        assert!(none.starts_with("[Saint harness policy 2026-12-30.1]"));
+        assert!(none.starts_with("[Saint harness policy 2026-12-31.1]"));
         assert!(none.contains("Saint MCP control is unavailable"));
         assert!(none.contains("```mermaid fence"));
         assert!(!none.contains("saint_repo_map"));

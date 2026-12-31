@@ -83,6 +83,18 @@ pub fn spawn_broadcast_stream<T: serde::Serialize + Clone + Send + 'static>(
     RpcOutcome::Stream(handle)
 }
 
+/// Ends a stream that fell behind and lost events. The client opens it again on this code and
+/// gets a fresh snapshot; carrying on would leave it with old data and no sign of it.
+pub(crate) async fn end_overflowed_stream(request_id: &str, out_tx: &mpsc::Sender<String>) {
+    let error = RpcError::with_code(
+        "The stream fell behind; subscribe again.",
+        "ORCHESTRATION_STREAM_OVERFLOW",
+    )
+    .with_retry_after(250);
+    let _ = out_tx.send(crate::rpc_ws::encode_exit_err(request_id, &error)).await;
+}
+
+/// `rx` must be subscribed before `initial` is read, or a change in between is lost.
 pub fn spawn_snapshot_broadcast_stream<T: serde::Serialize + Clone + Send + 'static>(
     initial: Value,
     mut rx: broadcast::Receiver<T>,
@@ -106,7 +118,10 @@ pub fn spawn_snapshot_broadcast_stream<T: serde::Serialize + Clone + Send + 'sta
                         }
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    end_overflowed_stream(&request_id, &out_tx).await;
+                    break;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -174,6 +189,7 @@ pub async fn dispatch_with_scope(
     }
     match method.as_str() {
         "projects.subscribeDevServerEvents" => {
+            let events = state.events.dev_servers.subscribe();
             let servers = projects_and_git::list_dev_servers_values(&state, None).await;
             let initial = serde_json::json!({
                 "type": "snapshot",
@@ -181,7 +197,7 @@ pub async fn dispatch_with_scope(
             });
             return spawn_snapshot_broadcast_stream(
                 initial,
-                state.events.dev_servers.subscribe(),
+                events,
                 request_id,
                 out_tx,
             );
@@ -410,4 +426,20 @@ async fn dispatch_scoped_extras(
         }
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn a_snapshot_stream_that_lost_events_asks_the_client_to_subscribe_again() {
+    let (events, rx) = broadcast::channel::<u32>(2);
+    for n in 0..5 {
+        events.send(n).unwrap();
+    }
+    let (out_tx, mut out) = mpsc::channel(8);
+    let _stream = spawn_snapshot_broadcast_stream(Value::Null, rx, "1".into(), out_tx);
+    assert!(out.recv().await.unwrap().contains("Chunk"));
+    let exit: Value = serde_json::from_str(&out.recv().await.unwrap()).unwrap();
+    let error = &exit["exit"]["cause"][0]["error"];
+    assert_eq!(error["code"], "ORCHESTRATION_STREAM_OVERFLOW");
+    assert_eq!(error["retryable"], true);
+    assert_eq!(out.recv().await, None);
 }

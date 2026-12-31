@@ -2,14 +2,16 @@
 // Purpose: Tasks, checks and comparison behind `scripts/benchmark-saint.ts`.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export interface BenchmarkTask {
-  readonly id: string;
+/** One message of the user, and how to tell that it was done. */
+export interface BenchmarkStep {
   readonly prompt: string;
-  readonly files: Readonly<Record<string, string>>;
+  /** How long the user stays away before this message. It does not count as time. */
+  readonly pauseSeconds?: number;
   /** Module code run in the workspace after the turn. `root` is its URL, `read` reads a file. */
   readonly check?: string;
   /** Text the reply has to contain. */
@@ -18,6 +20,52 @@ export interface BenchmarkTask {
     readonly files?: Readonly<Record<string, string>>;
     readonly reply?: string;
   };
+}
+
+export interface BenchmarkTask extends BenchmarkStep {
+  readonly id: string;
+  /** `held-out` tasks only confirm a result; nobody tunes Saint with them. */
+  readonly group?: "held-out";
+  /** A folder of `fixtures/` that the workspace starts from; `files` go over it. */
+  readonly fixture?: string;
+  readonly files: Readonly<Record<string, string>>;
+  /** The next messages of the same chat. */
+  readonly then?: readonly BenchmarkStep[];
+}
+
+export const stepsOf = (task: BenchmarkTask): readonly BenchmarkStep[] => [
+  task,
+  ...(task.then ?? []),
+];
+
+const fixtures = path.resolve(import.meta.dirname, "../../benchmarks/fast-harness/fixtures");
+
+export function prepareWorkspace(task: BenchmarkTask, root: string): void {
+  if (task.fixture) fs.cpSync(path.join(fixtures, task.fixture), root, { recursive: true });
+  writeTaskFiles(root, task.files);
+}
+
+/** Identifies the tasks of a result: results of different tasks cannot be compared. */
+export function suiteHash(tasks: readonly BenchmarkTask[]): string {
+  const hash = createHash("sha256").update(JSON.stringify(tasks));
+  for (const name of [...new Set(tasks.flatMap((task) => task.fixture ?? []))].sort()) {
+    const root = path.join(fixtures, name);
+    const files = fs.readdirSync(root, { recursive: true, encoding: "utf8" });
+    for (const file of files.map((entry) => entry.replaceAll("\\", "/")).sort()) {
+      const full = path.join(root, file);
+      if (!fs.statSync(full).isFile()) continue;
+      hash.update(`\0${file}\0`).update(fs.readFileSync(full, "utf8").replaceAll("\r\n", "\n"));
+    }
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+/** What the provider billed, in tokens; the four never overlap. */
+export interface BenchmarkTokens {
+  readonly input: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly output: number;
 }
 
 export interface BenchmarkRun {
@@ -30,7 +78,11 @@ export interface BenchmarkRun {
   /** Requests to the model; null when they cannot be counted for this provider. */
   readonly modelCalls: number | null;
   readonly toolCalls: number;
+  /** From sending each message to the end of its turn, without pauses and checks. */
   readonly seconds: number;
+  /** Null when the provider keeps no record this script can read. */
+  readonly tokens?: BenchmarkTokens | null;
+  readonly heldOut?: boolean;
 }
 
 export interface BenchmarkResult {
@@ -40,6 +92,8 @@ export interface BenchmarkResult {
   readonly model: string;
   readonly effort: string | null;
   readonly fake: boolean;
+  /** `suiteHash` of the suite it ran. */
+  readonly suite?: string;
   /** Set when the cost limit ended the benchmark early. */
   readonly stoppedEarly: boolean;
   readonly runs: readonly BenchmarkRun[];
@@ -64,7 +118,7 @@ export function writeTaskFiles(root: string, files: Readonly<Record<string, stri
 
 /** Runs the task's check. Returns why it failed, or null when the task is solved. */
 export async function checkTask(
-  task: BenchmarkTask,
+  task: Pick<BenchmarkStep, "check" | "answer">,
   root: string,
   reply: string,
 ): Promise<string | null> {
@@ -81,7 +135,7 @@ ${task.check}`;
     execFile(
       process.execPath,
       ["--input-type=module", "-e", code],
-      { cwd: root, timeout: 30_000, windowsHide: true },
+      { cwd: root, timeout: 60_000, windowsHide: true },
       (error, _stdout, stderr) => {
         if (!error) return resolve(null);
         const reason = stderr.split("\n").find((line) => /^\S*Error\b/.test(line));
@@ -108,6 +162,35 @@ export function summarize(runs: readonly BenchmarkRun[]): BenchmarkSummary {
   };
 }
 
+/**
+ * How much verified work one dollar and one second buy, per run: passed / (USD × seconds) with
+ * the means of both. Null when a cost is unknown.
+ */
+export function worth(runs: readonly BenchmarkRun[]): number | null {
+  const { passed, costUsd, seconds } = summarize(runs);
+  if (!costUsd || !seconds) return null;
+  return passed / runs.length / (costUsd * seconds);
+}
+
+/** Where 95% of the ratios of `worth` lie when the runs of every task are drawn again. */
+function worthRange(
+  before: readonly (readonly BenchmarkRun[])[],
+  after: readonly (readonly BenchmarkRun[])[],
+): readonly [number, number] | null {
+  let seed = 1;
+  const random = () => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647;
+  const draw = (tasks: readonly (readonly BenchmarkRun[])[]) =>
+    tasks.flatMap((runs) => runs.map(() => runs[Math.floor(random() * runs.length)]!));
+  const ratios: number[] = [];
+  for (let round = 0; round < 2_000; round += 1) {
+    const [a, b] = [worth(draw(before)), worth(draw(after))];
+    if (a && b !== null) ratios.push(b / a);
+  }
+  if (ratios.length === 0) return null;
+  ratios.sort((a, b) => a - b);
+  return [ratios[Math.floor(ratios.length * 0.025)]!, ratios[Math.floor(ratios.length * 0.975)]!];
+}
+
 const show = (value: number | null, digits: number) =>
   value === null ? "?" : value.toFixed(digits);
 
@@ -124,7 +207,7 @@ const RELIABLE_RUNS = 5;
 /** A Markdown table of two results over the tasks both of them ran. */
 export function compareResults(before: BenchmarkResult, after: BenchmarkResult): string {
   const notes: string[] = [];
-  for (const field of ["provider", "model", "effort", "fake"] as const) {
+  for (const field of ["provider", "model", "effort", "fake", "suite"] as const) {
     if (before[field] !== after[field]) {
       notes.push(`Not comparable: ${field} is ${before[field]} and ${after[field]}.`);
     }
@@ -157,13 +240,49 @@ export function compareResults(before: BenchmarkResult, after: BenchmarkResult):
   if (skipped > 0)
     notes.push(`${skipped} task(s) ran in only one of the results and are left out.`);
 
+  const held = new Set(
+    after.runs.filter((run) => run.heldOut && ids.includes(run.task)).map((run) => run.task),
+  );
+  const groups = [
+    { name: "**All, mean per run**", tasks: ids },
+    ...(held.size > 0 && held.size < ids.length
+      ? [
+          { name: "Tuned on", tasks: ids.filter((id) => !held.has(id)) },
+          { name: "Held out", tasks: [...held] },
+        ]
+      : []),
+  ];
+  const runsOf = (result: BenchmarkResult, tasks: readonly string[]) =>
+    tasks.flatMap((id) => of(result, id));
+  const gains = groups.map(({ name, tasks }) => {
+    const [a, b] = [worth(runsOf(before, tasks)), worth(runsOf(after, tasks))];
+    const range = worthRange(
+      tasks.map((id) => of(before, id)),
+      tasks.map((id) => of(after, id)),
+    );
+    const gain = a && b !== null ? `×${(b / a).toFixed(2)}` : "?";
+    const spread = range ? `×${range[0].toFixed(2)} to ×${range[1].toFixed(2)}` : "?";
+    return `| ${name.replace(", mean per run", "")} | ${show(a, 3)} → ${show(b, 3)} | ${gain} | ${spread} |`;
+  });
+  const tokens = (result: BenchmarkResult, kind: keyof BenchmarkTokens) =>
+    mean(shared(result).map((run) => run.tokens?.[kind] ?? null));
+  const kinds = ["input", "cacheRead", "cacheWrite", "output"] as const;
+
   return [
     `**${before.label}** → **${after.label}** (${after.provider}, ${after.model})`,
     "",
     "| Task | Passed | Cost (USD) | Model calls | Tool calls | Seconds |",
     "| --- | --- | --- | --- | --- | --- |",
     ...ids.map((id) => row(id, of(before, id), of(after, id))),
-    row("**All, mean per run**", shared(before), shared(after)),
+    ...groups.map(({ name, tasks }) => row(name, runsOf(before, tasks), runsOf(after, tasks))),
+    "",
+    "| V = passed / (USD × seconds) | Per run | Gain | 95% of redraws |",
+    "| --- | --- | --- | --- |",
+    ...gains,
+    "",
+    "| Tokens, mean per run | Uncached | Cache read | Cache write | Output |",
+    "| --- | --- | --- | --- | --- |",
+    `| | ${kinds.map((kind) => change(tokens(before, kind), tokens(after, kind), 0)).join(" | ")} |`,
     ...(notes.length > 0 ? ["", ...notes.map((note) => `- ${note}`)] : []),
   ].join("\n");
 }

@@ -70,6 +70,23 @@ impl ThreadOutputs {
         }
     }
 
+    fn shortened(&mut self, command: &str, handle: String) {
+        if self.recent.len() == WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Shortened { handle, looked_up: false });
+        self.last_command = Some(command.to_string());
+    }
+
+    /// Keeps the whole output for the transcript. `call` is empty when the tool did not know it.
+    fn hold(&mut self, call: &str, shown: &str, full: &str) {
+        if self.held.len() == 32 {
+            self.held.pop_front();
+        }
+        let [call, shown, full] = [call, shown, full].map(str::to_string);
+        self.held.push_back(Held { call, shown, full });
+    }
+
     fn reminder(&mut self, command: &str) -> Option<&'static str> {
         if !reads_a_file(command) {
             return None;
@@ -84,6 +101,38 @@ impl ThreadOutputs {
 pub(crate) struct ShellOutputs(Mutex<HashMap<String, ThreadOutputs>>);
 
 impl ShellOutputs {
+    /// What the model reads of a command `saint_shell` ran. The transcript gets all of it back
+    /// from [`Self::restore`], as after the hook.
+    pub(crate) fn for_model(
+        &self,
+        state: &crate::AppState,
+        thread_id: &str,
+        command: &str,
+        full: &str,
+    ) -> String {
+        let (off, reminder) = self.with(thread_id, |thread| {
+            thread.ran(command);
+            (thread.off, thread.reminder(command))
+        });
+        // Claude Code would refuse a longer result, whatever it is.
+        let too_long = full.chars().count() >= CLAUDE_LIMIT;
+        let mut shown = full.to_string();
+        if too_long || (!off && !shows_content(command)) {
+            let short = shorten(full).or_else(|| too_long.then(|| ends(full)));
+            if let Some((handle, text)) = short.and_then(|text| keep_full(state, thread_id, command, full, text)) {
+                shown = text;
+                self.with(thread_id, |thread| thread.shortened(command, handle));
+            }
+        }
+        if let Some(reminder) = reminder {
+            shown = format!("{shown}\n{reminder}");
+        }
+        if shown != full {
+            self.with(thread_id, |thread| thread.hold("", &shown, full));
+        }
+        shown
+    }
+
     fn with<T>(&self, thread_id: &str, f: impl FnOnce(&mut ThreadOutputs) -> T) -> T {
         let mut threads = self.0.lock().unwrap_or_else(|e| e.into_inner());
         f(threads.entry(thread_id.to_string()).or_default())
@@ -95,7 +144,7 @@ impl ShellOutputs {
     }
 
     /// Gives the transcript the whole output again: Claude reports what the hook made of it.
-    pub(super) fn restore(&self, thread_id: &str, line: &mut Value) {
+    pub(crate) fn restore(&self, thread_id: &str, line: &mut Value) {
         if line["type"] == "user" {
             self.with(thread_id, |thread| restore_results(&mut thread.held, line));
         } else if line["type"] == "assistant" && changes_files(line) {
@@ -104,27 +153,50 @@ impl ShellOutputs {
     }
 }
 
+/// Whether a tool result has this text.
+fn holds(content: &Value, shown: &str) -> bool {
+    match content {
+        Value::Array(parts) => parts.iter().any(|part| holds(&part["text"], shown)),
+        text => text.as_str().is_some_and(|text| text.contains(shown) || text.contains(&in_json(shown))),
+    }
+}
+
+/// The text as it stands inside the JSON of a batch.
+fn in_json(text: &str) -> String {
+    let quoted = Value::from(text).to_string();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
 fn restore_results(held: &mut VecDeque<Held>, line: &mut Value) {
     let mut restored = None;
     let blocks = line.pointer_mut("/message/content").and_then(Value::as_array_mut);
     for block in blocks.into_iter().flatten() {
-        let Some(at) = held.iter().position(|h| block["tool_use_id"] == h.call.as_str()) else {
-            continue;
-        };
-        let Some(output) = held.remove(at) else { continue };
-        let whole = |text: &str| match text.contains(&output.shown) {
-            true => text.replacen(&output.shown, &output.full, 1),
-            false => output.full.clone(),
-        };
-        match &mut block["content"] {
-            Value::Array(parts) => {
-                if let Some(part) = parts.iter_mut().find(|part| part["type"] == "text") {
-                    part["text"] = json!(whole(part["text"].as_str().unwrap_or_default()));
+        // A batch can hold several.
+        while let Some(at) = held.iter().position(|h| match h.call.as_str() {
+            "" => holds(&block["content"], &h.shown),
+            call => block["tool_use_id"] == call,
+        }) {
+            let Some(output) = held.remove(at) else { break };
+            let whole = |text: &str| {
+                let quoted = in_json(&output.shown);
+                if text.contains(&output.shown) {
+                    text.replacen(&output.shown, &output.full, 1)
+                } else if text.contains(&quoted) {
+                    text.replacen(&quoted, &in_json(&output.full), 1)
+                } else {
+                    output.full.clone()
                 }
+            };
+            match &mut block["content"] {
+                Value::Array(parts) => {
+                    if let Some(part) = parts.iter_mut().find(|part| part["type"] == "text") {
+                        part["text"] = json!(whole(part["text"].as_str().unwrap_or_default()));
+                    }
+                }
+                content => *content = json!(whole(content.as_str().unwrap_or_default())),
             }
-            content => *content = json!(whole(content.as_str().unwrap_or_default())),
+            restored = Some(output.full);
         }
-        restored = Some(output.full);
     }
     if let (Some(full), true) = (restored, line["tool_use_result"]["stdout"].is_string()) {
         line["tool_use_result"]["stdout"] = json!(full);
@@ -167,6 +239,11 @@ impl Reach {
     }
 }
 
+/// Whether an agent of a full-access chat can call the tools that change files.
+pub(super) fn has_saint_tools(agent: Option<&str>) -> bool {
+    Reach::of(agent).ledger || agent == Some("build")
+}
+
 pub(super) fn respond(req: &LiveTurnRequest, request: &Value) -> Value {
     // Outside full access each Saint tool may ask the user first.
     if req.runtime_mode != "full-access" {
@@ -191,21 +268,16 @@ pub(super) fn respond(req: &LiveTurnRequest, request: &Value) -> Value {
     let full = response["stdout"].as_str().unwrap_or_default();
     let ours = reach.ledger && !off && response["persistedOutputPath"].is_null();
     if let (Some(call), true) = (call, ours && !shows_content(command)) {
-        if let Some((handle, shown)) = shorten(full).and_then(|text| keep_full(req, command, full, text)) {
+        // A longer output Claude moves to a file itself.
+        let short = (full.chars().count() < CLAUDE_LIMIT).then(|| shorten(full)).flatten();
+        let short = short.and_then(|text| keep_full(&req.state, &req.thread_id, command, full, text));
+        if let Some((handle, shown)) = short {
             let mut updated = response.clone();
             updated["stdout"] = json!(shown);
             output["updatedToolOutput"] = updated;
             outputs.with(&req.thread_id, |thread| {
-                if thread.recent.len() == WINDOW {
-                    thread.recent.pop_front();
-                }
-                thread.recent.push_back(Shortened { handle, looked_up: false });
-                thread.last_command = Some(command.to_string());
-                if thread.held.len() == 32 {
-                    thread.held.pop_front();
-                }
-                let (call, full) = (call.to_string(), full.to_string());
-                thread.held.push_back(Held { call, shown, full });
+                thread.shortened(command, handle);
+                thread.hold(call, &shown, full);
             });
         }
     }
@@ -218,14 +290,15 @@ pub(super) fn respond(req: &LiveTurnRequest, request: &Value) -> Value {
 /// Stores the whole output and says in the short one how to get it. Nothing is left out that
 /// cannot be read again.
 fn keep_full(
-    req: &LiveTurnRequest,
+    state: &crate::AppState,
+    thread_id: &str,
     command: &str,
     full: &str,
     (text, shown, total): (String, usize, usize),
 ) -> Option<(String, String)> {
     let source: String = format!("shell:{command}").chars().take(200).collect();
-    let by = format!("thread:{}", req.thread_id);
-    let db = req.state.db.as_ref()?.lock().ok()?;
+    let by = format!("thread:{thread_id}");
+    let db = state.db.as_ref()?.lock().ok()?;
     let handle = db
         .put_ledger_handle("log", full, "text/plain", &source, "untrusted", &by)
         .ok()?;
@@ -239,7 +312,7 @@ fn keep_full(
 /// many there are. `None` when that would not save a quarter of it.
 fn shorten(full: &str) -> Option<(String, usize, usize)> {
     let size = full.chars().count();
-    if size <= LONG || size >= CLAUDE_LIMIT {
+    if size <= LONG {
         return None;
     }
     let lines: Vec<&str> = full.split('\n').collect();
@@ -282,6 +355,17 @@ fn shorten(full: &str) -> Option<(String, usize, usize)> {
     let text = out.join("\n");
     let shown = keep.iter().filter(|kept| **kept).count();
     (text.chars().count() * 4 <= size * 3).then_some((text, shown, lines.len()))
+}
+
+/// The start and the end of an output whose lines are too long to choose among.
+fn ends(full: &str) -> (String, usize, usize) {
+    let chars: Vec<char> = full.chars().collect();
+    let text = |part: &[char]| part.iter().collect::<String>();
+    let left_out = chars.len() - HEAD - TAIL;
+    let (start, end) = (text(&chars[..HEAD]), text(&chars[chars.len() - TAIL..]));
+    let lines = full.split('\n').count();
+    let shown = start.split('\n').count() + end.split('\n').count();
+    (format!("{start}\n[… {left_out} characters left out …]\n{end}"), shown.min(lines), lines)
 }
 
 fn pattern(cell: &'static OnceLock<Regex>, source: &str) -> &'static Regex {

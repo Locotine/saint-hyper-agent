@@ -73,6 +73,15 @@ function persist(state: PersistedRailShellState): void {
 interface RailShellState extends PersistedRailShellState {
   /** Route of the last reconcile; the active item re-syncs only when it changes. */
   reconciledRouteKey: string | null;
+  /**
+   * Set by a rail item that opens its panel (Home, Spaces, Settings) while it also changes the
+   * route: on a phone the panel is in the drawer, which otherwise closes on navigation.
+   */
+  keepDrawerOnNavigate: boolean;
+  setKeepDrawerOnNavigate: (keep: boolean) => void;
+  /** The "New automation" dialog: the panel shows it, or the page on a phone. */
+  automationCreateOpen: boolean;
+  setAutomationCreateOpen: (open: boolean) => void;
   selectPanelItem: (id: RailPanelItemId) => void;
   selectRouteItem: (id: RailRouteItemId) => void;
   openSpacesProject: (projectId: ProjectId) => void;
@@ -88,6 +97,10 @@ interface RailShellState extends PersistedRailShellState {
 export const useRailShellStore = create<RailShellState>((set, get) => ({
   ...readPersisted(),
   reconciledRouteKey: null,
+  keepDrawerOnNavigate: false,
+  setKeepDrawerOnNavigate: (keep) => set({ keepDrawerOnNavigate: keep }),
+  automationCreateOpen: false,
+  setAutomationCreateOpen: (open) => set({ automationCreateOpen: open }),
   selectPanelItem: (id) => {
     set({ activeItem: id, panelView: id });
     persist(get());

@@ -210,10 +210,11 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   };
 
   return (
-    <div className="flex h-full min-h-0 w-full">
+    // Phones have no room for two columns, so the tree sits above the file there.
+    <div className="flex h-full min-h-0 w-full max-md:flex-col">
       <div
         ref={treeColumnRef}
-        className="relative h-full min-h-0 shrink-0"
+        className="relative h-full min-h-0 shrink-0 max-md:h-2/5 max-md:w-full!"
         style={{ width: treeWidth }}
       >
         <WorkspaceExplorerSidebar

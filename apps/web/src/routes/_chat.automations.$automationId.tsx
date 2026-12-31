@@ -453,12 +453,13 @@ function AutomationDetailView() {
     <RouteInsetSurface>
       <div
         className={cn(
-          "flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden",
+          // Phones have no room for two columns: they stack and scroll as one page.
+          "flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden max-md:flex-col max-md:overflow-y-auto",
           CHAT_BACKGROUND_CLASS_NAME,
         )}
       >
         {/* Left column: breadcrumb header + the prompt. */}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden max-md:flex-none">
           <RouteSurfaceHeader windowControlsGutter={false}>
             <div className="flex min-w-0 flex-1 items-center gap-1.5 text-ui-lg [-webkit-app-region:no-drag]">
               <button
@@ -479,7 +480,7 @@ function AutomationDetailView() {
             <RemoteHostReadOnlyNote hostId={hostId} subject="automation" />
           ) : null}
 
-          <main className="min-h-0 flex-1 overflow-y-auto px-6 pt-12 pb-8 sm:px-8">
+          <main className="min-h-0 flex-1 overflow-y-auto px-6 pt-12 pb-8 max-md:pt-6 sm:px-8">
             <div className="max-w-3xl space-y-4">
               <AutomationNameField
                 value={definition.name}
@@ -525,7 +526,7 @@ function AutomationDetailView() {
             hairline (horizontal), and the body below carries the vertical seam — so the vertical
             line starts at the header's bottom edge instead of running up through it. Both use the
             same --app-surface-divider token and meet cleanly at the corner. */}
-        <div className="flex min-h-0 w-80 shrink-0 flex-col overflow-hidden">
+        <div className="flex min-h-0 w-80 shrink-0 flex-col overflow-hidden max-md:w-full">
           <header
             className={cn(
               CHAT_SURFACE_HEADER_PADDING_X_CLASS,
@@ -598,7 +599,7 @@ function AutomationDetailView() {
             </div>
           </header>
 
-          <div className="min-h-0 flex-1 overflow-y-auto border-l border-[var(--app-surface-divider)]">
+          <div className="min-h-0 flex-1 overflow-y-auto border-l border-[var(--app-surface-divider)] max-md:border-l-0">
             <div className="flex flex-col gap-6 px-4 py-8">
               <AutomationApprovalBanner
                 warnings={approvalGaps.warnings}

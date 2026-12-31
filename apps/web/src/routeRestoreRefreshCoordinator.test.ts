@@ -125,6 +125,25 @@ describe("route restore refresh coordinator", () => {
     expect(appliedShellSnapshots).toHaveLength(EMPTY_ROUTE_PROJECTION_POLL_ATTEMPTS + 1);
   });
 
+  it("never loads the full snapshot while the server lists threads the fence keeps out", async () => {
+    const getShellSnapshot = vi.fn().mockResolvedValue(shellSnapshot(["thread-1"]));
+    const getSnapshot = vi.fn().mockResolvedValue(readModel(["thread-1"]));
+    const repairState = vi.fn();
+
+    const recovery = runEmptyRouteRestoreRefresh({
+      getShellSnapshot,
+      getSnapshot,
+      repairState,
+      applyShellSnapshot: () => {},
+      hasThreads: () => false,
+    });
+    await vi.runAllTimersAsync();
+    await expect(recovery).resolves.toBe(false);
+
+    expect(getSnapshot).not.toHaveBeenCalled();
+    expect(repairState).not.toHaveBeenCalled();
+  });
+
   it("polls before repairing when projections stay empty during catch-up", async () => {
     let hasThreads = false;
     const shellCalls = { count: 0 };

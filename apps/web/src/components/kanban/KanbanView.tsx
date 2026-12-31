@@ -173,7 +173,8 @@ export default function KanbanView({ projectId }: { projectId: string | null }) 
     <RouteInsetSurface>
       <RouteSurface>
         <RouteSurfaceHeader>
-          <div className="flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
+          {/* Wider than a phone: the row scrolls there, so every control stays reachable. */}
+          <div className="flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag] max-md:overflow-x-auto max-md:[scrollbar-width:none] max-md:*:shrink-0">
             {projectBoard ? (
               <Button
                 size="icon-xs"

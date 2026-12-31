@@ -1480,7 +1480,8 @@ pub async fn handle_with_scope(
                 let per_file = if st.entries.is_empty() {
                     HashMap::new()
                 } else {
-                    saint_git::git_per_file_numstat(cwd_path)
+                    let new_files = st.entries.iter().filter(|e| e.status == "untracked");
+                    saint_git::git_per_file_numstat(cwd_path, new_files.map(|e| e.path.as_str()))
                 };
                 let mut total_ins: u32 = 0;
                 let mut total_del: u32 = 0;

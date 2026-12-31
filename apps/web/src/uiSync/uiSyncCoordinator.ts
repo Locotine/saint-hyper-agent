@@ -47,6 +47,7 @@ import {
   isEarlierUiSyncClientId,
   useUiSyncPresenceStore,
 } from "./uiSyncPresenceStore";
+import { changedSidebarSettings } from "./uiSyncSidebarSettings";
 import { queuedTurnsKeyChanged, reconcileQueuedTurns } from "./uiSyncQueuedTurns";
 
 const APP_SETTINGS_STORAGE_KEY = "saint:app-settings:v1";
@@ -132,6 +133,7 @@ function patchWorkspaceAppSettingsLocal(patch: SidebarPatchInput): void {
     "railItemOrder",
     "hiddenRailItems",
     "railShortcuts",
+    "learnAutomationIds",
   ] as const;
   for (const key of keys) {
     const incoming = patch[key];
@@ -161,6 +163,7 @@ function readWorkspaceAppSettingsSidebar(): Pick<
   | "railItemOrder"
   | "hiddenRailItems"
   | "railShortcuts"
+  | "learnAutomationIds"
 > {
   const stored = readJsonRecord(APP_SETTINGS_STORAGE_KEY);
   const projectSort = stored.sidebarProjectSortOrder;
@@ -184,6 +187,9 @@ function readWorkspaceAppSettingsSidebar(): Pick<
       : [],
     railShortcuts: Array.isArray(stored.railShortcuts)
       ? stored.railShortcuts.filter((v): v is string => typeof v === "string")
+      : [],
+    learnAutomationIds: Array.isArray(stored.learnAutomationIds)
+      ? stored.learnAutomationIds.filter((v): v is string => typeof v === "string")
       : [],
   };
 }
@@ -890,6 +896,11 @@ export function startUiSyncCoordinator(): {
         }
         hasInitialSnapshot = true;
         useUiSyncPresenceStore.getState().setSynced(true);
+        // A state from before lessons were synced: the device that has some shares them.
+        const lessons = prevAppSidebar.learnAutomationIds ?? [];
+        if (event.state.sidebar.learnAutomationIds === undefined && lessons.length > 0) {
+          sendOps([{ kind: "sidebar.patch", patch: { learnAutomationIds: lessons } }]);
+        }
         applyServerQueuedTurns(event.state.drafts.queuedTurnsByThreadId, event.presences);
       }
       pushPresence();
@@ -1086,9 +1097,10 @@ export function startUiSyncCoordinator(): {
     const key = (event as CustomEvent<{ key?: string }>).detail?.key;
     if (key === APP_SETTINGS_STORAGE_KEY) {
       const next = readWorkspaceAppSettingsSidebar();
-      if (JSON.stringify(next) !== JSON.stringify(prevAppSidebar)) {
+      const patch = changedSidebarSettings(prevAppSidebar, next);
+      if (patch) {
         prevAppSidebar = next;
-        sendOps([{ kind: "sidebar.patch", patch: next }]);
+        sendOps([{ kind: "sidebar.patch", patch }]);
       }
     } else if (key === REMOTE_COLLAPSED_STORAGE_KEY) {
       const next = readStringArrayStorage(REMOTE_COLLAPSED_STORAGE_KEY);

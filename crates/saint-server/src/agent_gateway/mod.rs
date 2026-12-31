@@ -30,6 +30,7 @@ pub(crate) mod computer_guidance;
 mod computer_tools;
 pub(crate) use computer_tools::{is_computer_tool, obvious_tab, ComputerMemory};
 mod check_log;
+pub(crate) mod claude_rules;
 pub(crate) mod code_mode;
 mod diagnostic_tools;
 mod editor_tools;
@@ -48,6 +49,7 @@ mod model_capabilities;
 mod project_agent_tools;
 mod sap_tools;
 mod schema_sanitize;
+pub(crate) mod shell_tool;
 mod syntax_check;
 mod target;
 mod thread_read_tools;
@@ -363,6 +365,7 @@ pub(crate) fn permitted_tools(
         .iter()
         .filter(|tool| capabilities.contains(&tool.required_capability.as_str()))
         .filter(|tool| browser || tool.group != ToolGroup::Browser)
+        .filter(|tool| tool.name() != shell_tool::NAME || shell_tool::offered(state, caller))
         .collect()
 }
 
@@ -381,6 +384,23 @@ pub(crate) fn definitions(state: &AppState, caller: Option<&GatewayCaller>) -> V
         })
         .map(|tool| tool.definition.clone())
         .collect();
+    // Only a Claude turn can be ended from a tool, and not past the user's own `Stop` hooks.
+    let claude = browser_tools::provider_of(state, caller).as_deref() == Some("claudeAgent");
+    if !claude || claude_rules::of(state, &caller.thread_id).stop {
+        for tool in listed.iter_mut().filter(|tool| tool["name"] == "saint_batch") {
+            if let Some(input) = tool["inputSchema"]["properties"].as_object_mut() {
+                input.remove("reply");
+            }
+        }
+    }
+    if !permitted.iter().any(|tool| tool.name() == shell_tool::NAME) {
+        for tool in listed.iter_mut().filter(|tool| tool["name"] == "saint_batch") {
+            let allowed = "/inputSchema/properties/calls/items/properties/tool/enum";
+            if let Some(names) = tool.pointer_mut(allowed).and_then(Value::as_array_mut) {
+                names.retain(|name| name != shell_tool::NAME);
+            }
+        }
+    }
     if listed.len() < permitted.len() {
         listed.push(tool_disclosure::index_definition(
             permitted
@@ -571,6 +591,9 @@ pub(crate) async fn call(
     let outcome = CALLER_SCOPE
         .scope(scope, dispatch(state, caller, tool.group, name, &args))
         .await;
+    if name == shell_tool::NAME {
+        return Some(shell_tool::plain(outcome));
+    }
     Some(match outcome {
         Ok(value) => tool_result_json(&value),
         Err(failure) => tool_result_failure(&failure),

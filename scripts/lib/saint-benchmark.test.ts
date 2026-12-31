@@ -11,7 +11,11 @@ import {
   type BenchmarkTask,
   checkTask,
   compareResults,
+  prepareWorkspace,
+  stepsOf,
+  suiteHash,
   summarize,
+  worth,
   writeTaskFiles,
 } from "./saint-benchmark.ts";
 
@@ -43,18 +47,35 @@ describe("the task suite", () => {
     "$id fails untouched and passes when solved",
     async (task) => {
       const root = path.join(scratch, task.id);
-      writeTaskFiles(root, task.files);
-      expect(await checkTask(task, root, "")).not.toBeNull();
-      writeTaskFiles(root, task.solution.files ?? {});
-      expect(await checkTask(task, root, task.solution.reply ?? "")).toBeNull();
+      prepareWorkspace(task, root);
+      for (const step of stepsOf(task)) {
+        expect(await checkTask(step, root, "")).not.toBeNull();
+        writeTaskFiles(root, step.solution.files ?? {});
+        expect(await checkTask(step, root, step.solution.reply ?? "")).toBeNull();
+      }
     },
+    120_000,
   );
+
+  it("notices a changed task", () => {
+    const tasks = suite.tasks as unknown as BenchmarkTask[];
+    // The tasks are locked: a changed one makes every earlier result useless.
+    expect(suiteHash(tasks)).toBe("833065582204eb2f");
+    expect(suiteHash(tasks.slice(1))).not.toBe(suiteHash(tasks));
+  });
 });
 
 describe("summarize", () => {
   it("keeps an unknown cost unknown", () => {
     const summary = summarize([run("a"), run("a", { passed: false, costUsd: null })]);
     expect(summary).toMatchObject({ runs: 2, passed: 1, costUsd: null, modelCalls: 4 });
+  });
+});
+
+describe("worth", () => {
+  it("counts passed work per dollar and second, and fails with the cost", () => {
+    expect(worth([run("a"), run("a", { passed: false })])).toBeCloseTo(0.5 / (0.02 * 10));
+    expect(worth([run("a", { costUsd: null })])).toBeNull();
   });
 });
 
@@ -68,6 +89,18 @@ describe("compareResults", () => {
     expect(table).not.toContain("| gone |");
     expect(table).toContain("1 task(s) ran in only one");
     expect(table).toContain("small differences are chance");
+  });
+
+  it("multiplies the gains of cost and time, and shows held-out tasks apart", () => {
+    const table = compareResults(
+      result("old", [run("a"), run("h", { heldOut: true })]),
+      result("new", [
+        run("a", { costUsd: 0.01, seconds: 5 }),
+        run("h", { heldOut: true, costUsd: 0.01 }),
+      ]),
+    );
+    expect(table).toContain("| Tuned on | 5.000 → 20.000 | ×4.00 | ×4.00 to ×4.00 |");
+    expect(table).toContain("| Held out | 5.000 → 10.000 | ×2.00 | ×2.00 to ×2.00 |");
   });
 
   it("says when two results used different models", () => {

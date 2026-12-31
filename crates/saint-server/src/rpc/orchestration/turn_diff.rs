@@ -84,7 +84,7 @@ async fn between(
     let ignore_whitespace = payload["ignoreWhitespace"].as_bool().unwrap_or(true);
     let start = git::turn_start_ref(thread_id, target["turnId"].as_str().unwrap_or_default());
     let target = name(target);
-    let diff = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // One turn compares with the files it started from, not with the end of the one before:
         // the user may have edited some in between.
         let from = if single && git::exists(&cwd, &start) {
@@ -98,6 +98,5 @@ async fn between(
         git::diff(&cwd, &from, &target, ignore_whitespace)
     })
     .await
-    .map_err(|error| error.to_string())?;
-    diff.ok_or_else(|| "Checkpoint ref is unavailable for diff operation.".to_string())
+    .map_err(|error| error.to_string())?
 }

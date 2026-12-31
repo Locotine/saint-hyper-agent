@@ -77,6 +77,8 @@ export const UiSyncSidebarState = Schema.Struct({
   railItemOrder: Schema.Array(Schema.String),
   hiddenRailItems: Schema.Array(Schema.String),
   railShortcuts: Schema.Array(Schema.String),
+  /** Absent in states written before it was synced. */
+  learnAutomationIds: Schema.optional(Schema.Array(Schema.String)),
 });
 export type UiSyncSidebarState = typeof UiSyncSidebarState.Type;
 
@@ -257,6 +259,7 @@ export const UiSyncOp = Schema.Union([
       railItemOrder: Schema.optional(Schema.Array(Schema.String)),
       hiddenRailItems: Schema.optional(Schema.Array(Schema.String)),
       railShortcuts: Schema.optional(Schema.Array(Schema.String)),
+      learnAutomationIds: Schema.optional(Schema.Array(Schema.String)),
     }),
   }),
   Schema.Struct({

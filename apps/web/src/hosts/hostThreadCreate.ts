@@ -114,24 +114,48 @@ export function defaultHostEnvMode(
   );
 }
 
-export async function createHostThread(
+interface CreateHostThreadOptions {
+  readonly entryPoint?: "chat" | "terminal" | undefined;
+  readonly modelSelection?: ModelSelection | undefined;
+  readonly envMode?: ThreadEnvironmentMode | undefined;
+  readonly branch?: string | null | undefined;
+  readonly worktreePath?: string | null | undefined;
+}
+
+const creatingHostThreads = new Map<string, Promise<ThreadId>>();
+
+/**
+ * Creates the thread on the host. That can take seconds on a busy host, so the same request made
+ * again meanwhile (another click) joins the first instead of leaving empty threads behind.
+ */
+export function createHostThread(
   hostId: HostId,
   projectId: ProjectId,
-  options?: {
-    readonly entryPoint?: "chat" | "terminal" | undefined;
-    readonly modelSelection?: ModelSelection | undefined;
-    readonly envMode?: ThreadEnvironmentMode | undefined;
-    readonly branch?: string | null | undefined;
-    readonly worktreePath?: string | null | undefined;
-  },
+  options?: CreateHostThreadOptions,
+): Promise<ThreadId> {
+  const request = JSON.stringify([hostId, projectId, options ?? {}]);
+  const running = creatingHostThreads.get(request);
+  if (running) return running;
+  const creating = createHostThreadNow(hostId, projectId, options).finally(() =>
+    creatingHostThreads.delete(request),
+  );
+  creatingHostThreads.set(request, creating);
+  return creating;
+}
+
+async function createHostThreadNow(
+  hostId: HostId,
+  projectId: ProjectId,
+  options?: CreateHostThreadOptions,
 ): Promise<ThreadId> {
   const host = hostHandle(hostId);
   const api = host.requireApi();
   const state = host.store.getState();
   const project = state.projects.find((candidate) => candidate.id === projectId);
   if (!project) throw new Error("This project is no longer on the host.");
-  const latestThread = (state.threadIds ?? [])
-    .map((id) => getThreadFromState(state, id))
+  const threads = (state.threadIds ?? []).map((id) => getThreadFromState(state, id));
+  const { defaultProvider } = readStoredAppSettings();
+  const latestThread = threads
     .filter((thread) => thread?.projectId === projectId)
     .toSorted((a, b) => (b?.updatedAt ?? "").localeCompare(a?.updatedAt ?? ""))[0];
   const modelSelection =
@@ -140,8 +164,12 @@ export async function createHostThread(
       hostId,
       api,
       [latestThread?.modelSelection, project.defaultModelSelection],
-      latestThread?.latestTurn?.state === "completed"
-        ? latestThread.modelSelection.provider
+      threads.some(
+        (thread) =>
+          thread?.latestTurn?.state === "completed" &&
+          thread.modelSelection.provider === defaultProvider,
+      )
+        ? defaultProvider
         : undefined,
     ));
 

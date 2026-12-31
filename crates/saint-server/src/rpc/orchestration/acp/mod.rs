@@ -100,6 +100,8 @@ pub(crate) struct AcpTurn<'a> {
     /// What Saint says before the user's prompt.
     pub preamble: &'a str,
     pub prompt: &'a str,
+    /// What Saint says besides a command.
+    pub aside: Option<&'a str>,
     pub images: &'a [(PathBuf, String)],
     /// Files of any kind came with the prompt.
     pub has_attachments: bool,
@@ -770,6 +772,9 @@ impl<'a> Client<'a> {
         let prompt = format!("{}{prompt}", turn.preamble);
         if !prompt.is_empty() {
             blocks.push(json!({ "type": "text", "text": prompt }));
+        }
+        if let Some(aside) = turn.aside {
+            blocks.push(json!({ "type": "text", "text": aside }));
         }
         Ok(json!({ "sessionId": self.session, "prompt": blocks }))
     }

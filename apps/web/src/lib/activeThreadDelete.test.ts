@@ -13,6 +13,7 @@ const harness = vi.hoisted(() => ({
   reconcile: vi.fn(),
   removeDeletedThreadFromClientState: vi.fn(),
   orphanedWorktreePath: null as string | null,
+  threadIsGone: false,
   threads: [] as Array<{
     id: ThreadId;
     projectId: ProjectId;
@@ -48,7 +49,7 @@ vi.mock("../store", () => ({
 }));
 
 vi.mock("../threadDerivation", () => ({
-  getThreadFromState: () => THREAD,
+  getThreadFromState: () => (harness.threadIsGone ? undefined : THREAD),
   getThreadsFromState: () => harness.threads,
 }));
 
@@ -74,6 +75,7 @@ import { deleteActiveThreadFromClient } from "./activeThreadDelete";
 beforeEach(() => {
   harness.events.length = 0;
   harness.orphanedWorktreePath = null;
+  harness.threadIsGone = false;
   harness.threads = [THREAD];
   harness.orphanResolver.mockReset().mockImplementation(() => harness.orphanedWorktreePath);
   harness.confirm.mockReset().mockResolvedValue(false);
@@ -134,6 +136,30 @@ describe("deleteActiveThreadFromClient", () => {
 
     expect(harness.reconcile).not.toHaveBeenCalled();
     expect(onDeleted).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the thread is gone", true],
+    ["the thread is still there", false],
+  ])("goes by the thread list when the answer is lost: %s", async (_name, gone) => {
+    const lost = Object.assign(new Error("timed out"), {
+      _tag: "WsTransportRequestInterruptedError",
+      code: "WS_REQUEST_TIMEOUT",
+    });
+    harness.dispatchCommand.mockImplementation(async () => {
+      harness.threadIsGone = gone;
+      throw lost;
+    });
+    const onDeleted = vi.fn();
+    const deleting = deleteActiveThreadFromClient({
+      threadId: THREAD_ID,
+      onDeleted,
+      removeWorktree: vi.fn(),
+    });
+
+    if (gone) await deleting;
+    else await expect(deleting).rejects.toBe(lost);
+    expect(onDeleted).toHaveBeenCalledTimes(gone ? 1 : 0);
   });
 
   it("reports worktree cleanup failure without rolling back the accepted delete", async () => {

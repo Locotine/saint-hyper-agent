@@ -394,6 +394,48 @@ async fn interrupting_stops_the_session() {
 }
 
 #[tokio::test]
+async fn a_command_and_a_message_after_a_stop_name_the_cut_off_call() {
+    let (f, fake) = opencode("full-access").await;
+    fake.answer("GET /command", 200, json!([{ "name": "review" }]));
+    fake.answer("GET /session/ses_1", 200, json!({ "id": "ses_1" }));
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.status("busy");
+    fake.message(json!({ "id": "msg_0", "role": "assistant" }));
+    let state = json!({ "status": "running", "input": { "command": "deploy it" } });
+    fake.part(
+        "ses_1",
+        json!({ "id": "prt_t", "messageID": "msg_0", "type": "tool", "callID": "c1", "tool": "bash", "state": state }),
+    );
+    f.wait("the call", |f| !f.payloads("tool.updated").is_empty())
+        .await;
+    respond(&f, json!({ "type": "thread.turn.interrupt" })).await;
+    ended(&f, 1).await;
+
+    f.send("/review the diff", json!({})).await;
+    let command = "POST /session/ses_1/command";
+    f.wait("the command", |_| fake.got(command).len() == 1)
+        .await;
+    let sent = fake.got(command).remove(0);
+    assert_eq!(sent["arguments"], "the diff");
+    let file = sent["parts"][0]["url"].as_str().unwrap();
+    let file = file.strip_prefix("data:text/plain;base64,").unwrap();
+    let file = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, file).unwrap();
+    let file = String::from_utf8(file).unwrap();
+    assert!(file.contains("- bash: deploy it\n"), "{file}");
+    fake.reply("msg_1", "fine");
+    ended(&f, 2).await;
+
+    f.send("go on", json!({})).await;
+    prompted(&f, &fake, 2).await;
+    let sent = fake.got("POST /session/ses_1/prompt_async").remove(1);
+    let text = sent["parts"][0]["text"].as_str().unwrap();
+    assert!(text.contains("- bash: deploy it\n") && text.ends_with("go on"), "{text}");
+    fake.reply("msg_2", "ok");
+    ended(&f, 3).await;
+}
+
+#[tokio::test]
 async fn errors_and_lost_sessions_fail_the_turn() {
     let (f, fake) = opencode("full-access").await;
     f.send("go", json!({})).await;

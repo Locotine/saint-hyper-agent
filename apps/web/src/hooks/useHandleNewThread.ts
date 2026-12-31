@@ -15,6 +15,7 @@ import {
   useAppSettings,
 } from "../appSettings";
 import { toastManager } from "../components/ui/toast";
+import { requestComposerFocus } from "../composerFocusRequestStore";
 import { createHostThread, defaultHostEnvMode } from "../hosts/hostThreadCreate";
 import { useHostId } from "../hosts/hostScope";
 import { prefetchModelsForNewThread } from "../lib/providerModelPrefetch";
@@ -413,6 +414,9 @@ export function useHandleNewThread() {
                 creationOptions,
               ),
             );
+          } else {
+            // The unsent chat is already open: the cursor in it shows that the click took.
+            requestComposerFocus(bootstrapPlan.threadId);
           }
           return bootstrapPlan.threadId;
         }
@@ -462,6 +466,8 @@ export function useHandleNewThread() {
             bootstrapPlan.threadId,
             resolveCreationState(bootstrapPlan.threadId, resolvedActiveDraftThread, options),
           );
+        } else {
+          requestComposerFocus(bootstrapPlan.threadId);
         }
         return bootstrapPlan.threadId;
       })();

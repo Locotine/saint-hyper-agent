@@ -17,9 +17,14 @@ import {
   type BenchmarkResult,
   type BenchmarkRun,
   type BenchmarkTask,
+  type BenchmarkTokens,
   checkTask,
   compareResults,
+  prepareWorkspace,
+  stepsOf,
+  suiteHash,
   summarize,
+  worth,
   writeTaskFiles,
 } from "./lib/saint-benchmark.ts";
 
@@ -37,6 +42,8 @@ const { values: options, positionals } = parseArgs({
     effort: { type: "string" },
     repeat: { type: "string", default: "1" },
     tasks: { type: "string" },
+    group: { type: "string", default: "all" },
+    parallel: { type: "string", default: "1" },
     "max-cost-usd": { type: "string" },
     "timeout-minutes": { type: "string", default: "10" },
     out: { type: "string" },
@@ -49,7 +56,7 @@ function usage(message: string): never {
   process.exit(2);
 }
 
-function positive(name: "repeat" | "max-cost-usd" | "timeout-minutes"): number {
+function positive(name: "repeat" | "parallel" | "max-cost-usd" | "timeout-minutes"): number {
   const value = Number(options[name]);
   if (!Number.isFinite(value) || value <= 0) usage(`--${name} needs a number above 0.`);
   return value;
@@ -209,28 +216,44 @@ function installFakeClaude(scratch: string): string {
 }
 
 /**
- * Counts the requests Claude made in `workspace` from its own session files. Saint does not
- * store that number, and older versions have to be measured the same way.
+ * The requests Claude made in `workspace` and their tokens, from its own session files. Saint
+ * does not store them, and older versions have to be measured the same way.
  */
-function countModelCalls(workspace: string, claudeHome: string): number | null {
+function modelUse(
+  workspace: string,
+  claudeHome: string,
+): { calls: number; tokens: BenchmarkTokens } | null {
   if (options.provider !== "claudeAgent") return null;
   const folder = fs.realpathSync.native(workspace).replaceAll(/[^A-Za-z0-9]/g, "-");
   const sessions = path.join(claudeHome, "projects", folder);
   if (!fs.existsSync(sessions)) return null;
-  const requests = new Set<string>();
+  const requests = new Map<string, Json>();
   for (const name of fs.readdirSync(sessions, { recursive: true, encoding: "utf8" })) {
     if (!name.endsWith(".jsonl")) continue;
     for (const line of fs.readFileSync(path.join(sessions, name), "utf8").split("\n")) {
       if (!line.includes('"assistant"')) continue;
       try {
         const entry = JSON.parse(line) as Json;
-        if (entry.type === "assistant" && entry.message?.id) requests.add(entry.message.id);
+        if (entry.type === "assistant" && entry.message?.id) {
+          requests.set(entry.message.id, entry.message.usage ?? {});
+        }
       } catch {
         // The last line may be cut off while Claude still writes it.
       }
     }
   }
-  return requests.size > 0 ? requests.size : null;
+  if (requests.size === 0) return null;
+  const total = (field: string) =>
+    [...requests.values()].reduce((sum, usage) => sum + (usage[field] ?? 0), 0);
+  return {
+    calls: requests.size,
+    tokens: {
+      input: total("input_tokens"),
+      cacheRead: total("cache_read_input_tokens"),
+      cacheWrite: total("cache_creation_input_tokens"),
+      output: total("output_tokens"),
+    },
+  };
 }
 
 async function runTask(
@@ -239,14 +262,14 @@ async function runTask(
   workspace: string,
   claudeHome: string,
 ): Promise<BenchmarkRun> {
-  writeTaskFiles(workspace, task.files);
+  prepareWorkspace(task, workspace);
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: workspace, stdio: "ignore", windowsHide: true });
   git("init", "-b", "main");
   git("add", ".");
   git("-c", "user.name=Benchmark", "-c", "user.email=benchmark@localhost", "commit", "-m", "start");
 
-  const [projectId, threadId, messageId] = [randomUUID(), randomUUID(), randomUUID()];
+  const [projectId, threadId] = [randomUUID(), randomUUID()];
   const dispatch = (command: Json) =>
     server.call("orchestration.dispatchCommand", {
       commandId: randomUUID(),
@@ -271,51 +294,88 @@ async function runTask(
     worktreePath: null,
   });
 
-  const started = performance.now();
-  await dispatch({
-    type: "thread.turn.start",
-    threadId,
-    message: { messageId, role: "user", text: task.prompt, attachments: [] },
-    modelSelection,
-    runtimeMode: "full-access",
-    interactionMode: "default",
-  });
-  const deadline = started + positive("timeout-minutes") * 60_000;
-  let thread: Json = {};
-  let completed: Json | undefined;
-  while (!completed && performance.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    const snapshot = await server.call("orchestration.getThreadDetailSnapshot", { threadId });
-    thread = snapshot?.thread ?? snapshot ?? {};
-    completed = (thread.activities as Json[] | undefined)?.find(
-      (activity) => activity.kind === "turn.completed",
-    );
-  }
-  const seconds = (performance.now() - started) / 1000;
-  if (!completed) await dispatch({ type: "thread.turn.interrupt", threadId }).catch(() => {});
+  let seconds = 0;
+  let toolCalls = 0;
+  let costUsd: number | null = 0;
+  let failure: string | null = null;
+  const answered = new Set<string>();
+  for (const [index, step] of stepsOf(task).entries()) {
+    if (step.pauseSeconds && !options.fake) {
+      await new Promise((resolve) => setTimeout(resolve, step.pauseSeconds! * 1000));
+    }
+    const started = performance.now();
+    await dispatch({
+      type: "thread.turn.start",
+      threadId,
+      message: { messageId: randomUUID(), role: "user", text: step.prompt, attachments: [] },
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    });
+    const deadline = started + positive("timeout-minutes") * 60_000;
+    let thread: Json = {};
+    let completed: Json | undefined;
+    while (!completed && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const snapshot = await server.call("orchestration.getThreadDetailSnapshot", { threadId });
+      thread = snapshot?.thread ?? snapshot ?? {};
+      completed = ((thread.activities ?? []) as Json[]).filter(
+        (activity) => activity.kind === "turn.completed",
+      )[index];
+      for (const { kind, payload } of (thread.activities ?? []) as Json[]) {
+        if (kind !== "user-input.requested" || answered.has(payload.requestId)) continue;
+        answered.add(payload.requestId);
+        // Nobody sits here: the first choice, which is the one the model recommends.
+        const answers = Object.fromEntries(
+          (payload.questions as Json[]).map(({ id, options: choices }) => [
+            id,
+            choices?.[0]?.label ?? "Do what you think is best.",
+          ]),
+        );
+        await dispatch({
+          type: "thread.user-input.respond",
+          threadId,
+          requestId: payload.requestId,
+          answers,
+        });
+      }
+    }
+    seconds += (performance.now() - started) / 1000;
+    if (!completed) await dispatch({ type: "thread.turn.interrupt", threadId }).catch(() => {});
 
-  const activities = (thread.activities ?? []) as Json[];
-  const calls = activities.filter((activity) => activity.kind === "tool.completed");
-  const messages = (thread.messages ?? []) as Json[];
-  const reply = messages
-    .filter((message) => message.role === "assistant")
-    .map((message) => message.text)
-    .join("\n");
-  const state = completed?.payload?.state;
-  const failure = !completed
-    ? "The turn did not end in time"
-    : state !== undefined && state !== "completed"
-      ? `The turn ended as ${state}: ${completed.payload.errorMessage ?? "no reason given"}`
-      : await checkTask(task, workspace, reply);
-  const cost = completed?.payload?.totalCostUsd;
+    const activities = (thread.activities ?? []) as Json[];
+    toolCalls = activities.filter((activity) => activity.kind === "tool.completed").length;
+    const messages = (thread.messages ?? []) as Json[];
+    const asked = messages.findLastIndex((message) => message.role === "user");
+    const reply = messages
+      .slice(asked + 1)
+      .filter((message) => message.role === "assistant")
+      .map((message) => message.text)
+      .join("\n");
+    const cost = completed?.payload?.totalCostUsd;
+    costUsd = costUsd === null || typeof cost !== "number" ? null : costUsd + cost;
+    const state = completed?.payload?.state;
+    failure = !completed
+      ? "The turn did not end in time"
+      : state !== undefined && state !== "completed"
+        ? `The turn ended as ${state}: ${completed.payload.errorMessage ?? "no reason given"}`
+        : await checkTask(step, workspace, reply);
+    if (failure !== null) {
+      if (index > 0) failure = `Message ${index + 1}: ${failure}`;
+      break;
+    }
+  }
+  const use = modelUse(workspace, claudeHome);
   return {
     task: task.id,
     passed: failure === null,
     ...(failure === null ? {} : { failure }),
-    costUsd: typeof cost === "number" ? cost : null,
-    modelCalls: countModelCalls(workspace, claudeHome),
-    toolCalls: calls.length,
+    costUsd,
+    modelCalls: use?.calls ?? null,
+    toolCalls,
     seconds,
+    tokens: use?.tokens ?? null,
+    ...(task.group === "held-out" ? { heldOut: true } : {}),
   };
 }
 
@@ -332,7 +392,12 @@ async function measure(): Promise<void> {
   const wanted = options.tasks?.split(",");
   const unknown = wanted?.filter((id) => !all.some((task) => task.id === id)) ?? [];
   if (unknown.length > 0) usage(`Unknown tasks: ${unknown.join(", ")}`);
-  const tasks = all.filter((task) => !wanted || wanted.includes(task.id));
+  if (!["all", "tuned", "held-out"].includes(options.group)) usage("--group is tuned or held-out.");
+  const tasks = all.filter(
+    (task) =>
+      (!wanted || wanted.includes(task.id)) &&
+      (options.group === "all" || (options.group === "held-out") === (task.group === "held-out")),
+  );
 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "saint-benchmark-"));
   const claudeHome = options.fake
@@ -352,14 +417,18 @@ async function measure(): Promise<void> {
     let spent = 0;
     let stoppedEarly = false;
     // Round by round, so a stop at the limit leaves every task with about as many runs.
-    rounds: for (let round = 1; round <= repeat; round += 1) {
-      for (const task of tasks) {
+    const queue = Array.from({ length: repeat }, (_, at) => at + 1).flatMap((round) =>
+      tasks.map((task) => ({ round, task })),
+    );
+    const work = async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const { round, task } = next;
         if (spent >= limit) {
           stoppedEarly = true;
-          break rounds;
+          return;
         }
         const workspace = path.join(scratch, `${task.id}-${round}`);
-        const run = await runTask(server, task, workspace, claudeHome);
+        const run = await runTask(server!, task, workspace, claudeHome);
         runs.push(run);
         spent += run.costUsd ?? 0;
         const cost = run.costUsd === null ? "cost unknown" : `$${run.costUsd.toFixed(4)}`;
@@ -370,7 +439,8 @@ async function measure(): Promise<void> {
             (run.failure ? `\n     ${run.failure}` : ""),
         );
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.ceil(positive("parallel")) }, work));
     const result: BenchmarkResult = {
       label: options.label ?? `v${server.version}`,
       serverVersion: server.version,
@@ -378,11 +448,14 @@ async function measure(): Promise<void> {
       model: options.model,
       effort: options.effort ?? null,
       fake: options.fake,
+      suite: suiteHash(all),
       stoppedEarly,
       runs,
     };
     const total = summarize(runs);
-    console.log(`\n${total.passed}/${total.runs} passed, $${spent.toFixed(4)} spent.`);
+    console.log(
+      `\n${total.passed}/${total.runs} passed, $${spent.toFixed(4)} spent, V ${worth(runs)?.toFixed(3) ?? "?"}.`,
+    );
     if (stoppedEarly) console.log("Stopped at the cost limit.");
     if (options.out) {
       fs.mkdirSync(path.dirname(path.resolve(options.out)), { recursive: true });
