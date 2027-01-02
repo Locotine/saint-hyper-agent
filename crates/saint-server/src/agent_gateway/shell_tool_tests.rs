@@ -40,12 +40,20 @@ fn alive(pid: &str) -> bool {
     String::from_utf8_lossy(&listed.unwrap().stdout).contains(pid)
 }
 
+/// macOS has no `/proc`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn alive(pid: &str) -> bool {
+    let listed = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let status = String::from_utf8_lossy(&listed.unwrap().stdout).trim().to_string();
+    !status.is_empty() && !status.starts_with('Z')
+}
+
 fn stop(pid: &str) {
     let (program, args) = if cfg!(windows) { ("taskkill", vec!["/F", "/T", "/PID", pid]) } else { ("kill", vec![pid]) };
     let _ = std::process::Command::new(program).args(args).output();
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn alive(pid: &str) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     !status.is_empty() && !status.contains(") Z ")
