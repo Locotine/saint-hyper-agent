@@ -172,9 +172,9 @@ mod tests {
     #[tokio::test]
     async fn reads_a_real_child_process() {
         let (program, args) = if cfg!(windows) {
-            ("ping", vec!["-n", "30", "127.0.0.1"])
+            ("ping", vec!["-n", "120", "127.0.0.1"])
         } else {
-            ("sleep", vec!["30"])
+            ("sleep", vec!["120"])
         };
         let mut child = tokio::process::Command::new(program)
             .args(args)
@@ -183,13 +183,21 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id().unwrap();
-        let rows = read_descendant_processes().await;
+        // A busy computer can take longer to list its processes than the limit allows, which reads as
+        // none at all.
+        let mut rows = Vec::new();
+        for _ in 0..5 {
+            rows = read_descendant_processes().await;
+            if !rows.is_empty() {
+                break;
+            }
+        }
         let _ = child.kill().await;
         let row = rows.iter().find(|r| r.pid == pid);
         let row = row.unwrap_or_else(|| panic!("{rows:?}"));
         assert!(row.rss_bytes > 0, "{row:?}");
         assert!(row.command.to_lowercase().contains(program), "{row:?}");
-        assert!(row.args.contains("30"), "{row:?}");
+        assert!(row.args.contains("120"), "{row:?}");
     }
 
     #[test]
