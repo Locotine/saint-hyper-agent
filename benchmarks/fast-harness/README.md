@@ -21,6 +21,7 @@ The comparison is a Markdown table. It says so when the two files are not compar
 | `--max-cost-usd`                    | Required with a real model. No new task starts once this much was spent; the running one may go over it     |
 | `--repeat`                          | Runs per task (1). Use 5 or more to compare                                                                 |
 | `--tasks`                           | Only these task ids, separated by commas                                                                    |
+| `--suite`                           | `suite` (default) or `large`, whose workspace is too large for the brief Saint sends                        |
 | `--group`                           | `tuned`, `held-out`, or `all` (default). Never tune a change on the held-out tasks                          |
 | `--parallel`                        | Tasks at the same time (1). Compare only results measured with the same number and an equally busy computer |
 | `--timeout-minutes`                 | Limit per task (10)                                                                                         |
@@ -36,8 +37,8 @@ The comparison is a Markdown table. It says so when the two files are not compar
 - The tasks are small. They show a change in overhead well and say little about long sessions.
 - Some tasks are chats of several messages. The pauses between messages are not counted as time.
 - `V` is passed tasks ÷ (total cost × total seconds). Read it next to cost, time and pass rate, which the table shows separately; a version that passes fewer tasks is not better, whatever its `V`.
-- Every workspace here is small enough for the brief that Saint sends with the first message. In a large repository that part of a gain does not exist.
+- Every workspace of `suite` is small enough for the brief that Saint sends with the first message. In a large repository that part of a gain does not exist: measure `--suite large` too.
 
-Tasks are in `tasks/suite.json`. Each one needs a `solution` that passes its own `check`; `scripts/lib/saint-benchmark.test.ts` tests that, and that the untouched files fail.
+Tasks are in `tasks/suite.json` and `tasks/large.json`. Each one needs a `solution` that passes its own `check`; `scripts/lib/saint-benchmark.test.ts` tests that, and that the untouched files fail.
 
 `results/phase2.json` and `phase3.json` are measurements of the former TypeScript tools and cannot be compared with this benchmark.

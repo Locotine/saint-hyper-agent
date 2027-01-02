@@ -29,7 +29,7 @@ import {
 } from "./lib/saint-benchmark.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
-const suitePath = path.join(repoRoot, "benchmarks/fast-harness/tasks/suite.json");
+const suites = path.join(repoRoot, "benchmarks/fast-harness/tasks");
 
 const { values: options, positionals } = parseArgs({
   allowPositionals: true,
@@ -41,6 +41,7 @@ const { values: options, positionals } = parseArgs({
     model: { type: "string" },
     effort: { type: "string" },
     repeat: { type: "string", default: "1" },
+    suite: { type: "string", default: "suite" },
     tasks: { type: "string" },
     group: { type: "string", default: "all" },
     parallel: { type: "string", default: "1" },
@@ -264,7 +265,12 @@ async function runTask(
 ): Promise<BenchmarkRun> {
   prepareWorkspace(task, workspace);
   const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd: workspace, stdio: "ignore", windowsHide: true });
+    execFileSync("git", args, {
+      cwd: workspace,
+      // A failure then says what git said.
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
   git("init", "-b", "main");
   git("add", ".");
   git("-c", "user.name=Benchmark", "-c", "user.email=benchmark@localhost", "commit", "-m", "start");
@@ -388,6 +394,8 @@ async function measure(): Promise<void> {
   }
   const limit = options.fake ? Infinity : positive("max-cost-usd");
   const repeat = Math.ceil(positive("repeat"));
+  const suitePath = path.join(suites, `${path.basename(options.suite)}.json`);
+  if (!fs.existsSync(suitePath)) usage(`There is no suite "${options.suite}".`);
   const all = (JSON.parse(fs.readFileSync(suitePath, "utf8")) as { tasks: BenchmarkTask[] }).tasks;
   const wanted = options.tasks?.split(",");
   const unknown = wanted?.filter((id) => !all.some((task) => task.id === id)) ?? [];

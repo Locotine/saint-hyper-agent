@@ -460,7 +460,7 @@ fn lexical_resolve(target: &Path) -> PathBuf {
     out
 }
 
-fn real_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn real_path(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok().map(strip_verbatim)
 }
 

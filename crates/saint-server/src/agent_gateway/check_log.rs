@@ -850,8 +850,8 @@ pub(super) fn ran_no_tests(log: &str) -> bool {
     static RE: OnceLock<[Regex; 3]> = OnceLock::new();
     let [none, cargo, some] = RE.get_or_init(|| {
         [
-            // node:test, bun and Vitest.
-            r"(?m)^\S?\s*tests 0\s*$|^\s*0 pass\s*$|No test files found",
+            // node:test, bun and Vitest, the last also when its filter left every test out.
+            r"(?m)^\S?\s*(tests|pass) 0\s*$|^\s*0 pass\s*$|No test files found|^\s*Tests\s+\d+ (skipped|todo)",
             r"(?m)^test result: ok\. 0 passed",
             r"(?m)^test result: ok\. [1-9]\d* passed",
         ]
@@ -903,6 +903,9 @@ mod tests {
             (" 0 pass\n 0 fail\n", true),
             (" 10 pass\n 0 fail\n", false),
             ("No test files found, exiting with code 0\n", true),
+            (" Test Files  1 skipped (1)\n      Tests  5 skipped (5)\n", true),
+            ("      Tests  2 passed | 3 skipped (5)\n", false),
+            ("ℹ tests 2\nℹ pass 0\nℹ skipped 2\n", true),
             (cargo, true),
             (&format!("{cargo}test result: ok. 3 passed; 0 failed\n"), false),
             ("Finished\n", false),

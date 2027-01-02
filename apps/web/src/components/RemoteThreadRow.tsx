@@ -56,6 +56,7 @@ import {
 } from "./SidebarNestedThreads";
 import { SidebarRowHoverActions } from "./SidebarRowHoverActions";
 import { SidebarThreadRowContent } from "./SidebarThreadRowContent";
+import { useThreadRowDoubleTap } from "./sidebarThreadRowGestures";
 import { ThreadArchiveActionButton } from "./ThreadArchiveActionButton";
 import { ThreadDeleteActionButton } from "./ThreadDeleteActionButton";
 import { ThreadPinToggleButton } from "./ThreadPinToggleButton";
@@ -144,6 +145,7 @@ function RemoteThreadRowBody(props: {
   const threadAutomations = useHostAutomationsByThread(hostId)?.get(threadId);
   const { settings } = useAppSettings();
   const menu = useRemoteThreadMenu({ hostId, host });
+  const onRenamePointerUp = useThreadRowDoubleTap(menu.rename);
   const nested = useNestedThreadsOpen(scopedId);
   const pinnedInStore = usePinnedThreadsStore((store) => store.pinnedThreadIds.includes(scopedId));
   const dismissedKeys = useDismissedThreadStatusKeys();
@@ -268,6 +270,7 @@ function RemoteThreadRowBody(props: {
                   event.stopPropagation();
                   menu.rename(threadId);
                 }}
+                onPointerUp={(event) => onRenamePointerUp(event, threadId)}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();

@@ -57,7 +57,7 @@ fn failure(message: impl Into<String>) -> GitError {
 }
 
 /// Runs git and keeps at most `limit` bytes of what it prints.
-fn capture(
+pub(crate) fn capture(
     cwd: &Path,
     args: &[&str],
     index: Option<&Path>,

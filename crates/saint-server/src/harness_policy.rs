@@ -21,6 +21,9 @@ const WORKSPACE_FILE_RULE: &str = "Workspace files: from the first call, use Sai
 const OWN_SHELL_RULE: &str = "Run git, and other commands Saint has no tool for, in your own shell.";
 const SAINT_SHELL_RULE: &str = "Run git and every other command with saint_shell, in a saint_batch with whatever does not wait for its result; Bash only with run_in_background:true, for what outlives the turn or five minutes.";
 
+/// On Windows Claude also has PowerShell, and writes its commands for the shell it thinks it has.
+const GIT_BASH_RULE: &str = " saint_shell is Git Bash: write POSIX commands; PowerShell only for its cmdlets.";
+
 /// Files outside the workspace, and what the rule says where the user made rules for Claude's tools.
 const OUTSIDE_RULE: &str = "Outside files: absolute path. Use built-in tools only for images,";
 const OWN_FILES_RULE: &str = "Use built-in tools only for files outside the workspace, images,";
@@ -192,7 +195,8 @@ pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String 
     let works = capabilities.gateway_control && capabilities.workspace_write;
     let mut policy = render_saint_harness_policy(capabilities);
     if capabilities.shell {
-        policy = policy.replace(OWN_SHELL_RULE, SAINT_SHELL_RULE);
+        let windows = if cfg!(windows) { GIT_BASH_RULE } else { "" };
+        policy = policy.replace(OWN_SHELL_RULE, &format!("{SAINT_SHELL_RULE}{windows}"));
     }
     if !capabilities.outside_files {
         policy = policy.replace(OUTSIDE_RULE, OWN_FILES_RULE);

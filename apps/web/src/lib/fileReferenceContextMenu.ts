@@ -44,7 +44,6 @@ export async function showFileReferenceContextMenu(input: {
    * selection. Their presence switches to the Explorer's VS Code-like order.
    */
   explorerActions?: {
-    readonly onOpenFolder?: () => void;
     readonly onNewFile: () => void;
     readonly onNewFolder: () => void;
     readonly onRename: () => void;
@@ -118,13 +117,8 @@ export async function showFileReferenceContextMenu(input: {
   const clicked = await api.contextMenu.show<FileReferenceMenuItemId>(
     explorer
       ? [
-          ...(explorer.onOpenFolder ? [{ id: "open-folder" as const, label: "Open Folder" }] : []),
           // VS Code's Explorer order: create | download | copy, reference | edit.
-          {
-            id: "new-file",
-            label: "New File…",
-            ...(explorer.onOpenFolder ? { separatorBefore: true } : {}),
-          },
+          { id: "new-file", label: "New File…" },
           { id: "new-folder", label: "New Folder…" },
           ...(explorer.download
             ? [{ id: "download" as const, label: explorer.download.label, separatorBefore: true }]
@@ -137,10 +131,6 @@ export async function showFileReferenceContextMenu(input: {
       : [...referenceItems, ...copyPathItems(false)],
     input.position,
   );
-  if (clicked === "open-folder") {
-    input.explorerActions?.onOpenFolder?.();
-    return;
-  }
   if (clicked === "reference-in-chat") {
     input.onReferenceInChat?.(reference);
     return;
@@ -178,7 +168,6 @@ export async function showFileReferenceContextMenu(input: {
 }
 
 type FileReferenceMenuItemId =
-  | "open-folder"
   | "reference-in-chat"
   | "ask-why-in-chat"
   | "reveal-in-folder"

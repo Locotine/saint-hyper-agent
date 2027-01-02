@@ -1,0 +1,198 @@
+{
+  "label": "fixed",
+  "serverVersion": "2.1.4",
+  "provider": "claudeAgent",
+  "model": "claude-sonnet-5-6",
+  "effort": "medium",
+  "fake": false,
+  "suite": "833065582204eb2f",
+  "stoppedEarly": false,
+  "runs": [
+    {
+      "task": "fix-failing-test",
+      "passed": true,
+      "costUsd": 0.066804,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 5.406528700000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 15309,
+        "output": 298
+      }
+    },
+    {
+      "task": "edit-commented-config",
+      "passed": true,
+      "costUsd": 0.1245469,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 8.4918303,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 119209,
+        "cacheWrite": 26766,
+        "output": 555
+      }
+    },
+    {
+      "task": "answer-from-code",
+      "passed": true,
+      "costUsd": 0.064156,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 3.296523900000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 14992,
+        "output": 160
+      }
+    },
+    {
+      "task": "rename-across-files",
+      "passed": true,
+      "costUsd": 0.1336399,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 9.3436702,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 115819,
+        "cacheWrite": 28369,
+        "output": 857
+      }
+    },
+    {
+      "task": "add-a-feature",
+      "passed": true,
+      "costUsd": 0.1686,
+      "modelCalls": 4,
+      "toolCalls": 4,
+      "seconds": 25.411553499999997,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 175660,
+        "cacheWrite": 29592,
+        "output": 3265
+      }
+    },
+    {
+      "task": "shop-tax-complaint",
+      "passed": true,
+      "costUsd": 0.139338,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 21.842320800000003,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 30780,
+        "output": 1363
+      }
+    },
+    {
+      "task": "shop-gift-wrap",
+      "passed": true,
+      "costUsd": 0.156462,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 29.003087899999997,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 31051,
+        "output": 2967
+      }
+    },
+    {
+      "task": "held-template-scope",
+      "passed": true,
+      "costUsd": 0.085142,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 13.136407799999997,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 16426,
+        "output": 1685
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-waitlist",
+      "passed": true,
+      "costUsd": 0.170548,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 37.98577639999999,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 31070,
+        "output": 4368
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-points-question",
+      "passed": true,
+      "costUsd": 0.132214,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 6.865514200000005,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 25840,
+        "cacheWrite": 30794,
+        "output": 645
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-back-after-a-break",
+      "passed": true,
+      "costUsd": 0.27121920000000005,
+      "modelCalls": 5,
+      "toolCalls": 2,
+      "seconds": 36.464051399999995,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 300472,
+        "cacheWrite": 48882,
+        "output": 4562
+      }
+    },
+    {
+      "task": "shop-long-session",
+      "passed": true,
+      "costUsd": 0.31704170000000004,
+      "modelCalls": 7,
+      "toolCalls": 5,
+      "seconds": 87.12050099999998,
+      "tokens": {
+        "input": 14,
+        "cacheRead": 444357,
+        "cacheWrite": 52717,
+        "output": 6171
+      }
+    },
+    {
+      "task": "held-shop-gateway-wait",
+      "passed": true,
+      "costUsd": 0.2374119,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 68.95702349999996,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 153679,
+        "cacheWrite": 45507,
+        "output": 4000
+      },
+      "heldOut": true
+    }
+  ]
+}

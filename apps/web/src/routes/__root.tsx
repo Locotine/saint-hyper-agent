@@ -220,6 +220,9 @@ import {
 import { canBatchBackgroundShell, flushBackgroundShellUpdates } from "./-backgroundShellBatch";
 import { createDesktopProjectRecoveryAttemptGate } from "./-desktopProjectRecoveryAttempt";
 import { isSidechatThread } from "@saint/shared/sidechatThread";
+import { watchForNewWebApp } from "../pwa/staleClientReload";
+import { hasUnsavedWorkspaceEditors } from "../lib/workspaceEditorSession";
+import { onWsServerCapabilitiesChange } from "../wsNativeApi";
 
 const SHELL_SNAPSHOT_BOOTSTRAP_FALLBACK_DELAY_MS = 1_500;
 const THREAD_DETAIL_CATCHUP_INTERVAL_MS = 1_500;
@@ -319,6 +322,21 @@ function RootRouteView() {
       }),
     [],
   );
+
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    const watch = watchForNewWebApp(() => hasUnsavedWorkspaceEditors(queryClient));
+    const unsubscribe = onWsServerCapabilitiesChange(
+      (capabilities) => {
+        if (capabilities) void watch.check();
+      },
+      { replayCurrent: true },
+    );
+    return () => {
+      unsubscribe();
+      watch.stop();
+    };
+  }, [queryClient]);
 
   // Single mount point for the Windows caption buttons. The cluster is pinned to the
   // window's top-right corner (frameless Windows/Linux shell) and renders nothing on macOS

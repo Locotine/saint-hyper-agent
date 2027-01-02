@@ -127,7 +127,6 @@ interface UiSyncPresenceStoreState {
   setSynced: (synced: boolean) => void;
   setPresences: (presences: readonly UiSyncClientPresence[]) => void;
   setFollowMode: (mode: UiSyncFollowMode) => void;
-  setRemoteQueuedTurns: (scopedThreadId: string, turns: readonly UiSyncQueuedTurnEntry[]) => void;
   setAllRemoteQueuedTurns: (
     byThreadId: Readonly<Record<string, readonly UiSyncQueuedTurnEntry[]>>,
   ) => void;
@@ -153,16 +152,6 @@ export const useUiSyncPresenceStore = create<UiSyncPresenceStoreState>((set) => 
     }
     set({ followMode });
   },
-  setRemoteQueuedTurns: (scopedThreadId, turns) =>
-    set((state) => {
-      const next = { ...state.remoteQueuedTurnsByThreadId };
-      if (turns.length === 0) {
-        delete next[scopedThreadId];
-      } else {
-        next[scopedThreadId] = turns;
-      }
-      return { remoteQueuedTurnsByThreadId: next };
-    }),
   setAllRemoteQueuedTurns: (byThreadId) => set({ remoteQueuedTurnsByThreadId: { ...byThreadId } }),
   setRemoteDraftEditor: (scopedThreadId, info) =>
     set((state) => {

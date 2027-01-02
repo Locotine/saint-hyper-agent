@@ -55,6 +55,8 @@ export const ProjectFileSystemEntry = Schema.Struct({
   parentPath: Schema.optional(TrimmedNonEmptyString),
   kind: ProjectEntryKind,
   hasChildren: Schema.optional(Schema.Boolean),
+  /** Git ignores it. Only told when the listing asked with `markIgnored`. */
+  ignored: Schema.optional(Schema.Boolean),
 });
 export type ProjectFileSystemEntry = typeof ProjectFileSystemEntry.Type;
 
@@ -67,6 +69,8 @@ export const ProjectListDirectoriesInput = Schema.Struct({
   includeFiles: Schema.optional(Schema.Boolean),
   /** Also list `.git`, which the Explorer hides unless its "Show hidden items" toggle is on. */
   includeHidden: Schema.optional(Schema.Boolean),
+  /** Also tell which entries Git ignores. */
+  markIgnored: Schema.optional(Schema.Boolean),
 });
 export type ProjectListDirectoriesInput = typeof ProjectListDirectoriesInput.Type;
 

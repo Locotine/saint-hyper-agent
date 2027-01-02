@@ -115,7 +115,6 @@ export function useExplorerEntryActions(input: {
   /** Called immediately after entries are deleted so open file viewers close them. */
   readonly onDeleteEntries?: ((paths: readonly string[]) => void) | undefined;
   /** Navigates the Explorer root into a child directory when provided. */
-  readonly onNavigateIntoDirectory?: (relativePath: string) => void;
 }): {
   readonly openEntryMenu: (
     entry: Pick<ProjectFileSystemEntry, "path" | "kind">,
@@ -403,9 +402,6 @@ export function useExplorerEntryActions(input: {
       ...(workspaceRoot
         ? {
             explorerActions: {
-              ...(entry.kind === "directory" && input.onNavigateIntoDirectory
-                ? { onOpenFolder: () => input.onNavigateIntoDirectory?.(entry.path) }
-                : {}),
               onNewFile: () => setNameRequest({ action: "create", kind: "file", directory }),
               onNewFolder: () => setNameRequest({ action: "create", kind: "directory", directory }),
               onRename: () => setNameRequest({ action: "rename", entry }),

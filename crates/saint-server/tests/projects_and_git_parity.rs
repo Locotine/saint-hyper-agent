@@ -406,3 +406,50 @@ async fn an_action_on_a_link_leaves_what_it_points_to() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(outside);
 }
+
+#[tokio::test]
+async fn listed_entries_tell_what_git_ignores() {
+    let root = temp_workspace("list-ignored");
+    init_repo(&root);
+    for folder in ["dist/deep", "src/out", "src/lib"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "dist/\n*.log\n").unwrap();
+    std::fs::write(root.join("src/.gitignore"), "/out\n").unwrap();
+    for file in ["a.log", "kept.log", "dist/x.js", ":(top)odd"] {
+        // Windows has no colon in names.
+        let _ = std::fs::write(root.join(file), "x");
+    }
+    git(&root, &["add", "-f", "kept.log"]);
+    let state = Arc::new(AppState::new(None));
+    let ignored = async |cwd: &Path, below: Option<&str>, mark: bool| {
+        let mut input = json!({ "cwd": cwd, "includeFiles": true, "includeHidden": true, "markIgnored": mark });
+        if let Some(below) = below {
+            input["relativePath"] = json!(below);
+        }
+        let listed = call(&state, "projects.listDirectories", input).await;
+        let entries = listed["entries"].as_array().unwrap().clone();
+        assert!(!entries.is_empty());
+        let inside = below.map_or_else(String::new, |below| format!("{below}/"));
+        for entry in &entries {
+            let name = entry["name"].as_str().unwrap();
+            assert_eq!(entry["path"], format!("{inside}{name}"));
+        }
+        let marked = entries.iter().filter(|entry| entry["ignored"] == true);
+        marked.map(|entry| entry["path"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    // A file that Git tracks is not ignored, whatever the pattern says.
+    assert_eq!(ignored(&root, None, true).await, ["dist", "a.log"]);
+    assert_eq!(ignored(&root, Some("src"), true).await, ["src/out"]);
+    assert_eq!(ignored(&root, Some("dist"), true).await, ["dist/deep", "dist/x.js"]);
+    // Only for a listing that asks, and nothing outside a repository.
+    assert!(ignored(&root, None, false).await.is_empty());
+    let plain = temp_workspace("list-plain");
+    std::fs::write(plain.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(plain.join("a.log"), "x").unwrap();
+    assert!(ignored(&plain, None, true).await.is_empty());
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(plain);
+}

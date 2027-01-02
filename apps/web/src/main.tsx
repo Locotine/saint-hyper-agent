@@ -18,14 +18,21 @@ import { isElectron } from "./env";
 import { isBackdropBlurUnsafe } from "./lib/desktopBackdropBlur";
 import { readDesktopWindowTranslucency } from "./lib/desktopWindowTranslucency";
 import { installGlassOverlayCutout } from "./lib/glassOverlayCutout";
+import { installLongPressContextMenu } from "./lib/longPressContextMenu";
 import { installPwaSafeAreaSync } from "./lib/pwaSafeArea";
 import { getNavigatorPlatform } from "./lib/utils";
+import { usePwaInstallStore } from "./pwa/pwaInstallStore";
 
 const disposePwaSafeAreaSync = installPwaSafeAreaSync();
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     disposePwaSafeAreaSync();
   });
+}
+
+if (usePwaInstallStore.getState().isIos) {
+  const disposeLongPress = installLongPressContextMenu();
+  if (import.meta.hot) import.meta.hot.dispose(disposeLongPress);
 }
 
 // Before the first render: settings hooks read the stored rail on mount.

@@ -80,16 +80,46 @@ fn body(response: &Value) -> Option<Value> {
     }
 }
 
-/// Files that no test or type check reads: their syntax was checked when they were written.
-const DATA_FILES: &[&str] = &["md", "txt", "json", "jsonc", "toml", "yaml", "yml"];
+/// Files that no test or type check reads.
+const TEXTS: &[&str] = &["md", "txt"];
+/// Files whose syntax was checked when they were written. That is enough unless there is a check,
+/// which may read them.
+const DATA_FILES: &[&str] = &["json", "jsonc", "toml", "yaml", "yml"];
+const SCRIPTS: &[&str] = &["js", "cjs", "mjs", "jsx", "ts", "cts", "mts", "tsx"];
+/// Parts of the names of those that decide how a project is built and checked.
+const PROJECT_FILES: &[&str] = &["package", "tsconfig", "jsconfig", "cargo", "deno", "pyproject", ".config.", "lock"];
+
+/// Whether a check says nothing about the files: it ran code of its own, or only looked at syntax.
+fn is_no_proof(check: &Value) -> bool {
+    let args = check["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    let script = matches!(check["command"].as_str(), Some("node" | "bun"));
+    args.iter().any(|arg| matches!(*arg, "--version" | "--help"))
+        || args.first().is_some_and(|arg| {
+            let arg = arg.split('=').next().unwrap_or_default();
+            matches!(arg, "-v" | "-V" | "-h")
+                || (script && matches!(arg, "-e" | "--eval" | "-p" | "--print" | "-pe" | "-c" | "--check"))
+        })
+}
+
+/// Whether a check can notice what changed in a file with this ending, which is empty if unknown.
+/// Scripts of a project may run anything.
+fn reads(check: &Value, ext: &str) -> bool {
+    match check["command"].as_str().unwrap_or_default() {
+        "cargo" | "rustc" => !SCRIPTS.contains(&ext),
+        "tsc" | "tsgo" | "oxlint" => ext.is_empty() || ext == "json" || SCRIPTS.contains(&ext),
+        "node" | "vitest" => ext != "rs",
+        _ => true,
+    }
+}
 
 /// Whether the batch proved what it changed and left nothing for the model to look at.
 fn settles(input: &Value, batch: &Value) -> bool {
     let results = batch["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     let asked = input["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut checks = asked.iter().filter(|call| call["tool"] == "saint_run_check").map(|call| &call["arguments"]);
-    // Edits that no check has seen yet, and checks that failed as they had to.
-    let (mut unproven, mut red) = (false, Vec::new());
+    // The endings of edited files that no check has seen yet, and checks that failed as they had to.
+    let (mut unproven, mut red) = (Vec::new(), Vec::new());
+    let mut checked = false;
     for call in results {
         let result = &call["result"];
         // New problems of a file, and types that could not be checked, are for the model to judge.
@@ -102,31 +132,41 @@ fn settles(input: &Value, batch: &Value) -> bool {
         }
         match call["tool"].as_str().unwrap_or_default() {
             "saint_run_check" => {
-                let Some(check) = checks.next() else { return false };
+                let Some(check) = checks.next().filter(|check| !is_no_proof(check)) else { return false };
+                checked = true;
                 if result["failedAsExpected"] == true {
                     red.push(check);
                 } else if result["noTestsRan"] == true {
                     return false;
                 } else {
-                    unproven = false;
+                    unproven.retain(|ext: &String| !reads(check, ext));
                     red.retain(|failed| !covers(check, failed));
                 }
             }
-            "saint_shell" if result["output"].as_str().unwrap_or_default().is_empty() => {}
+            // It may have changed any file.
+            "saint_shell" if result["output"].as_str().unwrap_or_default().is_empty() => {
+                unproven.push(String::new());
+            }
             // A preview changed nothing, and neither did a pattern that is nowhere.
             "saint_replace_in_files" if result["dryRun"] != true && result["totalMatches"] != 0 => {
-                unproven = true;
+                unproven.push(String::new());
             }
             "saint_write_file" | "saint_patch_lines" | "saint_patch_symbol" | "saint_patch_json" => {
-                let path = result["path"].as_str().unwrap_or_default();
-                let data = path.rsplit_once('.').is_some_and(|(_, ext)| DATA_FILES.contains(&ext));
-                unproven |= !data;
+                let path = result["path"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+                let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+                let data = DATA_FILES.contains(&ext)
+                    && result["syntax"]["checked"] != false
+                    && !PROJECT_FILES.iter().any(|part| name.contains(part));
+                if !TEXTS.contains(&ext) && (checked || !data) {
+                    unproven.push(ext.to_string());
+                }
             }
             // Anything else has something to say.
             _ => return false,
         }
     }
-    batch["ok"] == true && !results.is_empty() && !unproven && red.is_empty()
+    batch["ok"] == true && !results.is_empty() && unproven.is_empty() && red.is_empty()
 }
 
 /// Whether a check that passed includes the one that failed before: the same program in the same
@@ -184,9 +224,24 @@ mod tests {
         assert!(ends(&[red(), edit("a.js"), green()]));
         assert!(ends(&[edit("README.md"), edit("a.jsonc")]), "nothing could check these");
         assert!(ends(&[replace(2), green()]));
+        let shell = || ("saint_shell", json!({}), json!({ "ok": true, "output": "" }));
+        assert!(ends(&[shell(), edit("a.js"), green(), edit("README.md")]));
 
         assert!(!ends(&[edit("a.js")]), "no check");
         assert!(!ends(&[green(), edit("a.js")]), "edited after the check");
+        assert!(!ends(&[green(), edit("data.json")]), "the check may read it");
+        assert!(!ends(&[edit("package.json")]) && !ends(&[edit("app/tsconfig.build.json")]), "decides how it builds");
+        assert!(!ends(&[edit("a.js"), green(), shell()]), "the command may have changed a file");
+        let run = |command: &str, arg: &str| ("saint_run_check", json!({ "command": command, "args": [arg] }), json!({ "ok": true }));
+        assert!(ends(&[edit("a.rs"), run("cargo", "test")]) && ends(&[edit("a.ts"), run("tsc", "--noEmit")]));
+        assert!(ends(&[edit("a.rs"), edit("a.ts"), run("tsc", "--noEmit"), run("cargo", "test")]));
+        assert!(!ends(&[edit("a.rs"), run("tsc", "--noEmit")]) && !ends(&[edit("a.ts"), run("cargo", "test")]));
+        assert!(!ends(&[edit("a.ts"), run("tsc", "-v")]));
+        let yaml = json!({ "path": "ci.yml", "syntax": { "ok": true, "checked": false } });
+        assert!(!ends(&[("saint_write_file", json!({}), yaml)]), "nothing read its syntax");
+        for args in [["-e", "1"], ["--check", "a.js"], ["--version", ""]] {
+            assert!(!ends(&[edit("a.js"), test(&args, json!({ "ok": true }))]), "{args:?} proves nothing");
+        }
         assert!(!ends(&[green(), red()]), "still red");
         let other = ("saint_run_check", json!({ "command": "tsc" }), json!({ "ok": true }));
         assert!(!ends(&[red(), edit("a.js"), other]), "the test that failed did not run again");

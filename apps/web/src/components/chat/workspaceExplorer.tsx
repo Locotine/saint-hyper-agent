@@ -8,12 +8,6 @@
 import { useHostId } from "~/hosts/hostScope";
 import type { ProjectEntry, ProjectFileSystemEntry } from "@saint/contracts";
 import { isSupportedLocalPreviewFilePath } from "@saint/shared/localPreviewFiles";
-import {
-  isLocalAbsolutePath,
-  joinWorkspaceRelativePath,
-  localPathsEqual,
-  workspaceRelativePathOf,
-} from "@saint/shared/path";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -40,25 +34,12 @@ import {
   projectReadFileQueryOptions,
   projectSearchEntriesQueryOptions,
 } from "~/lib/projectReactQuery";
-import {
-  ArrowLeftIcon,
-  ArrowUpIcon,
-  DownloadIcon,
-  EyeIcon,
-  FolderIcon,
-  RefreshCwIcon,
-  RotateCcwIcon,
-} from "~/lib/icons";
+import { DownloadIcon, EyeIcon, RefreshCwIcon } from "~/lib/icons";
 import { getSyntaxHighlighterPromise, getSyntaxLanguageForPath } from "~/lib/syntaxHighlighting";
 import { cn } from "~/lib/utils";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useWorkspaceChangeSubscription } from "~/hooks/useWorkspaceChangeSubscription";
 import { Schema } from "effect";
-import {
-  folderNameOfWorkspaceRoot,
-  joinChildWorkspaceRoot,
-  parentWorkspaceRoot,
-} from "~/lib/workspaceDownload";
 import { useWorkspaceUploadProgress } from "~/lib/workspaceUpload";
 import { Skeleton } from "../ui/skeleton";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -101,83 +82,6 @@ const EXPLORER_SEARCH_RESULTS_LIMIT = 80;
 // How long a drag rests on a collapsed folder before it opens.
 const EXPLORER_DRAG_EXPAND_DELAY_MS = 500;
 const EMPTY_WORKSPACE_SEARCH_FILE_MATCHES: ReadonlyArray<ProjectEntry> = [];
-const EMPTY_EXPANDED_DIRECTORIES: ReadonlySet<string> = new Set<string>();
-const EMPTY_EXPANDED_DIRECTORIES_BY_ROOT: ReadonlyMap<string, ReadonlySet<string>> = new Map();
-
-function toFullPath(entryPath: string, root: string): string {
-  return isLocalAbsolutePath(entryPath) ? entryPath : joinWorkspaceRelativePath(root, entryPath);
-}
-
-/**
- * Converts an entry path relative to `activeRoot` into the path representation
- * expected by a consumer rooted at `baseRoot`: a `baseRoot`-relative path when
- * the file is inside `baseRoot`, or a normalized absolute path when the user
- * has navigated outside `baseRoot`.
- */
-export function resolveExplorerPathForBaseRoot(
-  entryPath: string,
-  activeRoot: string | null,
-  baseRoot: string | null,
-): string {
-  if (!entryPath || !activeRoot || !baseRoot || localPathsEqual(activeRoot, baseRoot)) {
-    return entryPath;
-  }
-  const fullPath = toFullPath(entryPath, activeRoot);
-  return workspaceRelativePathOf(fullPath, baseRoot) ?? fullPath;
-}
-
-/**
- * Resolves an entry path relative to `activeRoot` into a `baseRoot`-relative
- * path for consumers whose URL route param is fixed to `baseRoot` (such as
- * `SingleChatSurface`'s `?editorFilePath=`). Returns `null` when the entry
- * lies outside `baseRoot`.
- */
-export function resolveSelectablePathForBaseRoot(
-  entryPath: string,
-  activeRoot: string | null,
-  baseRoot: string | null,
-): string | null {
-  if (!entryPath) {
-    return null;
-  }
-  if (!activeRoot || !baseRoot) {
-    return isLocalAbsolutePath(entryPath) ? null : entryPath;
-  }
-  if (localPathsEqual(activeRoot, baseRoot) && !isLocalAbsolutePath(entryPath)) {
-    return entryPath;
-  }
-  return workspaceRelativePathOf(toFullPath(entryPath, activeRoot), baseRoot);
-}
-
-/**
- * Converts a consumer's `selectedFilePath` (relative to `baseRoot` or absolute)
- * into a path relative to `activeRoot` so the active tree/search highlights it.
- */
-export function resolveSelectedFilePathForActiveRoot(
-  selectedFilePath: string | null,
-  activeRoot: string | null,
-  baseRoot: string | null,
-): string | null {
-  if (!selectedFilePath || !activeRoot || !baseRoot || localPathsEqual(activeRoot, baseRoot)) {
-    return selectedFilePath;
-  }
-  return workspaceRelativePathOf(toFullPath(selectedFilePath, baseRoot), activeRoot);
-}
-
-export function wrapReferenceInChatForActiveRoot(
-  onReferenceInChat: ((reference: ChatFileReference) => void) | undefined,
-  activeRoot: string | null,
-  baseRoot: string | null,
-): ((reference: ChatFileReference) => void) | undefined {
-  if (!onReferenceInChat || !activeRoot || !baseRoot || localPathsEqual(activeRoot, baseRoot)) {
-    return onReferenceInChat;
-  }
-  return (reference) =>
-    onReferenceInChat({
-      ...reference,
-      path: resolveExplorerPathForBaseRoot(reference.path, activeRoot, baseRoot),
-    });
-}
 
 // Default sidebar shell: a full-height column in the editor's wide row layout
 // that collapses to a stacked block on narrow viewports. Surfaces with a fixed
@@ -199,14 +103,15 @@ function useExplorerShowHidden() {
   return useLocalStorage(SHOW_HIDDEN_STORAGE_KEY, false, Schema.Boolean);
 }
 
-function shouldShowExplorerEntry(entry: ProjectFileSystemEntry): boolean {
-  if (entry.kind !== "directory") {
+/** Listed only while hidden items are shown. The server itself leaves out `.git`. */
+function isHiddenExplorerEntry(entry: ProjectFileSystemEntry): boolean {
+  if (entry.name === ".git") {
     return true;
   }
-  if (entry.name.startsWith(".saint")) {
-    return false;
-  }
-  return !EXPLORER_HIDDEN_DIRECTORY_NAMES.has(entry.name);
+  return (
+    entry.kind === "directory" &&
+    (entry.name.startsWith(".saint") || EXPLORER_HIDDEN_DIRECTORY_NAMES.has(entry.name))
+  );
 }
 
 /**
@@ -256,7 +161,6 @@ const ExplorerRow = forwardRef<
     dropTarget?: boolean;
     selection: ExplorerTreeSelection;
     onSelectFile: (path: string) => void;
-    onNavigateIntoDirectory?: ((relativePath: string) => void) | undefined;
     onPrefetchEntry: (entry: ProjectFileSystemEntry) => void;
     onEntryContextMenu: (entry: ProjectFileSystemEntry, position: { x: number; y: number }) => void;
   } & ComponentPropsWithoutRef<"button">
@@ -269,7 +173,6 @@ const ExplorerRow = forwardRef<
     dropTarget = false,
     selection,
     onSelectFile,
-    onNavigateIntoDirectory,
     onPrefetchEntry,
     onEntryContextMenu,
     className,
@@ -279,6 +182,8 @@ const ExplorerRow = forwardRef<
   ref,
 ) {
   const isDirectory = entry.kind === "directory";
+  const hidden = isHiddenExplorerEntry(entry);
+  const setApart = hidden || entry.ignored === true;
   // Directory rows are the Collapsible trigger: chain Base UI's injected onClick
   // (which toggles open/close) and skip file selection. File rows open the preview.
   // Cmd/Ctrl/Shift-clicks only change the multi-selection.
@@ -289,12 +194,6 @@ const ExplorerRow = forwardRef<
       return;
     }
     onSelectFile(entry.path);
-  };
-  const handleDoubleClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
-    if (!isDirectory || !onNavigateIntoDirectory) return;
-    event.preventDefault();
-    event.stopPropagation();
-    onNavigateIntoDirectory(entry.path);
   };
   const handlePrefetch = () => {
     onPrefetchEntry(entry);
@@ -316,7 +215,13 @@ const ExplorerRow = forwardRef<
       type="button"
       className={fileRowClassName(
         selected,
-        cn("h-7 pr-2", dropTarget && EXPLORER_DROP_TARGET_CLASS_NAME, className),
+        cn(
+          "h-7 pr-2",
+          setApart && "italic",
+          setApart && !selected && "text-muted-foreground",
+          dropTarget && EXPLORER_DROP_TARGET_CLASS_NAME,
+          className,
+        ),
       )}
       style={fileRowIndentStyle(depth)}
       title={entry.path}
@@ -327,7 +232,6 @@ const ExplorerRow = forwardRef<
       onDragStart={handleDragStart}
       onDragEnd={endExplorerEntriesDrag}
       onClick={handleClick}
-      onDoubleClick={handleDoubleClick}
       onPointerEnter={handlePrefetch}
       onFocus={handlePrefetch}
       onContextMenu={handleContextMenu}
@@ -341,7 +245,8 @@ const ExplorerRow = forwardRef<
           className="size-3.5 shrink-0 opacity-75"
         />
       )}
-      <span className="min-w-0 truncate">{entry.name}</span>
+      <span className={cn("min-w-0 truncate", hidden && "underline")}>{entry.name}</span>
+      {setApart ? <span className="sr-only">{hidden ? "hidden" : "ignored by Git"}</span> : null}
     </button>
   );
 });
@@ -376,7 +281,6 @@ function WorkspaceDirectory(props: {
   dropDirectory: string | null;
   onSelectFile: (path: string) => void;
   onToggleDirectory: (path: string) => void;
-  onNavigateIntoDirectory?: ((relativePath: string) => void) | undefined;
   onPrefetchEntry: (entry: ProjectFileSystemEntry) => void;
   onEntryContextMenu: (entry: ProjectFileSystemEntry, position: { x: number; y: number }) => void;
 }) {
@@ -408,7 +312,7 @@ function WorkspaceDirectory(props: {
   return (
     <>
       {(query.data?.entries ?? [])
-        .filter((entry) => showHidden || shouldShowExplorerEntry(entry))
+        .filter((entry) => showHidden || !isHiddenExplorerEntry(entry))
         .map((entry) => {
           if (entry.kind !== "directory") {
             return (
@@ -446,7 +350,6 @@ function WorkspaceDirectory(props: {
                     dropTarget={entry.path === props.dropDirectory}
                     selection={props.selection}
                     onSelectFile={props.onSelectFile}
-                    onNavigateIntoDirectory={props.onNavigateIntoDirectory}
                     onPrefetchEntry={props.onPrefetchEntry}
                     onEntryContextMenu={props.onEntryContextMenu}
                   />
@@ -465,7 +368,6 @@ function WorkspaceDirectory(props: {
                   dropDirectory={props.dropDirectory}
                   onSelectFile={props.onSelectFile}
                   onToggleDirectory={props.onToggleDirectory}
-                  onNavigateIntoDirectory={props.onNavigateIntoDirectory}
                   onPrefetchEntry={props.onPrefetchEntry}
                   onEntryContextMenu={props.onEntryContextMenu}
                 />
@@ -498,8 +400,6 @@ function WorkspaceFilesTreeBody(props: {
   expandedDirectories: ReadonlySet<string>;
   onSelectFile: (path: string) => void;
   onToggleDirectory: (path: string) => void;
-  onNavigateUp?: (() => void) | undefined;
-  onNavigateIntoDirectory?: ((relativePath: string) => void) | undefined;
   onPrefetchEntry: (entry: ProjectFileSystemEntry) => void;
   onEntryContextMenu: (entry: ProjectFileSystemEntry, position: { x: number; y: number }) => void;
   onRootContextMenu: (position: { x: number; y: number }) => void;
@@ -521,7 +421,6 @@ function WorkspaceFilesTreeBody(props: {
     );
     return () => window.clearTimeout(timer);
   }, [dropDirectory]);
-  const parentRoot = props.workspaceRoot ? parentWorkspaceRoot(props.workspaceRoot) : null;
   return (
     <div
       className={cn(
@@ -539,118 +438,24 @@ function WorkspaceFilesTreeBody(props: {
       }}
     >
       {props.workspaceRoot ? (
-        <>
-          {parentRoot && props.onNavigateUp ? (
-            <button
-              {...EXPLORER_ROW_PROPS}
-              type="button"
-              className={fileRowClassName(
-                false,
-                "h-7 pr-2 text-muted-foreground hover:text-foreground",
-              )}
-              style={fileRowIndentStyle(0)}
-              title={`Parent folder (${parentRoot})`}
-              onClick={props.onNavigateUp}
-            >
-              <ArrowUpIcon className="size-3.5 shrink-0 opacity-75" />
-              <span className="min-w-0 truncate font-medium">..</span>
-            </button>
-          ) : null}
-          <WorkspaceDirectory
-            cwd={props.workspaceRoot}
-            relativePath={null}
-            depth={0}
-            selectedFilePath={props.selectedFilePath}
-            selection={props.selection}
-            expandedDirectories={props.expandedDirectories}
-            dropDirectory={fileDrop.dropDirectory}
-            onSelectFile={props.onSelectFile}
-            onToggleDirectory={props.onToggleDirectory}
-            onNavigateIntoDirectory={props.onNavigateIntoDirectory}
-            onPrefetchEntry={props.onPrefetchEntry}
-            onEntryContextMenu={props.onEntryContextMenu}
-          />
-        </>
+        <WorkspaceDirectory
+          cwd={props.workspaceRoot}
+          relativePath={null}
+          depth={0}
+          selectedFilePath={props.selectedFilePath}
+          selection={props.selection}
+          expandedDirectories={props.expandedDirectories}
+          dropDirectory={fileDrop.dropDirectory}
+          onSelectFile={props.onSelectFile}
+          onToggleDirectory={props.onToggleDirectory}
+          onPrefetchEntry={props.onPrefetchEntry}
+          onEntryContextMenu={props.onEntryContextMenu}
+        />
       ) : (
         <PanelStateMessage density="compact" fill="flex">
           <p>No workspace.</p>
         </PanelStateMessage>
       )}
-    </div>
-  );
-}
-
-function ExplorerNavigationBar(props: {
-  workspaceRoot: string;
-  projectWorkspaceRoot: string | null;
-  canNavigateBack: boolean;
-  onNavigateBack: () => void;
-  onNavigateUp: (() => void) | null;
-  onResetRoot: (() => void) | null;
-}) {
-  const folderName = folderNameOfWorkspaceRoot(props.workspaceRoot);
-  return (
-    <div className="flex shrink-0 items-center gap-1 border-b border-border/55 bg-muted/15 px-2 py-1">
-      <IconButton
-        label="Back to previous folder"
-        tooltip="Back to previous folder"
-        tooltipSide="bottom"
-        size="icon-xs"
-        variant="chrome"
-        aria-disabled={!props.canNavigateBack || undefined}
-        className={cn(
-          "shrink-0 text-muted-foreground hover:text-foreground",
-          !props.canNavigateBack && "cursor-default opacity-45 hover:text-muted-foreground",
-        )}
-        onClick={() => {
-          if (props.canNavigateBack) props.onNavigateBack();
-        }}
-      >
-        <ArrowLeftIcon className="size-3.5" />
-      </IconButton>
-      <IconButton
-        label="Up to parent folder (..)"
-        tooltip={
-          props.onNavigateUp
-            ? `Up to parent folder (${parentWorkspaceRoot(props.workspaceRoot) ?? ".."})`
-            : "Already at filesystem root"
-        }
-        tooltipSide="bottom"
-        size="icon-xs"
-        variant="chrome"
-        aria-disabled={!props.onNavigateUp || undefined}
-        className={cn(
-          "shrink-0 text-muted-foreground hover:text-foreground",
-          !props.onNavigateUp && "cursor-default opacity-45 hover:text-muted-foreground",
-        )}
-        onClick={() => {
-          props.onNavigateUp?.();
-        }}
-      >
-        <ArrowUpIcon className="size-3.5" />
-      </IconButton>
-      <div
-        className="flex min-w-0 flex-1 items-center gap-1.5 px-1 text-ui-xs text-muted-foreground"
-        title={props.workspaceRoot}
-      >
-        <FolderIcon className="size-3.5 shrink-0 opacity-75" />
-        <span className="min-w-0 truncate font-medium text-foreground/90">{folderName}</span>
-      </div>
-      {props.onResetRoot &&
-      props.projectWorkspaceRoot &&
-      props.projectWorkspaceRoot !== props.workspaceRoot ? (
-        <IconButton
-          label="Return to project workspace root"
-          tooltip={`Return to project root (${folderNameOfWorkspaceRoot(props.projectWorkspaceRoot)})`}
-          tooltipSide="bottom"
-          size="icon-xs"
-          variant="chrome"
-          className="shrink-0 text-muted-foreground hover:text-foreground"
-          onClick={props.onResetRoot}
-        >
-          <RotateCcwIcon className="size-3" />
-        </IconButton>
-      ) : null}
     </div>
   );
 }
@@ -683,254 +488,6 @@ function ExplorerUploadProgressBar(props: { workspaceRoot: string | null }) {
   );
 }
 
-export interface ExplorerLocalRootState {
-  readonly baseRoot: string | null;
-  readonly activeRoot: string | null;
-  readonly history: readonly string[];
-  readonly expandedDirectoriesByRoot: ReadonlyMap<string, ReadonlySet<string>>;
-}
-
-const EMPTY_LOCAL_ROOT_STATE: Omit<ExplorerLocalRootState, "baseRoot"> = {
-  activeRoot: null,
-  history: [],
-  expandedDirectoriesByRoot: EMPTY_EXPANDED_DIRECTORIES_BY_ROOT,
-};
-
-export function makeEmptyLocalRootState(baseRoot: string | null): ExplorerLocalRootState {
-  return { baseRoot, ...EMPTY_LOCAL_ROOT_STATE };
-}
-
-export function ensureLocalRootState(
-  state: ExplorerLocalRootState,
-  workspaceRoot: string | null,
-): ExplorerLocalRootState {
-  return state.baseRoot === workspaceRoot ? state : makeEmptyLocalRootState(workspaceRoot);
-}
-
-export function navigateLocalRootState(
-  state: ExplorerLocalRootState,
-  workspaceRoot: string | null,
-  nextRoot: string,
-): ExplorerLocalRootState {
-  const base = ensureLocalRootState(state, workspaceRoot);
-  const currentRoot = base.activeRoot ?? workspaceRoot;
-  if (!currentRoot || nextRoot === currentRoot) return base;
-  return {
-    baseRoot: workspaceRoot,
-    activeRoot:
-      workspaceRoot !== null && localPathsEqual(nextRoot, workspaceRoot) ? null : nextRoot,
-    history: [...base.history, currentRoot],
-    expandedDirectoriesByRoot: base.expandedDirectoriesByRoot,
-  };
-}
-
-export function navigateBackLocalRootState(
-  state: ExplorerLocalRootState,
-  workspaceRoot: string | null,
-): ExplorerLocalRootState {
-  const base = ensureLocalRootState(state, workspaceRoot);
-  if (base.history.length === 0) return base;
-  const prev = base.history[base.history.length - 1] ?? null;
-  return {
-    baseRoot: workspaceRoot,
-    activeRoot:
-      prev === null || (workspaceRoot !== null && localPathsEqual(prev, workspaceRoot))
-        ? null
-        : prev,
-    history: base.history.slice(0, -1),
-    expandedDirectoriesByRoot: base.expandedDirectoriesByRoot,
-  };
-}
-
-export function resetLocalRootState(
-  state: ExplorerLocalRootState,
-  workspaceRoot: string | null,
-): ExplorerLocalRootState {
-  const base = ensureLocalRootState(state, workspaceRoot);
-  if (base.activeRoot === null && base.history.length === 0) {
-    return base;
-  }
-  return {
-    baseRoot: workspaceRoot,
-    activeRoot: null,
-    history: [],
-    expandedDirectoriesByRoot: base.expandedDirectoriesByRoot,
-  };
-}
-
-export function toggleLocalRootExpandedDirectory(
-  state: ExplorerLocalRootState,
-  workspaceRoot: string | null,
-  activeRoot: string,
-  directoryPath: string,
-): ExplorerLocalRootState {
-  const base = ensureLocalRootState(state, workspaceRoot);
-  const nextExpanded = new Set(
-    base.expandedDirectoriesByRoot.get(activeRoot) ?? EMPTY_EXPANDED_DIRECTORIES,
-  );
-  if (nextExpanded.has(directoryPath)) {
-    nextExpanded.delete(directoryPath);
-  } else {
-    nextExpanded.add(directoryPath);
-  }
-  const nextMap = new Map(base.expandedDirectoriesByRoot);
-  nextMap.set(activeRoot, nextExpanded);
-  return { ...base, expandedDirectoriesByRoot: nextMap };
-}
-
-function useExplorerLocalRoot(input: {
-  readonly workspaceRoot: string | null;
-  readonly projectWorkspaceRoot?: string | null | undefined;
-  readonly selectedFilePath: string | null;
-  readonly expandedDirectories: ReadonlySet<string>;
-  readonly restrictSelectionToBaseRoot?: boolean | undefined;
-  readonly onSelectFile: (path: string) => void;
-  readonly onDeleteEntries?: ((paths: readonly string[]) => void) | undefined;
-  readonly onToggleDirectory: (path: string) => void;
-  readonly onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
-  readonly canNavigateBack?: boolean | undefined;
-  readonly onNavigateRoot?: ((nextRoot: string) => void) | undefined;
-  readonly onNavigateBack?: (() => void) | undefined;
-  readonly onResetRoot?: (() => void) | undefined;
-}) {
-  const [localRootState, setLocalRootState] = useState<ExplorerLocalRootState>(() =>
-    makeEmptyLocalRootState(input.workspaceRoot),
-  );
-  const usesExternalNavigation = input.onNavigateRoot !== undefined;
-  const projectRoot = input.projectWorkspaceRoot ?? input.workspaceRoot;
-  const effectiveLocalState = ensureLocalRootState(localRootState, input.workspaceRoot);
-  const effectiveWorkspaceRoot = usesExternalNavigation
-    ? input.workspaceRoot
-    : (effectiveLocalState.activeRoot ?? input.workspaceRoot);
-  const isNavigatedAwayFromBase =
-    effectiveWorkspaceRoot !== null &&
-    projectRoot !== null &&
-    !localPathsEqual(effectiveWorkspaceRoot, projectRoot);
-  const isLocalNavigatedAwayFromBase = !usesExternalNavigation && isNavigatedAwayFromBase;
-
-  const navigateRoot = (nextRoot: string) => {
-    if (!effectiveWorkspaceRoot || nextRoot === effectiveWorkspaceRoot) return;
-    if (input.onNavigateRoot) {
-      input.onNavigateRoot(nextRoot);
-      return;
-    }
-    setLocalRootState((current) => navigateLocalRootState(current, input.workspaceRoot, nextRoot));
-  };
-
-  const navigateBack = () => {
-    if (input.onNavigateBack) {
-      input.onNavigateBack();
-      return;
-    }
-    if (effectiveLocalState.history.length === 0) return;
-    setLocalRootState((current) => navigateBackLocalRootState(current, input.workspaceRoot));
-  };
-
-  const resetRoot = () => {
-    if (input.onResetRoot) {
-      input.onResetRoot();
-      return;
-    }
-    setLocalRootState((current) => resetLocalRootState(current, input.workspaceRoot));
-  };
-
-  const effectiveSelectedFilePath = isLocalNavigatedAwayFromBase
-    ? resolveSelectedFilePathForActiveRoot(
-        input.selectedFilePath,
-        effectiveWorkspaceRoot,
-        projectRoot,
-      )
-    : input.selectedFilePath;
-  const effectiveExpandedDirectories =
-    isLocalNavigatedAwayFromBase && effectiveWorkspaceRoot
-      ? (effectiveLocalState.expandedDirectoriesByRoot.get(effectiveWorkspaceRoot) ??
-        EMPTY_EXPANDED_DIRECTORIES)
-      : input.expandedDirectories;
-  const handleSelectFile = isLocalNavigatedAwayFromBase
-    ? (path: string) => {
-        if (input.restrictSelectionToBaseRoot) {
-          const selectablePath = resolveSelectablePathForBaseRoot(
-            path,
-            effectiveWorkspaceRoot,
-            projectRoot,
-          );
-          if (selectablePath !== null) {
-            input.onSelectFile(selectablePath);
-          }
-          return;
-        }
-        input.onSelectFile(
-          resolveExplorerPathForBaseRoot(path, effectiveWorkspaceRoot, projectRoot),
-        );
-      }
-    : input.onSelectFile;
-  const handleDeleteEntries = input.onDeleteEntries
-    ? isLocalNavigatedAwayFromBase
-      ? (paths: readonly string[]) => {
-          const mapped: string[] = [];
-          for (const path of paths) {
-            if (input.restrictSelectionToBaseRoot) {
-              const resolved = resolveSelectablePathForBaseRoot(
-                path,
-                effectiveWorkspaceRoot,
-                projectRoot,
-              );
-              if (resolved !== null) {
-                mapped.push(resolved);
-              }
-            } else {
-              mapped.push(
-                resolveExplorerPathForBaseRoot(path, effectiveWorkspaceRoot, projectRoot),
-              );
-            }
-          }
-          if (mapped.length > 0) {
-            input.onDeleteEntries?.(mapped);
-          }
-        }
-      : input.onDeleteEntries
-    : undefined;
-  const handleToggleDirectory =
-    isLocalNavigatedAwayFromBase && effectiveWorkspaceRoot
-      ? (path: string) => {
-          const activeRoot = effectiveWorkspaceRoot;
-          setLocalRootState((current) =>
-            toggleLocalRootExpandedDirectory(current, input.workspaceRoot, activeRoot, path),
-          );
-        }
-      : input.onToggleDirectory;
-  const handleReferenceInChat = wrapReferenceInChatForActiveRoot(
-    input.onReferenceInChat,
-    effectiveWorkspaceRoot,
-    projectRoot,
-  );
-
-  const canNavigateBack = usesExternalNavigation
-    ? (input.canNavigateBack ?? false)
-    : effectiveLocalState.history.length > 0;
-  const parentRoot = effectiveWorkspaceRoot ? parentWorkspaceRoot(effectiveWorkspaceRoot) : null;
-  const handleNavigateIntoDirectory = (relativePath: string) => {
-    if (!effectiveWorkspaceRoot) return;
-    navigateRoot(joinChildWorkspaceRoot(effectiveWorkspaceRoot, relativePath));
-  };
-
-  return {
-    effectiveWorkspaceRoot,
-    effectiveSelectedFilePath,
-    effectiveExpandedDirectories,
-    canNavigateBack,
-    parentRoot,
-    navigateRoot,
-    navigateBack,
-    resetRoot,
-    handleNavigateIntoDirectory,
-    handleSelectFile,
-    handleDeleteEntries,
-    handleToggleDirectory,
-    handleReferenceInChat,
-  };
-}
-
 export function WorkspaceFilesSidebar(props: {
   workspaceRoot: string | null;
   selectedFilePath: string | null;
@@ -941,42 +498,22 @@ export function WorkspaceFilesSidebar(props: {
   onToggleDirectory: (path: string) => void;
   onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
 }) {
-  const {
-    effectiveWorkspaceRoot,
-    effectiveSelectedFilePath,
-    effectiveExpandedDirectories,
-    canNavigateBack,
-    parentRoot,
-    navigateRoot,
-    navigateBack,
-    resetRoot,
-    handleNavigateIntoDirectory,
-    handleSelectFile,
-    handleDeleteEntries,
-    handleToggleDirectory,
-    handleReferenceInChat,
-  } = useExplorerLocalRoot({
-    ...props,
-    restrictSelectionToBaseRoot: true,
-  });
-
   const hostId = useHostId();
   useWorkspaceChangeSubscription({
     hostId,
-    cwd: effectiveWorkspaceRoot,
-    directories: effectiveExpandedDirectories,
+    cwd: props.workspaceRoot,
+    directories: props.expandedDirectories,
     refreshExplorer: true,
     refreshGit: false,
   });
 
-  const prefetchEntry = useExplorerEntryPrefetch(effectiveWorkspaceRoot);
+  const prefetchEntry = useExplorerEntryPrefetch(props.workspaceRoot);
   const entryActions = useExplorerEntryActions({
-    workspaceRoot: effectiveWorkspaceRoot,
-    onReferenceInChat: handleReferenceInChat,
-    onSelectFile: handleSelectFile,
-    onDeleteEntries: handleDeleteEntries,
-    selectedFilePath: effectiveSelectedFilePath,
-    onNavigateIntoDirectory: handleNavigateIntoDirectory,
+    workspaceRoot: props.workspaceRoot,
+    onReferenceInChat: props.onReferenceInChat,
+    onSelectFile: props.onSelectFile,
+    onDeleteEntries: props.onDeleteEntries,
+    selectedFilePath: props.selectedFilePath,
   });
   const handleListKeyDown = useExplorerListNavigation();
   return (
@@ -984,25 +521,13 @@ export function WorkspaceFilesSidebar(props: {
       className={props.containerClassName ?? EXPLORER_SIDEBAR_CONTAINER_CLASS}
       onKeyDown={handleListKeyDown}
     >
-      {effectiveWorkspaceRoot ? (
-        <ExplorerNavigationBar
-          workspaceRoot={effectiveWorkspaceRoot}
-          projectWorkspaceRoot={props.workspaceRoot}
-          canNavigateBack={canNavigateBack}
-          onNavigateBack={navigateBack}
-          onNavigateUp={parentRoot ? () => navigateRoot(parentRoot) : null}
-          onResetRoot={resetRoot}
-        />
-      ) : null}
-      <ExplorerUploadProgressBar workspaceRoot={effectiveWorkspaceRoot} />
+      <ExplorerUploadProgressBar workspaceRoot={props.workspaceRoot} />
       <WorkspaceFilesTreeBody
-        workspaceRoot={effectiveWorkspaceRoot}
-        selectedFilePath={effectiveSelectedFilePath}
-        expandedDirectories={effectiveExpandedDirectories}
-        onSelectFile={handleSelectFile}
-        onToggleDirectory={handleToggleDirectory}
-        onNavigateUp={parentRoot ? () => navigateRoot(parentRoot) : undefined}
-        onNavigateIntoDirectory={handleNavigateIntoDirectory}
+        workspaceRoot={props.workspaceRoot}
+        selectedFilePath={props.selectedFilePath}
+        expandedDirectories={props.expandedDirectories}
+        onSelectFile={props.onSelectFile}
+        onToggleDirectory={props.onToggleDirectory}
         onPrefetchEntry={prefetchEntry}
         onEntryContextMenu={entryActions.openEntryMenu}
         onRootContextMenu={entryActions.openRootMenu}
@@ -1376,12 +901,6 @@ export function WorkspaceSearchSidebar(props: {
 // the user types — no separate Files/Search activity rail needed.
 export function WorkspaceExplorerSidebar(props: {
   workspaceRoot: string | null;
-  /** Original project workspace root, when `workspaceRoot` has been navigated elsewhere. */
-  projectWorkspaceRoot?: string | null;
-  canNavigateBack?: boolean;
-  onNavigateRoot?: (nextRoot: string) => void;
-  onNavigateBack?: () => void;
-  onResetRoot?: () => void;
   selectedFilePath: string | null;
   expandedDirectories: ReadonlySet<string>;
   query: string;
@@ -1392,47 +911,30 @@ export function WorkspaceExplorerSidebar(props: {
   onToggleDirectory: (path: string) => void;
   onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
 }) {
-  const {
-    effectiveWorkspaceRoot,
-    effectiveSelectedFilePath,
-    effectiveExpandedDirectories,
-    canNavigateBack,
-    parentRoot,
-    navigateRoot,
-    navigateBack,
-    resetRoot,
-    handleNavigateIntoDirectory,
-    handleSelectFile,
-    handleDeleteEntries,
-    handleToggleDirectory,
-    handleReferenceInChat,
-  } = useExplorerLocalRoot(props);
-  const projectRoot = props.projectWorkspaceRoot ?? props.workspaceRoot;
   const hostId = useHostId();
   useWorkspaceChangeSubscription({
     hostId,
-    cwd: effectiveWorkspaceRoot,
-    directories: effectiveExpandedDirectories,
+    cwd: props.workspaceRoot,
+    directories: props.expandedDirectories,
     refreshExplorer: true,
     refreshGit: false,
   });
 
-  const prefetchEntry = useExplorerEntryPrefetch(effectiveWorkspaceRoot);
+  const prefetchEntry = useExplorerEntryPrefetch(props.workspaceRoot);
   const entryActions = useExplorerEntryActions({
-    workspaceRoot: effectiveWorkspaceRoot,
-    onReferenceInChat: handleReferenceInChat,
-    onSelectFile: handleSelectFile,
-    onDeleteEntries: handleDeleteEntries,
-    selectedFilePath: effectiveSelectedFilePath,
-    onNavigateIntoDirectory: handleNavigateIntoDirectory,
+    workspaceRoot: props.workspaceRoot,
+    onReferenceInChat: props.onReferenceInChat,
+    onSelectFile: props.onSelectFile,
+    onDeleteEntries: props.onDeleteEntries,
+    selectedFilePath: props.selectedFilePath,
   });
   const { downloadSelection } = entryActions;
   const handleResultEntryContextMenu = useResultEntryContextMenu(
-    handleReferenceInChat,
-    effectiveWorkspaceRoot,
+    props.onReferenceInChat,
+    props.workspaceRoot,
   );
   const handleListKeyDown = useExplorerListNavigation();
-  const search = useWorkspaceFileSearch(effectiveWorkspaceRoot, props.query);
+  const search = useWorkspaceFileSearch(props.workspaceRoot, props.query);
 
   return (
     <aside
@@ -1450,35 +952,23 @@ export function WorkspaceExplorerSidebar(props: {
                 onDownload={downloadSelection.download}
               />
             ) : null}
-            {effectiveWorkspaceRoot ? <ExplorerShowHiddenButton /> : null}
-            {effectiveWorkspaceRoot ? (
-              <ExplorerRefreshButton workspaceRoot={effectiveWorkspaceRoot} />
+            {props.workspaceRoot ? <ExplorerShowHiddenButton /> : null}
+            {props.workspaceRoot ? (
+              <ExplorerRefreshButton workspaceRoot={props.workspaceRoot} />
             ) : null}
           </>
         }
         onQueryChange={props.onQueryChange}
-        onSelectFile={handleSelectFile}
+        onSelectFile={props.onSelectFile}
       />
-      {effectiveWorkspaceRoot ? (
-        <ExplorerNavigationBar
-          workspaceRoot={effectiveWorkspaceRoot}
-          projectWorkspaceRoot={projectRoot}
-          canNavigateBack={canNavigateBack}
-          onNavigateBack={navigateBack}
-          onNavigateUp={parentRoot ? () => navigateRoot(parentRoot) : null}
-          onResetRoot={resetRoot}
-        />
-      ) : null}
-      <ExplorerUploadProgressBar workspaceRoot={effectiveWorkspaceRoot} />
+      <ExplorerUploadProgressBar workspaceRoot={props.workspaceRoot} />
       {search.inputQuery.length === 0 ? (
         <WorkspaceFilesTreeBody
-          workspaceRoot={effectiveWorkspaceRoot}
-          selectedFilePath={effectiveSelectedFilePath}
-          expandedDirectories={effectiveExpandedDirectories}
-          onSelectFile={handleSelectFile}
-          onToggleDirectory={handleToggleDirectory}
-          onNavigateUp={parentRoot ? () => navigateRoot(parentRoot) : undefined}
-          onNavigateIntoDirectory={handleNavigateIntoDirectory}
+          workspaceRoot={props.workspaceRoot}
+          selectedFilePath={props.selectedFilePath}
+          expandedDirectories={props.expandedDirectories}
+          onSelectFile={props.onSelectFile}
+          onToggleDirectory={props.onToggleDirectory}
           onPrefetchEntry={prefetchEntry}
           onEntryContextMenu={entryActions.openEntryMenu}
           onRootContextMenu={entryActions.openRootMenu}
@@ -1487,10 +977,10 @@ export function WorkspaceExplorerSidebar(props: {
         />
       ) : (
         <WorkspaceSearchResultsBody
-          workspaceRoot={effectiveWorkspaceRoot}
+          workspaceRoot={props.workspaceRoot}
           search={search}
-          selectedFilePath={effectiveSelectedFilePath}
-          onSelectFile={handleSelectFile}
+          selectedFilePath={props.selectedFilePath}
+          onSelectFile={props.onSelectFile}
           onPrefetchEntry={prefetchEntry}
           onEntryContextMenu={handleResultEntryContextMenu}
         />

@@ -12,6 +12,7 @@ import {
   buildThreadSubscribeInput,
   clearThreadDetailResumeCursor,
 } from "../../threadDetailResumeCursors";
+import { serverNowIso } from "../../lib/serverClock";
 
 export function useAsyncUserInputResponse(threadId: ThreadId) {
   const chatHost = useHostHandle();
@@ -38,7 +39,7 @@ export function useAsyncUserInputResponse(threadId: ThreadId) {
           dispatchMode: "steer",
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
-          createdAt: new Date().toISOString(),
+          createdAt: serverNowIso(),
         });
       } catch (error) {
         if (

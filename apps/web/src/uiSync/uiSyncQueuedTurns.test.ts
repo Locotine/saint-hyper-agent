@@ -22,6 +22,7 @@ const presence = (clientId: string): UiSyncClientPresence => ({
 const base = {
   localIdsByThreadId: new Map<string, ReadonlySet<string>>(),
   presences: [],
+  firstSeenAt: new Map<string, string>(),
   selfClientId: "desktop-new",
   isEarlierSelf: (id: string) => id === "desktop-old",
 };
@@ -46,9 +47,36 @@ describe("reconcileQueuedTurns", () => {
 
   it("keeps showing what other devices queued", () => {
     const server = { t: [turn("phone", "web-phone")], u: [turn("window", "desktop-old")] };
-    const presences = [presence("desktop-old")];
+    const presences = [presence("web-phone"), presence("desktop-old")];
     expect(reconcileQueuedTurns({ ...base, server, presences })).toEqual({
       foreign: server,
+      staleThreadIds: [],
+    });
+  });
+});
+
+describe("reconcileQueuedTurns while devices come and go", () => {
+  const server = { t: [turn("sent", "desktop-old")] };
+  const old = presence("desktop-old");
+
+  it("hides the message of a restarted app while the server still lists its old id", () => {
+    const firstSeenAt = new Map([[old.clientId, old.updatedAt]]);
+    expect(reconcileQueuedTurns({ ...base, server, presences: [old], firstSeenAt })).toEqual({
+      foreign: {},
+      staleThreadIds: [],
+    });
+  });
+
+  it("shows it once the old id turns out to be another open window", () => {
+    const firstSeenAt = new Map([[old.clientId, "2026-12-24T02:18:25.000Z"]]);
+    expect(
+      reconcileQueuedTurns({ ...base, server, presences: [old], firstSeenAt }).foreign,
+    ).toEqual(server);
+  });
+
+  it("hides what a device that is gone queued, and leaves the server's copy", () => {
+    expect(reconcileQueuedTurns({ ...base, server: { t: [turn("x", "web-gone")] } })).toEqual({
+      foreign: {},
       staleThreadIds: [],
     });
   });

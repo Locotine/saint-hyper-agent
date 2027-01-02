@@ -4,8 +4,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+/** Text to replace, wherever it occurs, by file. */
+type BenchmarkEdits = Readonly<Record<string, readonly (readonly [string, string])[]>>;
 
 /** One message of the user, and how to tell that it was done. */
 export interface BenchmarkStep {
@@ -17,6 +21,7 @@ export interface BenchmarkStep {
   /** Text the reply has to contain. */
   readonly answer?: string;
   readonly solution: {
+    readonly edits?: BenchmarkEdits;
     readonly files?: Readonly<Record<string, string>>;
     readonly reply?: string;
   };
@@ -26,8 +31,12 @@ export interface BenchmarkTask extends BenchmarkStep {
   readonly id: string;
   /** `held-out` tasks only confirm a result; nobody tunes Saint with them. */
   readonly group?: "held-out";
-  /** A folder of `fixtures/` that the workspace starts from; `files` go over it. */
+  /**
+   * What the workspace starts from: a folder of `fixtures/`, or `package:<name>` for the source of
+   * a package `packages/shared` depends on. `edits` and `files` go over it.
+   */
   readonly fixture?: string;
+  readonly edits?: BenchmarkEdits;
   readonly files: Readonly<Record<string, string>>;
   /** The next messages of the same chat. */
   readonly then?: readonly BenchmarkStep[];
@@ -40,20 +49,35 @@ export const stepsOf = (task: BenchmarkTask): readonly BenchmarkStep[] => [
 
 const fixtures = path.resolve(import.meta.dirname, "../../benchmarks/fast-harness/fixtures");
 
+/** The files of a fixture: where each belongs in the workspace, and where it is. */
+function fixtureFiles(name: string): readonly (readonly [string, string])[] {
+  const installed = name.startsWith("package:") ? name.slice("package:".length) : null;
+  const shared = path.resolve(import.meta.dirname, "../../packages/shared/package.json");
+  const root = installed
+    ? path.join(path.dirname(createRequire(shared).resolve(`${installed}/package.json`)), "dist")
+    : path.join(fixtures, name);
+  const files = fs.readdirSync(root, { recursive: true, encoding: "utf8" });
+  return files
+    .map((entry) => entry.replaceAll("\\", "/"))
+    .sort()
+    .filter((file) => fs.statSync(path.join(root, file)).isFile())
+    .map((file) => [installed ? `src/${file}` : file, path.join(root, file)]);
+}
+
 export function prepareWorkspace(task: BenchmarkTask, root: string): void {
-  if (task.fixture) fs.cpSync(path.join(fixtures, task.fixture), root, { recursive: true });
+  for (const [file, source] of task.fixture ? fixtureFiles(task.fixture) : []) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.copyFileSync(source, path.join(root, file));
+  }
   writeTaskFiles(root, task.files);
+  editTaskFiles(root, task.edits);
 }
 
 /** Identifies the tasks of a result: results of different tasks cannot be compared. */
 export function suiteHash(tasks: readonly BenchmarkTask[]): string {
   const hash = createHash("sha256").update(JSON.stringify(tasks));
   for (const name of [...new Set(tasks.flatMap((task) => task.fixture ?? []))].sort()) {
-    const root = path.join(fixtures, name);
-    const files = fs.readdirSync(root, { recursive: true, encoding: "utf8" });
-    for (const file of files.map((entry) => entry.replaceAll("\\", "/")).sort()) {
-      const full = path.join(root, file);
-      if (!fs.statSync(full).isFile()) continue;
+    for (const [file, full] of fixtureFiles(name)) {
       hash.update(`\0${file}\0`).update(fs.readFileSync(full, "utf8").replaceAll("\r\n", "\n"));
     }
   }
@@ -116,6 +140,18 @@ export function writeTaskFiles(root: string, files: Readonly<Record<string, stri
   }
 }
 
+export function editTaskFiles(root: string, edits: BenchmarkEdits = {}): void {
+  for (const [name, replacements] of Object.entries(edits)) {
+    const file = path.join(root, name);
+    let text = fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+    for (const [before, after] of replacements) {
+      if (!text.includes(before)) throw new Error(`${name} does not contain "${before}"`);
+      text = text.replaceAll(before, () => after);
+    }
+    fs.writeFileSync(file, text);
+  }
+}
+
 /** Runs the task's check. Returns why it failed, or null when the task is solved. */
 export async function checkTask(
   task: Pick<BenchmarkStep, "check" | "answer">,
@@ -138,8 +174,13 @@ ${task.check}`;
       { cwd: root, timeout: 60_000, windowsHide: true },
       (error, _stdout, stderr) => {
         if (!error) return resolve(null);
-        const reason = stderr.split("\n").find((line) => /^\S*Error\b/.test(line));
-        resolve(reason?.trim() ?? error.message.split("\n")[0]!);
+        // With what was compared, or a rare failure cannot be explained afterwards.
+        const at = stderr.search(/^\S*Error\b/m);
+        const reason = stderr
+          .slice(at)
+          .split(/\n\s+at /)[0]!
+          .trim();
+        resolve(at < 0 ? error.message.split("\n")[0]! : reason.slice(0, 2_000));
       },
     );
   });

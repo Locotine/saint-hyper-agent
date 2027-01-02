@@ -1,0 +1,113 @@
+{
+  "label": "main",
+  "serverVersion": "2.1.4",
+  "provider": "claudeAgent",
+  "model": "claude-sonnet-5-6",
+  "effort": "medium",
+  "fake": false,
+  "suite": "e8b17e917e7cf699",
+  "stoppedEarly": false,
+  "runs": [
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.1379947,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 8.958926,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 114847,
+        "cacheWrite": 30252,
+        "output": 549
+      }
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.2404808,
+      "modelCalls": 6,
+      "toolCalls": 6,
+      "seconds": 25.2000047,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 322728,
+        "cacheWrite": 45366,
+        "output": 2672
+      }
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.2106219,
+      "modelCalls": 5,
+      "toolCalls": 4,
+      "seconds": 15.4908341,
+      "tokens": {
+        "input": 10,
+        "cacheRead": 252039,
+        "cacheWrite": 41997,
+        "output": 1741
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.1067208,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 6.908252100000001,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 65328,
+        "cacheWrite": 23705,
+        "output": 536
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.28087660000000003,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 41.61411999999999,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 322806,
+        "cacheWrite": 48568,
+        "output": 5430
+      }
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.35762649999999996,
+      "modelCalls": 14,
+      "toolCalls": 9,
+      "seconds": 48.229778900000014,
+      "tokens": {
+        "input": 36,
+        "cacheRead": 901345,
+        "cacheWrite": 54335,
+        "output": 5008
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": true,
+      "costUsd": 0.4641831,
+      "modelCalls": 11,
+      "toolCalls": 16,
+      "seconds": 86.4332163,
+      "tokens": {
+        "input": 22,
+        "cacheRead": 768491,
+        "cacheWrite": 68005,
+        "output": 11527
+      },
+      "heldOut": true
+    }
+  ]
+}

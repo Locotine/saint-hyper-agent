@@ -28,9 +28,13 @@ import {
   getRevealInFolderLabel,
   showFileReferenceContextMenu,
 } from "~/lib/fileReferenceContextMenu";
+import { downloadUrlAsBlob } from "~/lib/browserDownload";
 import { formatRelativeTime } from "~/lib/relativeTime";
 import { cn, getNavigatorPlatform } from "~/lib/utils";
+import { downloadWorkspaceFiles, parentWorkspaceRoot } from "~/lib/workspaceDownload";
+import { toAttachmentPreviewUrl } from "~/lib/wsHttpUrl";
 import { ensureLocalNativeApi } from "~/nativeApi";
+import { attachmentPreviewRoutePath } from "~/storeNormalization";
 import { ELEVATED_HOVER_SURFACE_CLASS_NAME } from "~/surfaceStyles";
 import { libraryFilesQueryOptions, uniqueLibraryItems, useLibraryFileUrl } from "./libraryQueries";
 
@@ -135,6 +139,23 @@ function LibraryCard({
   );
 }
 
+/** Saves the file on the device that shows the page. */
+async function downloadLibraryFile(item: FileLibraryItem): Promise<void> {
+  if (item.attachmentId) {
+    const url = toAttachmentPreviewUrl(attachmentPreviewRoutePath(item.attachmentId));
+    await downloadUrlAsBlob({ url, filename: item.name });
+    return;
+  }
+  const cwd = item.path ? parentWorkspaceRoot(item.path) : null;
+  if (!item.path || !cwd) throw new Error("This file has no folder to download it from.");
+  const path = item.path.slice(
+    Math.max(item.path.lastIndexOf("/"), item.path.lastIndexOf("\\")) + 1,
+  );
+  const result = await downloadWorkspaceFiles({ cwd, entries: [{ path, kind: "file" }] });
+  const failure = result?.failures[0];
+  if (failure) throw new Error(failure.message);
+}
+
 function LibraryPdfDialog({
   item,
   onClose,
@@ -193,7 +214,8 @@ export function LibraryView() {
   const canReveal = Boolean(window.desktopBridge);
   const actionLabel = (item: FileLibraryItem) => {
     if (item.kind !== "file") return "Open";
-    return item.path && canReveal ? getRevealInFolderLabel(getNavigatorPlatform()) : "Open chat";
+    if (!canReveal) return "Download";
+    return item.path ? getRevealInFolderLabel(getNavigatorPlatform()) : "Open chat";
   };
   const open = (item: FileLibraryItem) => {
     if (item.kind === "pdf") {
@@ -215,6 +237,14 @@ export function LibraryView() {
             description: error instanceof Error ? error.message : String(error),
           }),
         );
+    } else if (!canReveal) {
+      downloadLibraryFile(item).catch((error: unknown) =>
+        toastManager.add({
+          type: "error",
+          title: `Could not download ${item.name}`,
+          description: error instanceof Error ? error.message : String(error),
+        }),
+      );
     } else {
       openChat(item);
     }

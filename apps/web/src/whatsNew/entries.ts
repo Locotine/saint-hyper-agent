@@ -22,6 +22,36 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.1.5",
+    date: "Jan 2",
+    features: [
+      {
+        id: "phone-actions",
+        title: "Made for Your Phone",
+        description:
+          "Press and hold a chat, tab or file for its menu, download files from the Library, and use buttons that only showed under a mouse before.",
+      },
+      {
+        id: "messages-in-order",
+        title: "Messages in Order",
+        description:
+          "Answers no longer jump above your last message when the clock of your phone is off, and “Queued · Other device” goes away with the message.",
+      },
+      {
+        id: "fewer-steps",
+        title: "Claude Takes Fewer Steps",
+        description:
+          "Claude can edit, check and finish in one step. Work in small projects costs less and is done sooner.",
+      },
+      {
+        id: "explorer-tree",
+        title: "A Simpler Explorer",
+        description:
+          "One tree, where a click opens a folder. Folders that Git ignores are dimmed, and hidden ones can be shown.",
+      },
+    ],
+  },
+  {
     version: "2.1.4",
     date: "Dec 30",
     features: [

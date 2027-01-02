@@ -672,6 +672,7 @@ pub async fn handle_with_scope(
                 Some(rel) => resolve_contained_path(root, rel).map_err(RpcError::new)?,
                 None => root.to_path_buf(),
             };
+            let inside = rel_prefix.map_or_else(String::new, |rel| format!("{}/", rel.replace('\\', "/")));
             let mut entries: Vec<Value> = Vec::new();
             for entry in WalkDir::new(&target_dir)
                 .max_depth(max_depth)
@@ -693,15 +694,9 @@ pub async fn handle_with_scope(
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                let rel = entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if rel.is_empty() {
-                    continue;
-                }
+                // Not from `root`: `target_dir` has its links resolved, and on Windows `\\?\` in front.
+                let below = entry.path().strip_prefix(&target_dir).unwrap_or(entry.path());
+                let rel = format!("{inside}{}", below.to_string_lossy().replace('\\', "/"));
                 let parent_path = Path::new(&rel)
                     .parent()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -735,6 +730,26 @@ pub async fn handle_with_scope(
                     .cmp(&a_dir)
                     .then_with(|| a["path"].as_str().cmp(&b["path"].as_str()))
             });
+            if payload.get("markIgnored").and_then(Value::as_bool) == Some(true) {
+                let folder = root.join(rel_prefix.unwrap_or_default());
+                entries = tokio::task::spawn_blocking(move || {
+                    let path_of = |entry: &Value| {
+                        let path = entry["path"].as_str().unwrap_or_default();
+                        path.strip_prefix(&inside).unwrap_or(path).to_string()
+                    };
+                    let paths: Vec<String> = entries.iter().map(path_of).collect();
+                    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                    let ignored = saint_git::git_ignored_paths(&folder, &paths);
+                    for (entry, path) in entries.iter_mut().zip(paths) {
+                        if ignored.contains(path) {
+                            entry["ignored"] = json!(true);
+                        }
+                    }
+                    entries
+                })
+                .await
+                .map_err(|e| RpcError::new(e.to_string()))?;
+            }
             Ok(json!({ "entries": entries }))
         }
         "projects.searchEntries" => {

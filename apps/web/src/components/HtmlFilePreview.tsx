@@ -19,6 +19,8 @@ import { resolveHostHttpUrlOrNull } from "~/lib/wsHttpUrl";
 import { isWindowsPlatform } from "~/lib/utils";
 import { useHostExplicitUrl } from "./LocalImagePreview";
 import { NativePageFrame } from "./NativePageFrame";
+import { Button } from "./ui/button";
+import { ArrowUpRightIcon } from "~/lib/icons";
 import { PanelStateMessage } from "./chat/PanelStateMessage";
 
 // Same capabilities as the response's CSP sandbox; never allow-same-origin, so
@@ -83,13 +85,29 @@ export function HtmlFilePreview(props: {
     return <NativePageFrame src={src} title={grantQuery.data.entryName} pageFrames={pageFrames} />;
   }
   return (
-    <iframe
-      key={src}
-      title={grantQuery.data.entryName}
-      src={src}
-      sandbox={HTML_PREVIEW_SANDBOX}
-      referrerPolicy="no-referrer"
-      className="min-h-0 w-full flex-1 border-0 bg-white"
-    />
+    <>
+      {window.desktopBridge ? null : (
+        // In Safari a heavy page shares the app's process and slows it down; a tab of its own does
+        // not. The response's CSP sandbox keeps the page away from the app there too.
+        <div className="flex shrink-0 justify-end px-2 pb-1">
+          <Button
+            size="xs"
+            variant="ghost"
+            render={<a href={src} target="_blank" rel="noopener noreferrer" />}
+          >
+            Open in new tab
+            <ArrowUpRightIcon className="size-3" />
+          </Button>
+        </div>
+      )}
+      <iframe
+        key={src}
+        title={grantQuery.data.entryName}
+        src={src}
+        sandbox={HTML_PREVIEW_SANDBOX}
+        referrerPolicy="no-referrer"
+        className="min-h-0 w-full flex-1 border-0 bg-white"
+      />
+    </>
   );
 }

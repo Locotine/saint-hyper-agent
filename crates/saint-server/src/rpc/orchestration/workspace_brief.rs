@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Value};
 
-/// About 12,000 tokens at most. Every later request reads them again, so a workspace that is
+/// About 16,000 tokens at most. Every later request reads them again, so a workspace that is
 /// larger is left to the model's own searches.
 const MAX_FILES: usize = 60;
 const MAX_BYTES: u64 = 48 * 1024;
@@ -63,7 +63,22 @@ fn may_be_secret(path: &str, text: &str) -> bool {
         Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(AKIA[0-9A-Z]{16}|gh[pousr]_\w{30}|github_pat_\w{30}|glpat-[\w-]{20}|sk-[\w-]{20}|[rs]k_live_\w{16}|xox[abeoprs]-[\w-]{10}|AIza[\w-]{35})|://[^/\s:@]+:[^/\s:@$<{]{6,}@")
             .expect("fixed pattern")
     });
-    name.is_match(path) || key.is_match(text)
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    static SETTING: OnceLock<Regex> = OnceLock::new();
+    // A name that says what it is, with a text in quotes: `DB_PASSWORD = "hunter2"`.
+    let value = VALUE.get_or_init(|| {
+        Regex::new(r#"(?i)(passw(or)?d|secret|token|api[-_]?key)\w*["']?\s*[:=]\s*["'][^"'\s$<{]{6,}["']"#)
+            .expect("fixed pattern")
+    });
+    // The same in a file of settings or commands, where a text needs no quotes.
+    let setting = SETTING.get_or_init(|| {
+        Regex::new(r#"(?im)^[\s-]*((export|env|arg|set)\s+)?[\w.-]*(passw(or)?d|secret|token|api[-_]?key)[\w-]*[ \t]*[:=][ \t]*[^\s"'$<{#\[]{6,}"#)
+            .expect("fixed pattern")
+    });
+    let endings = ["ini", "conf", "cfg", "properties", "yml", "yaml", "sh", "bash", "zsh", "bat", "cmd", "dockerfile"];
+    let path_end = path.rsplit(['/', '.']).next().unwrap_or_default().to_ascii_lowercase();
+    let settings = endings.contains(&path_end.as_str());
+    name.is_match(path) || key.is_match(text) || value.is_match(text) || (settings && setting.is_match(text))
 }
 
 #[cfg(test)]
@@ -99,16 +114,21 @@ mod tests {
             ("deploy.pem", "hidden-3".to_string()),
             ("src/keys.js", format!("const k = \"sk-{}hidden-4\";", "a1".repeat(12))),
             ("db.yml", "url: postgres://app:hidden-5@db/x".to_string()),
+            ("settings.py", "DB_PASSWORD = \"hidden-7\"".to_string()),
+            ("app.json", r#"{ "apiToken": "hidden-8" }"#.to_string()),
+            ("deploy.sh", "export DB_PASSWORD=hidden-10".to_string()),
+            ("Dockerfile", "ENV DB_PASSWORD=hidden-11".to_string()),
+            ("app.properties", "db.password=hidden-9".to_string()),
         ] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
         std::fs::write(dir.path().join("latin.txt"), b"caf\xe9 hidden-6").unwrap();
-        std::fs::write(dir.path().join("src/tokenizer.js"), "let key = tokens[0];").unwrap();
+        std::fs::write(dir.path().join("src/tokenizer.js"), "let key = tokens[0];\ntype A = { password: string };").unwrap();
         let text = first_block(dir.path()).await;
         let text = text.as_str().unwrap();
         assert!(!text.contains("hidden-") && text.contains("let key = tokens[0];"), "{text}");
         let left_out = text.lines().find(|line| line.starts_with("==== Not included")).unwrap();
-        for name in ["credentials.json", "prod.env", "deploy.pem", "src/keys.js", "db.yml", "latin.txt"] {
+        for name in ["credentials.json", "prod.env", "deploy.pem", "src/keys.js", "db.yml", "settings.py", "app.json", "app.properties", "deploy.sh", "Dockerfile", "latin.txt"] {
             assert!(left_out.contains(name), "{left_out}");
         }
 

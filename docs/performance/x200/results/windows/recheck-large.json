@@ -1,0 +1,517 @@
+{
+  "label": "now",
+  "serverVersion": "2.1.4",
+  "provider": "claudeAgent",
+  "model": "claude-sonnet-5-6",
+  "effort": "medium",
+  "fake": false,
+  "suite": "e8b17e917e7cf699",
+  "stoppedEarly": false,
+  "runs": [
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.0936208,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 8.353975,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 60588,
+        "cacheWrite": 20461,
+        "output": 571
+      }
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.2051979,
+      "modelCalls": 5,
+      "toolCalls": 5,
+      "seconds": 19.8266808,
+      "tokens": {
+        "input": 10,
+        "cacheRead": 228379,
+        "cacheWrite": 40285,
+        "output": 2120
+      }
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.0862589,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 6.6677396999999985,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 60389,
+        "cacheWrite": 18858,
+        "output": 478
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.17235440000000002,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 18.570276399999997,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 257944,
+        "cacheWrite": 32099,
+        "output": 1814
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.2516747,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 46.360691700000004,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 281507,
+        "cacheWrite": 40850,
+        "output": 6010
+      }
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.1941879,
+      "modelCalls": 5,
+      "toolCalls": 4,
+      "seconds": 21.4265861,
+      "tokens": {
+        "input": 10,
+        "cacheRead": 222779,
+        "cacheWrite": 36850,
+        "output": 2449
+      }
+    },
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.1407963,
+      "modelCalls": 4,
+      "toolCalls": 3,
+      "seconds": 12.079283299999995,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 154663,
+        "cacheWrite": 29001,
+        "output": 931
+      }
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.2774208,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 44.825145000000006,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 277508,
+        "cacheWrite": 46794,
+        "output": 6247
+      }
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.26727100000000004,
+      "modelCalls": 12,
+      "toolCalls": 9,
+      "seconds": 49.2186794,
+      "tokens": {
+        "input": 28,
+        "cacheRead": 583550,
+        "cacheWrite": 40240,
+        "output": 4790
+      }
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.092237,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 6.498402000000002,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 60570,
+        "cacheWrite": 20323,
+        "output": 488
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.1472131,
+      "modelCalls": 3,
+      "toolCalls": 3,
+      "seconds": 11.723487399999998,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 107371,
+        "cacheWrite": 30816,
+        "output": 1320
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.2229965,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 21.31404209999999,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 290985,
+        "cacheWrite": 42016,
+        "output": 2581
+      }
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.2404383,
+      "modelCalls": 6,
+      "toolCalls": 6,
+      "seconds": 33.0638222,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 292563,
+        "cacheWrite": 41707,
+        "output": 4433
+      }
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.3308727999999999,
+      "modelCalls": 15,
+      "toolCalls": 13,
+      "seconds": 53.78030299999997,
+      "tokens": {
+        "input": 34,
+        "cacheRead": 835988,
+        "cacheWrite": 48419,
+        "output": 5353
+      }
+    },
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.1581645,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 9.225463099999994,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 112485,
+        "cacheWrite": 34906,
+        "output": 728
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": true,
+      "costUsd": 0.4406608,
+      "modelCalls": 9,
+      "toolCalls": 9,
+      "seconds": 74.93253999999999,
+      "tokens": {
+        "input": 18,
+        "cacheRead": 612208,
+        "cacheWrite": 69491,
+        "output": 10144
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.1093611,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 6.462110400000005,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 60571,
+        "cacheWrite": 24709,
+        "output": 446
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.16647769999999998,
+      "modelCalls": 4,
+      "toolCalls": 4,
+      "seconds": 14.635489000000002,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 160637,
+        "cacheWrite": 33657,
+        "output": 1577
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.212451,
+      "modelCalls": 5,
+      "toolCalls": 4,
+      "seconds": 19.22017980000001,
+      "tokens": {
+        "input": 10,
+        "cacheRead": 234270,
+        "cacheWrite": 41786,
+        "output": 2186
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": true,
+      "costUsd": 0.537007,
+      "modelCalls": 13,
+      "toolCalls": 12,
+      "seconds": 196.9580294,
+      "tokens": {
+        "input": 26,
+        "cacheRead": 992190,
+        "cacheWrite": 73239,
+        "output": 14478
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.2259948,
+      "modelCalls": 5,
+      "toolCalls": 4,
+      "seconds": 27.38308619999999,
+      "tokens": {
+        "input": 10,
+        "cacheRead": 223828,
+        "cacheWrite": 41828,
+        "output": 3628
+      }
+    },
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.1713886,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 9.626915000000007,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 113546,
+        "cacheWrite": 38253,
+        "output": 701
+      }
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.1594145,
+      "modelCalls": 3,
+      "toolCalls": 3,
+      "seconds": 12.288561499999982,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 108925,
+        "cacheWrite": 33775,
+        "output": 1341
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.0914662,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 6.567506899999978,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 60582,
+        "cacheWrite": 20215,
+        "output": 454
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.2709261,
+      "modelCalls": 12,
+      "toolCalls": 8,
+      "seconds": 47.65517310000004,
+      "tokens": {
+        "input": 30,
+        "cacheRead": 611601,
+        "cacheWrite": 40094,
+        "output": 4933
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": true,
+      "costUsd": 0.4476708999999999,
+      "modelCalls": 10,
+      "toolCalls": 10,
+      "seconds": 87.13067839999998,
+      "tokens": {
+        "input": 20,
+        "cacheRead": 638689,
+        "cacheWrite": 66438,
+        "output": 11801
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.21086890000000005,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 28.344710699999997,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 286809,
+        "cacheWrite": 38501,
+        "output": 2816
+      }
+    },
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.1210353,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 8.695489599999972,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 104613,
+        "cacheWrite": 26118,
+        "output": 609
+      }
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.2927332,
+      "modelCalls": 6,
+      "toolCalls": 5,
+      "seconds": 56.05271039999998,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 285652,
+        "cacheWrite": 46501,
+        "output": 7814
+      }
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.29344650000000005,
+      "modelCalls": 13,
+      "toolCalls": 10,
+      "seconds": 51.55689960000004,
+      "tokens": {
+        "input": 30,
+        "cacheRead": 671445,
+        "cacheWrite": 43033,
+        "output": 5411
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": true,
+      "costUsd": 0.4556713999999999,
+      "modelCalls": 7,
+      "toolCalls": 6,
+      "seconds": 76.62806329999998,
+      "tokens": {
+        "input": 14,
+        "cacheRead": 455694,
+        "cacheWrite": 76996,
+        "output": 10209
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.0960561,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 7.529468799999973,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 60581,
+        "cacheWrite": 21230,
+        "output": 507
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.1585405,
+      "modelCalls": 3,
+      "toolCalls": 3,
+      "seconds": 13.134722699999983,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 108905,
+        "cacheWrite": 33217,
+        "output": 1477
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.2473424,
+      "modelCalls": 10,
+      "toolCalls": 8,
+      "seconds": 42.415419899999975,
+      "tokens": {
+        "input": 20,
+        "cacheRead": 491304,
+        "cacheWrite": 39733,
+        "output": 3924
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": true,
+      "costUsd": 0.4804863000000001,
+      "modelCalls": 9,
+      "toolCalls": 8,
+      "seconds": 93.60801749999996,
+      "tokens": {
+        "input": 18,
+        "cacheRead": 606443,
+        "cacheWrite": 73314,
+        "output": 12655
+      },
+      "heldOut": true
+    }
+  ]
+}

@@ -340,6 +340,7 @@ import { ThreadArchiveActionButton } from "./ThreadArchiveActionButton";
 import { ThreadDeleteActionButton } from "./ThreadDeleteActionButton";
 import { ThreadPinToggleButton } from "./ThreadPinToggleButton";
 import { SidebarThreadRowContent } from "./SidebarThreadRowContent";
+import { useThreadRowDoubleTap } from "./sidebarThreadRowGestures";
 import { GroupSettingsDialog } from "./chat/group/GroupSettingsDialog";
 import { SidebarGroupsSurface } from "./SidebarGroupsSurface";
 import { MoveToSpaceMenu } from "./MoveToSpaceMenu";
@@ -2041,10 +2042,6 @@ export default function Sidebar() {
     });
   }, []);
   const [optimisticActiveThreadId, setOptimisticActiveThreadId] = useState<ThreadId | null>(null);
-  const lastThreadRenameTapRef = useRef<{
-    threadId: ThreadId;
-    timestamp: number;
-  } | null>(null);
   const dragInProgressRef = useRef(false);
   const suppressProjectClickAfterDragRef = useRef(false);
   const optimisticPinnedStateByProjectIdRef = useRef(new Map<ProjectId, boolean>());
@@ -3397,33 +3394,7 @@ export default function Sidebar() {
     setRenameDialogThreadId(threadId);
   }, []);
 
-  const handleThreadRenamePointerUp = useCallback(
-    (event: ReactPointerEvent<HTMLElement>, threadId: ThreadId) => {
-      if (event.pointerType !== "touch" && event.pointerType !== "pen") {
-        return;
-      }
-
-      const previousTap = lastThreadRenameTapRef.current;
-      const currentTapTimestamp = event.timeStamp;
-      if (
-        previousTap &&
-        previousTap.threadId === threadId &&
-        currentTapTimestamp - previousTap.timestamp <= 320
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        lastThreadRenameTapRef.current = null;
-        openRenameThreadDialog(threadId);
-        return;
-      }
-
-      lastThreadRenameTapRef.current = {
-        threadId,
-        timestamp: currentTapTimestamp,
-      };
-    },
-    [openRenameThreadDialog],
-  );
+  const handleThreadRenamePointerUp = useThreadRowDoubleTap(openRenameThreadDialog);
 
   const threadPrewarm = useThreadPrewarmIntent();
   const prewarmThreadDetailForIntent = useCallback(

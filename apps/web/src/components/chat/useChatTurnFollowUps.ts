@@ -54,6 +54,7 @@ import { useChatWorkLog } from "./useChatWorkLog";
 import { toastManager } from "../ui/toast";
 
 import type { LateComposerSendHandlers, PlanFollowUpSubmission } from "./chatSendTypes";
+import { serverNowIso } from "../../lib/serverClock";
 interface ChatTurnFollowUpsInput {
   threadId: ThreadId;
   activeThread: Thread | undefined;
@@ -203,7 +204,7 @@ export function useChatTurnFollowUps({
         ? prepareQueuedComposerResumeAfterSend(threadIdForSend)
         : undefined);
     const messageIdForSend = newMessageId();
-    let messageCreatedAt = new Date().toISOString();
+    let messageCreatedAt = serverNowIso();
     const outgoingMessageText = formatOutgoingComposerPrompt({
       provider: queuedTurn?.selectedProvider ?? selectedProvider,
       model: queuedTurn?.selectedModel ?? selectedModel,
@@ -388,7 +389,7 @@ export function useChatTurnFollowUps({
 
       setIsRevertingCheckpoint(true);
       setThreadError(activeThread.id, null);
-      const messageCreatedAt = new Date().toISOString();
+      const messageCreatedAt = serverNowIso();
       const computerControlSequenceForEdit = computerControlChangeSequence.current;
       const editedTextWithOriginalContext = appendOriginalComposerPromptBlocks({
         editedPrompt: text,
@@ -567,7 +568,7 @@ export function useChatTurnFollowUps({
       return;
     }
 
-    const createdAt = new Date().toISOString();
+    const createdAt = serverNowIso();
     const nextThreadId = newThreadId();
     const planMarkdown = activeProposedPlan.planMarkdown;
     const implementationPrompt = buildPlanImplementationPrompt(planMarkdown);

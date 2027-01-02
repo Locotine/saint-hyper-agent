@@ -67,6 +67,14 @@ async fn run_base(
     name: &str,
     args: &Value,
 ) -> ToolResult {
+    // The shell prints paths in its own way, and the model passes them on.
+    let printed = args["path"].as_str().and_then(super::shell_tool::windows_path);
+    let named = printed.map(|path| {
+        let mut args = args.clone();
+        args["path"] = json!(path);
+        args
+    });
+    let args = named.as_ref().unwrap_or(args);
     let mut result = match name {
         "saint_repo_map" => repo_map(state, caller, args).await,
         "saint_code_read" => code_read(state, caller, args).await,
@@ -192,23 +200,34 @@ fn target(state: &AppState, caller: &GatewayCaller, args: &Value) -> Result<Targ
         return inside(require_workspace_cwd(state, caller)?, &path);
     }
     let cwd = require_workspace_cwd(state, caller)?;
-    let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    let folder = given.parent().map(real).unwrap_or_default();
-    let name = given.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let place = folder.join(name);
+    let allowed = super::caller_capabilities(state, caller).contains(&"workspace:write");
+    // Looking at a path on another computer already connects to it.
+    let remote = given.to_str().is_some_and(|path| path.starts_with(r"\\") || path.starts_with("//"));
+    if remote && !allowed && !crate::client_access::is_path_within(std::path::Path::new(&cwd), given) {
+        return inside(cwd, &raw);
+    }
+    // Where it leads, links included, as the system sees it; then also where it does not exist yet.
+    let real = |path: &std::path::Path| {
+        let exists = crate::client_access::real_path(path);
+        exists.unwrap_or_else(|| crate::client_access::canonicalize_path(path))
+    };
+    let name = given.file_name().unwrap_or_default();
+    let place = real(&given.parent().map(real).unwrap_or_default().join(name));
+    let folder = place.parent().unwrap_or(&place);
     if let Ok(path) = place.strip_prefix(real(std::path::Path::new(&cwd))) {
         return inside(cwd, &path.to_string_lossy());
     }
-    let allowed = super::caller_capabilities(state, caller).contains(&"workspace:write");
     let claude = super::browser_tools::provider_of(state, caller).as_deref() == Some("claudeAgent");
     if allowed && claude && super::claude_rules::of(state, &caller.thread_id).files {
         return Err("The user has rules for your built-in file tools. Use those for files outside the workspace.".into());
     }
-    let hidden = place.components().any(|part| part.as_os_str() == ".git");
-    match folder.to_str().filter(|_| allowed && !hidden && !name.is_empty()) {
-        Some(folder) => Ok(Target {
-            cwd: folder.to_string(),
-            path: normalize(name)?,
+    let hidden = place.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
+    // The write makes the folders that do not exist yet.
+    let base = folder.ancestors().find(|folder| folder.is_dir()).unwrap_or(folder);
+    match base.to_str().filter(|_| allowed && !hidden && !name.is_empty()) {
+        Some(cwd) => Ok(Target {
+            cwd: cwd.to_string(),
+            path: normalize(&place.strip_prefix(base).unwrap_or(&place).to_string_lossy())?,
             in_workspace: false,
         }),
         // Refuses it with the reason a relative path has to be given.

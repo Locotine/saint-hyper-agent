@@ -128,6 +128,7 @@ import {
   resetThreadDetailResumeCursors,
 } from "./threadDetailResumeCursors";
 import { trackWsTurnSettlement, type WsTransportState } from "./wsTransportEvents";
+import { noteServerTime } from "./lib/serverClock";
 
 type PushListener<C extends WsPushChannel> = (message: WsPushMessage<C>) => void;
 
@@ -2684,6 +2685,8 @@ export class WsTransport {
       (event: ServerLifecycleStreamEvent) => {
         if (event.type === "welcome") {
           this.emit(WS_CHANNELS.serverWelcome, event.payload);
+        } else if (event.type === "ready") {
+          noteServerTime(event.payload.at);
         } else if (event.type === "maintenance") {
           this.emit(WS_CHANNELS.serverMaintenanceUpdated, event);
         }

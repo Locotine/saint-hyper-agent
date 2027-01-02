@@ -31,6 +31,7 @@ pub fn settle_previous_process(state: &AppState) -> Result<(), SqliteStoreError>
     let (requests, threads, activities) = {
         let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         db.complete_handoffs()?;
+        db.put_messages_before_their_turns()?;
         let requests = db.open_interactions()?;
         db.close_interactions(None)?;
         (requests, db.threads_left_running()?, db.task_activities()?)

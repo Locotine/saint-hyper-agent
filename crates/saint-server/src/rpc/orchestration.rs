@@ -72,6 +72,23 @@ mod subagent_effort;
 mod thread_archive;
 pub(crate) mod thread_metadata;
 
+/// A command of a client, with times that fit the ones the server writes. The clock of a phone can
+/// be minutes off, and the answer would then stand above the message it belongs to.
+fn on_server_time(mut command: Value) -> Value {
+    let sends = matches!(
+        command["type"].as_str(),
+        Some("thread.turn.start" | "thread.turn.dispatch-queued" | "thread.message.edit-and-resend")
+    );
+    let now = now_iso();
+    let time = |iso: &str| chrono::DateTime::parse_from_rfc3339(iso).ok();
+    for field in ["createdAt", "updatedAt"] {
+        if command[field].as_str().is_some_and(|sent| sends || time(sent) > time(&now)) {
+            command[field] = json!(now);
+        }
+    }
+    command
+}
+
 pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -4199,7 +4216,8 @@ pub async fn handle_with_scope(
     };
     match method {
         "orchestration.dispatchCommand" => {
-            RpcOutcome::Unary(dispatch_command_scoped(state, payload, scope.as_deref()).await)
+            let command = on_server_time(payload);
+            RpcOutcome::Unary(dispatch_command_scoped(state, command, scope.as_deref()).await)
         }
         "orchestration.getSnapshot" => {
             let snapshot = snapshot_off_thread(&state, |state| build_snapshot(state, false)).await;
@@ -9108,6 +9126,48 @@ mod ts_parity_tests {
         });
         assert_eq!(event["payload"], expected);
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_message_of_a_client_whose_clock_was_ahead_goes_back_before_its_answer() {
+        let state = AppState::with_db(None, None);
+        seed_thread(&state, "t");
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        let time = |minute: u32| format!("2026-01-01T00:{minute:02}:00.000Z");
+        for (id, sent, began) in [("ahead", 12, 10), ("right", 20, 21)] {
+            let (sent, began) = (time(sent), time(began));
+            db.upsert_thread_message_full(
+                "t", id, None, "user", "hi", false, None, None, None, "native", Some("queue"), Some("user"), &sent, &sent,
+            )
+            .unwrap();
+            db.upsert_projection_turn(
+                "t", id, Some(id), None, "completed", &sent, Some(&sent), None, None, None, None, "[]",
+            )
+            .unwrap();
+            db.insert_thread_activity(&format!("a-{id}"), "t", Some(id), "info", "turn.started", "", "{}", None, &began)
+                .unwrap();
+        }
+        assert_eq!(db.put_messages_before_their_turns().unwrap(), 1);
+        assert_eq!(db.put_messages_before_their_turns().unwrap(), 0);
+        let messages = db.list_thread_messages_json("t").unwrap();
+        let sent = messages.iter().map(|message| message["createdAt"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(sent, [time(10), time(20)]);
+    }
+
+    #[test]
+    fn the_clock_of_a_client_does_not_move_its_messages() {
+        let at = |kind: &str, sent: &str| {
+            on_server_time(json!({ "type": kind, "createdAt": sent }))["createdAt"].as_str().unwrap().to_string()
+        };
+        let (ahead, behind) = ("2999-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+        let before = now_iso();
+        for sent in [ahead, behind] {
+            let stamped = at("thread.turn.start", sent);
+            assert!(before <= stamped && stamped <= now_iso(), "{stamped}");
+        }
+        assert!(at("thread.create", ahead) <= now_iso());
+        assert_eq!(at("thread.create", behind), behind);
+        assert_eq!(on_server_time(json!({ "type": "thread.turn.start" })), json!({ "type": "thread.turn.start" }));
     }
 
     #[tokio::test]

@@ -295,6 +295,7 @@ export function projectListDirectoriesQueryOptions(input: {
       return api.projects.listDirectories({
         cwd: input.cwd,
         includeFiles,
+        markIgnored: true,
         ...(includeHidden ? { includeHidden } : {}),
         ...(relativePath ? { relativePath } : {}),
       });

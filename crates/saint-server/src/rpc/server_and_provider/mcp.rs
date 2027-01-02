@@ -306,6 +306,7 @@ fn commit(path: &Path, change: Change) -> Result<Value, RpcError> {
     static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let failed = || RpcError::new("Cannot update saved connectors.");
     let _lock = WRITES.lock().map_err(|_| failed())?;
+    #[cfg(unix)]
     let dir = path.parent().ok_or_else(failed)?;
     let bytes = match std::fs::read(path) {
         Ok(b) => b,

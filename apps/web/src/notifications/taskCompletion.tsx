@@ -41,6 +41,7 @@ import {
 } from "./taskCompletion.logic";
 import { claimSnoozeReminder } from "./snoozeReminderReceipts";
 import { appBadgeController } from "./appBadge";
+import { serverNowMs } from "../lib/serverClock";
 
 export type BrowserNotificationPermissionState =
   | NotificationPermission
@@ -473,9 +474,9 @@ function ThreadNotifications({
   const [notificationThreadsSelector] = useState(() => createNotificationThreadsSelector());
   const threads = useStore(notificationThreadsSelector);
   const previousThreadsRef = useRef<readonly Thread[]>([]);
-  // Lazy state init: evaluated once, keeping the impure Date.now() call out
-  // of re-renders (useRef(Date.now()) re-evaluates its argument every render).
-  const [runtimeStartedAtMs] = useState(() => Date.now());
+  // Lazy state init: evaluated once, keeping the impure serverNowMs() call out
+  // of re-renders (useRef(serverNowMs()) re-evaluates its argument every render).
+  const [runtimeStartedAtMs] = useState(() => serverNowMs());
   const readyRef = useRef(false);
   const notifiedCompletionKeysRef = useRef(new Set<string>());
 

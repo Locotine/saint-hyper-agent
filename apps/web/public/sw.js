@@ -1,7 +1,7 @@
 // Saint PWA Service Worker
 // Safe shell caching only: never caches /api/*, /ws, /pair, /attachments/*, or mutations.
 const SHELL_CACHE = "saint-shell-v3";
-const ASSET_CACHE = "saint-assets-v1";
+const ASSET_CACHE = "saint-assets-v2";
 const PRECACHE_URLS = [
   "/",
   "/manifest.webmanifest",
@@ -86,7 +86,9 @@ self.addEventListener("fetch", (event) => {
         const cached = await cache.match(request);
         if (cached) return cached;
         const response = await fetch(request);
-        if (response && response.ok && response.type === "basic") {
+        // Older servers answer with the page for a file that an update removed.
+        const isPage = response?.headers.get("Content-Type")?.startsWith("text/html");
+        if (response && response.ok && response.type === "basic" && !isPage) {
           void cache.put(request, response.clone());
         }
         return response;

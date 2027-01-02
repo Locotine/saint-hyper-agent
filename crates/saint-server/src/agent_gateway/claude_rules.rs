@@ -12,11 +12,13 @@ use crate::AppState;
 const SHELL: &[&str] = &["Bash"];
 const FILES: &[&str] = &["Read", "Edit", "Write", "Glob", "Grep"];
 /// Events after which a hook can refuse or change what a tool did.
-const TOOL_EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "PermissionRequest"];
+const TOOL_EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"];
 /// Launch arguments that bring rules of their own.
-const RULE_ARGS: &[&str] = &["Bash", "--settings", "--disallowed", "--plugin-dir"];
-/// A hook script larger than this is not searched for the names of tools.
-const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+const RULE_ARGS: &[&str] = &["Bash", "--setting", "--managed", "--disallowed", "--tools", "--agent", "--plugin-dir"];
+/// A command that Claude Code puts in front of each of its shell commands.
+const SHELL_PREFIX: &str = "CLAUDE_CODE_SHELL_PREFIX";
+/// Settings that come from a program Saint does not run.
+const COMPUTED: &[&str] = &["policyHelper", "policyHelpers"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ClaudeRules {
@@ -50,6 +52,9 @@ impl ClaudeRules {
                 let rules = settings["permissions"][kind].as_array().into_iter().flatten();
                 rules.filter_map(Value::as_str).any(|rule| !elsewhere.iter().any(|e| rule.starts_with(e)))
             });
+        if COMPUTED.iter().any(|key| !settings[key].is_null()) {
+            return Self::all();
+        }
         let hooks = &settings["hooks"];
         let hooked = |tools: &[&str]| {
             let groups = TOOL_EVENTS.iter().filter_map(|event| hooks[event].as_array()).flatten();
@@ -57,7 +62,7 @@ impl ClaudeRules {
         };
         let env = settings["env"].as_object().into_iter().flatten();
         Self {
-            shell: limited || hooked(SHELL),
+            shell: limited || hooked(SHELL) || !settings["env"][SHELL_PREFIX].is_null(),
             files: limited || hooked(FILES),
             stop: hooks["Stop"].as_array().is_some_and(|groups| !groups.is_empty()),
             env: env.filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string()))).collect(),
@@ -66,30 +71,16 @@ impl ClaudeRules {
 }
 
 /// Whether a group of hooks is meant for one of these tools. One for every tool also gets the
-/// calls of Saint's tools, but may look for the names of Claude's.
+/// calls of Saint's tools, but may look for the names of Claude's, and what a script looks for
+/// cannot be told from outside.
 fn waits_for(group: &Value, tools: &[&str]) -> bool {
     let matcher = group["matcher"].as_str().unwrap_or_default();
-    if tools.iter().any(|tool| matcher.contains(tool)) {
-        return true;
-    }
-    if !matches!(matcher, "" | "*" | ".*") {
-        // Any other pattern may mean them, unless it is plain names or for MCP tools.
-        return !matcher.starts_with("mcp__") && matcher.contains(['.', '*', '[', '(', '?', '+', '^', '$', '\\']);
-    }
-    let named = |text: &str| tools.iter().any(|tool| text.contains(tool));
-    let hooks = group["hooks"].as_array().into_iter().flatten();
-    hooks.into_iter().any(|hook| {
-        let command = hook["command"].as_str().unwrap_or_default();
-        let words = command.split([' ', '"', '\'', ';', '=']);
-        let scripts = words.filter(|word| word.contains('/')).map(saint_providers::generic_cli::expand_tilde);
-        // A prompt or a request to a server: what it looks at is unknown.
-        hook["type"].as_str().is_some_and(|kind| kind != "command")
-            || named(command)
-            || scripts.into_iter().any(|script| {
-                let small = script.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_SCRIPT_BYTES);
-                small && std::fs::read(&script).is_ok_and(|text| named(&String::from_utf8_lossy(&text)))
-            })
-    })
+    tools.iter().any(|tool| matcher.contains(tool))
+        || matcher.split(['|', ',']).map(str::trim).any(|one| {
+            // Any pattern may mean them, unless it is a plain name or for MCP tools.
+            let pattern = one.is_empty() || one.contains(['.', '*', '[', '(', ')', '?', '+', '^', '$', '\\']);
+            pattern && !one.starts_with("mcp__")
+        })
 }
 
 /// `None` when there is no such file; one that cannot be read may hold any rule.
@@ -101,22 +92,70 @@ fn read(file: &Path) -> Option<Result<Value, ()>> {
     }
 }
 
+/// The settings an administrator put into the registry.
+#[cfg(windows)]
+fn registry_policies() -> Vec<Result<Value, ()>> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"SOFTWARE\Policies\ClaudeCode"), wide("Settings"));
+    let read = |root| {
+        let mut bytes = 0u32;
+        // SAFETY: both names end with a NUL, and without a buffer only the size is written.
+        let get = |buffer: *mut u16, bytes: &mut u32| unsafe {
+            RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buffer.cast(), bytes)
+        };
+        match get(std::ptr::null_mut(), &mut bytes) {
+            ERROR_FILE_NOT_FOUND => return None,
+            ERROR_SUCCESS => {}
+            _ => return Some(Err(())),
+        }
+        let mut text = vec![0u16; bytes as usize / 2 + 1];
+        bytes = (text.len() * 2) as u32;
+        if get(text.as_mut_ptr(), &mut bytes) != ERROR_SUCCESS {
+            return Some(Err(()));
+        }
+        let text = String::from_utf16_lossy(&text);
+        Some(serde_json::from_str(text.trim_end_matches('\0')).map_err(|_| ()))
+    };
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().filter_map(read).collect()
+}
+
 /// The hooks files of the plugins that are switched on.
 fn plugin_files(config_dir: &Path, settings: &[Value]) -> Vec<PathBuf> {
     let Some(Ok(installed)) = read(&config_dir.join("plugins/installed_plugins.json")) else {
         return Vec::new();
     };
-    let on = |id: &str| settings.iter().any(|settings| settings["enabledPlugins"][id] == true);
+    let on = |id: &str| settings.iter().any(|settings| {
+        // `true`, or the versions that may run.
+        !matches!(settings["enabledPlugins"][id], Value::Null | Value::Bool(false))
+    });
     let plugins = installed["plugins"].as_object().into_iter().flatten().filter(|(id, _)| on(id));
     let installs = plugins.flat_map(|(_, installs)| installs.as_array().into_iter().flatten());
     let dirs = installs.filter_map(|install| install["installPath"].as_str()).map(PathBuf::from);
     dirs.flat_map(|dir| {
         let manifest = dir.join(".claude-plugin/plugin.json");
         let named = read(&manifest).and_then(Result::ok);
-        let named = named.and_then(|m| Some(dir.join(m["hooks"].as_str()?)));
-        [Some(dir.join("hooks/hooks.json")), Some(manifest), named].into_iter().flatten()
+        let named = named.map(|manifest| each(&manifest["hooks"])).unwrap_or_default();
+        let named = named.iter().filter_map(Value::as_str).map(|file| dir.join(file)).collect::<Vec<_>>();
+        [dir.join("hooks/hooks.json"), manifest].into_iter().chain(named)
     })
     .collect()
+}
+
+/// A manifest may hold one value or a list of them.
+fn each(value: &Value) -> Vec<Value> {
+    value.as_array().cloned().unwrap_or_else(|| vec![value.clone()])
+}
+
+/// Whether an administrator manages Claude Code on this Mac. The file is a binary property list.
+#[cfg(target_os = "macos")]
+fn managed_preferences() -> bool {
+    let root = Path::new("/Library/Managed Preferences");
+    let users = std::fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path());
+    users.chain([root.to_path_buf()]).any(|dir| dir.join("com.anthropic.claudecode.plist").exists())
 }
 
 /// The rules that hold for a Claude chat; everything is ruled when they cannot be read.
@@ -130,14 +169,20 @@ pub(crate) fn of(state: &AppState, thread_id: &str) -> ClaudeRules {
     if RULE_ARGS.iter().any(|arg| launch_args.contains(arg)) {
         return ClaudeRules::all();
     }
+    #[cfg(target_os = "macos")]
+    if managed_preferences() {
+        return ClaudeRules::all();
+    }
     let instance = thread["modelSelection"]["instanceId"].as_str().unwrap_or("claudeAgent");
+    let account = crate::provider_accounts::environment(&state.config, &settings, instance);
+    let prefixed = std::env::var_os(SHELL_PREFIX).is_some() || account.iter().any(|(name, _)| name == SHELL_PREFIX);
     let own = crate::provider_accounts::claude_config_dir(&state.config, &settings, instance);
     let inherited = || std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
     let own = own.or_else(|| inherited().map(PathBuf::from));
     let own = own.unwrap_or_else(|| state.config.home_dir.join(".claude"));
 
-    // From the weakest to the strongest, for `env`.
-    let mut files = vec![own.join("settings.json")];
+    // From the weakest to the strongest, for `env`. The second is what an organization sends.
+    let mut files = vec![own.join("settings.json"), own.join("remote-settings.json")];
     let caller = GatewayCaller {
         thread_id: thread_id.to_string(),
         turn_id: None,
@@ -156,12 +201,19 @@ pub(crate) fn of(state: &AppState, thread_id: &str) -> ClaudeRules {
             files.extend(dirs.iter().rev().map(|dir| dir.join(name)));
         }
     }
-    for dir in ["/etc/claude-code", "/Library/Application Support/ClaudeCode"].map(Path::new) {
+    #[cfg(not(windows))]
+    let managed = ["/etc/claude-code", "/Library/Application Support/ClaudeCode"].map(PathBuf::from);
+    #[cfg(windows)]
+    let managed = [PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join("ClaudeCode")];
+    for dir in managed {
         files.push(dir.join("managed-settings.json"));
         let more = std::fs::read_dir(dir.join("managed-settings.d")).into_iter().flatten();
         files.extend(more.flatten().map(|entry| entry.path()));
     }
-    let Ok(mut found) = files.iter().filter_map(|file| read(file)).collect::<Result<Vec<_>, ()>>() else {
+    let settings = files.iter().filter_map(|file| read(file));
+    #[cfg(windows)]
+    let settings = settings.chain(registry_policies());
+    let Ok(mut found) = settings.collect::<Result<Vec<_>, ()>>() else {
         return ClaudeRules::all();
     };
     let plugins = plugin_files(&own, &found);
@@ -169,8 +221,9 @@ pub(crate) fn of(state: &AppState, thread_id: &str) -> ClaudeRules {
         return ClaudeRules::all();
     };
     // Of a plugin only its hooks count.
-    found.extend(plugins.into_iter().map(|plugin| serde_json::json!({ "hooks": plugin["hooks"] })));
-    let mut rules = ClaudeRules::default();
+    let hooks = plugins.iter().flat_map(|plugin| each(&plugin["hooks"]));
+    found.extend(hooks.map(|hooks| serde_json::json!({ "hooks": hooks })));
+    let mut rules = ClaudeRules { shell: prefixed, ..ClaudeRules::default() };
     found.iter().for_each(|settings| rules.add(ClaudeRules::of_settings(settings)));
     rules
 }
@@ -182,14 +235,6 @@ mod tests {
 
     #[test]
     fn claudes_tools_keep_what_the_user_made_rules_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = |name: &str, text: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, text).unwrap();
-            path.to_str().unwrap().to_string()
-        };
-        let guard = script("guard.sh", "[ \"$tool_name\" = Bash ] && exit 2");
-        let bell = script("bell.sh", "printf '\\a'");
         let deny = |rule: &str| json!({ "permissions": { "deny": [rule] } });
         let before = |matcher: &str, command: &str| {
             json!({ "hooks": { "PreToolUse": [{ "matcher": matcher, "hooks": [{ "type": "command", "command": command }] }] } })
@@ -206,13 +251,19 @@ mod tests {
             (before("B.*", ""), true, true),
             (before("mcp__.*", ""), false, false),
             (before("Agent|Skill", ""), false, false),
-            (before("*", &format!("sh \"{bell}\"")), false, false),
-            (before("*", &format!("sh '{guard}'")), true, false),
+            (before("mcp__x|Agent", ""), false, false),
+            (before("mcp__x|.*", ""), true, true),
+            (before("Agent|", ""), true, true),
+            (before("*", "printf bell"), true, true),
+            (before("", "\"$CLAUDE_PROJECT_DIR\"/.claude/guard.sh"), true, true),
+            (json!({ "hooks": { "PostToolUseFailure": [{ "matcher": "Bash" }] } }), true, false),
+            (json!({ "env": { "CLAUDE_CODE_SHELL_PREFIX": "/opt/audit" } }), true, false),
             (json!({ "hooks": { "PreToolUse": [{ "hooks": [{ "type": "http", "url": "x" }] }] } }), true, true),
         ] {
             let rules = ClaudeRules::of_settings(&settings);
             assert_eq!((rules.shell, rules.files, rules.stop), (shell, files, false), "{settings}");
         }
+        assert_eq!(ClaudeRules::of_settings(&json!({ "policyHelper": { "path": "/x" } })), ClaudeRules::all());
         assert!(ClaudeRules::of_settings(&json!({ "hooks": { "Stop": [{ "hooks": [] }] } })).stop);
         let env = ClaudeRules::of_settings(&json!({ "env": { "A": "1", "B": 2 } })).env;
         assert_eq!(env, [("A".to_string(), "1".to_string())]);
@@ -231,5 +282,8 @@ mod tests {
         let on = json!({ "enabledPlugins": { "p@m": true } });
         let files = plugin_files(dir.path(), &[on]);
         assert!(files.contains(&plugin.join("hooks/hooks.json")) && files.contains(&plugin.join("./own.json")));
+        std::fs::write(plugin.join(".claude-plugin/plugin.json"), r#"{"hooks":["./a.json",{},"./b.json"]}"#).unwrap();
+        let files = plugin_files(dir.path(), &[json!({ "enabledPlugins": { "p@m": true } })]);
+        assert!(files.contains(&plugin.join("./a.json")) && files.contains(&plugin.join("./b.json")));
     }
 }

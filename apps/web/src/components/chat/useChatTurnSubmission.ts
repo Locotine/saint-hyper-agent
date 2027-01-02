@@ -62,6 +62,7 @@ import {
 import { resolveChatPromptCaptures } from "./resolveChatPromptCaptures";
 import { useChatTurnExecution } from "./useChatTurnExecution";
 import { getThreadFromState } from "../../threadDerivation";
+import { serverNowIso } from "../../lib/serverClock";
 
 // One toast per chat: pressing Send again refreshes it instead of stacking copies.
 function notifyBlockedComposerSend(threadId: ThreadId, reason: BlockedComposerSendReason): void {
@@ -852,7 +853,7 @@ export function useChatTurnSubmission({
         composerBrowserAnnotationsSnapshot,
         messageIdForSend,
       );
-      const messageCreatedAt = new Date().toISOString();
+      const messageCreatedAt = serverNowIso();
       const outgoingTextSeed =
         messageTextForSend ||
         (composerImagesSnapshot.length > 0 ? IMAGE_ONLY_BOOTSTRAP_PROMPT : "");

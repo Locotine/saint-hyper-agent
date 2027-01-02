@@ -68,6 +68,7 @@ import { localSubagentThreadId } from "./ChatView.selectors";
 import { buildModelSelection, type ProviderModelOption } from "../providerModelOptions";
 import { resolvePromptEffortFromModelSelection } from "../lib/composerSend";
 import { autoRuntimeModeSelectionIssue } from "@saint/shared/runtimeMode";
+import { serverNowMs } from "../lib/serverClock";
 
 export const LAST_INVOKED_SCRIPT_BY_PROJECT_KEY = "saint:last-invoked-script-by-project";
 export const DISMISSED_PROVIDER_HEALTH_BANNERS_KEY = "saint:dismissed-provider-health-banners";
@@ -905,7 +906,7 @@ export function createdAtAfterProviderHandoff(input: {
     (activity) => activity.kind === "provider.handoff",
   )?.createdAt;
   return new Date(
-    Math.max(Date.now(), Date.parse(handoffCreatedAt ?? input.createdAt) + 1),
+    Math.max(serverNowMs(), Date.parse(handoffCreatedAt ?? input.createdAt) + 1),
   ).toISOString();
 }
 

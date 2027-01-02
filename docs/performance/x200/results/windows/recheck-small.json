@@ -1,0 +1,942 @@
+{
+  "label": "now",
+  "serverVersion": "2.1.4",
+  "provider": "claudeAgent",
+  "model": "claude-sonnet-5-6",
+  "effort": "medium",
+  "fake": false,
+  "suite": "833065582204eb2f",
+  "stoppedEarly": false,
+  "runs": [
+    {
+      "task": "edit-commented-config",
+      "passed": true,
+      "costUsd": 0.144566,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.8424973,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 0,
+        "cacheWrite": 35593,
+        "output": 219
+      }
+    },
+    {
+      "task": "fix-failing-test",
+      "passed": true,
+      "costUsd": 0.145174,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 4.2783576,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 0,
+        "cacheWrite": 35700,
+        "output": 237
+      }
+    },
+    {
+      "task": "answer-from-code",
+      "passed": true,
+      "costUsd": 0.0562144,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 3.0814936,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13087,
+        "output": 160
+      }
+    },
+    {
+      "task": "rename-across-files",
+      "passed": true,
+      "costUsd": 0.18868019999999996,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 7.7196516,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 35722,
+        "cacheWrite": 44215,
+        "output": 824
+      }
+    },
+    {
+      "task": "add-a-feature",
+      "passed": true,
+      "costUsd": 0.159122,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 11.885676100000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 0,
+        "cacheWrite": 35717,
+        "output": 1625
+      }
+    },
+    {
+      "task": "shop-tax-complaint",
+      "passed": true,
+      "costUsd": 0.1301104,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 20.8814392,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28531,
+        "output": 1372
+      }
+    },
+    {
+      "task": "held-template-scope",
+      "passed": true,
+      "costUsd": 0.0706584,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 8.059397400000002,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 14523,
+        "output": 1030
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-gift-wrap",
+      "passed": true,
+      "costUsd": 0.1477144,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 27.9755948,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28987,
+        "output": 2950
+      }
+    },
+    {
+      "task": "held-shop-waitlist",
+      "passed": true,
+      "costUsd": 0.1679664,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 39.936624300000005,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 29005,
+        "output": 4968
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-points-question",
+      "passed": true,
+      "costUsd": 0.1240224,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 6.146134399999996,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28889,
+        "output": 620
+      },
+      "heldOut": true
+    },
+    {
+      "task": "fix-failing-test",
+      "passed": true,
+      "costUsd": 0.0576164,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.495696800000005,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13245,
+        "output": 237
+      }
+    },
+    {
+      "task": "shop-back-after-a-break",
+      "passed": true,
+      "costUsd": 0.2408254,
+      "modelCalls": 5,
+      "toolCalls": 2,
+      "seconds": 31.58107809999999,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 264854,
+        "cacheWrite": 42904,
+        "output": 4270
+      }
+    },
+    {
+      "task": "rename-across-files",
+      "passed": true,
+      "costUsd": 0.1101885,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 8.025765499999993,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 102825,
+        "cacheWrite": 22821,
+        "output": 861
+      }
+    },
+    {
+      "task": "add-a-feature",
+      "passed": true,
+      "costUsd": 0.06918840000000001,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 9.912285400000007,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13263,
+        "output": 1387
+      }
+    },
+    {
+      "task": "edit-commented-config",
+      "passed": true,
+      "costUsd": 0.0574784,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.5416214000000035,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13138,
+        "output": 266
+      }
+    },
+    {
+      "task": "answer-from-code",
+      "passed": true,
+      "costUsd": 0.0562504,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 3.0175878999999988,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13086,
+        "output": 164
+      }
+    },
+    {
+      "task": "shop-tax-complaint",
+      "passed": true,
+      "costUsd": 0.1312624,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 20.91149770000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28714,
+        "output": 1414
+      }
+    },
+    {
+      "task": "shop-long-session",
+      "passed": true,
+      "costUsd": 0.2735663,
+      "modelCalls": 6,
+      "toolCalls": 4,
+      "seconds": 73.005394,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 328663,
+        "cacheWrite": 46034,
+        "output": 5654
+      }
+    },
+    {
+      "task": "shop-gift-wrap",
+      "passed": true,
+      "costUsd": 0.2068331,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 42.155421199999985,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 74051,
+        "cacheWrite": 41120,
+        "output": 3494
+      }
+    },
+    {
+      "task": "held-template-scope",
+      "passed": true,
+      "costUsd": 0.0698564,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 8.299531900000002,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 14340,
+        "output": 1023
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-gateway-wait",
+      "passed": true,
+      "costUsd": 0.2079849,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 61.21758260000001,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 136789,
+        "cacheWrite": 40175,
+        "output": 3359
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-waitlist",
+      "passed": true,
+      "costUsd": 0.1672204,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 39.63023920000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 29016,
+        "output": 4889
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-points-question",
+      "passed": true,
+      "costUsd": 0.1256484,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 7.299435399999988,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28888,
+        "output": 783
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-back-after-a-break",
+      "passed": true,
+      "costUsd": 0.2467271,
+      "modelCalls": 5,
+      "toolCalls": 2,
+      "seconds": 36.87587289999998,
+      "tokens": {
+        "input": 14,
+        "cacheRead": 265251,
+        "cacheWrite": 43106,
+        "output": 4775
+      }
+    },
+    {
+      "task": "fix-failing-test",
+      "passed": true,
+      "costUsd": 0.0576124,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.736766299999988,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13244,
+        "output": 237
+      }
+    },
+    {
+      "task": "rename-across-files",
+      "passed": true,
+      "costUsd": 0.0588604,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 4.116244999999996,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13266,
+        "output": 353
+      }
+    },
+    {
+      "task": "edit-commented-config",
+      "passed": true,
+      "costUsd": 0.056638400000000005,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.5309482999999893,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 12958,
+        "output": 254
+      }
+    },
+    {
+      "task": "answer-from-code",
+      "passed": true,
+      "costUsd": 0.0569764,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 3.2131270999999835,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13270,
+        "output": 163
+      }
+    },
+    {
+      "task": "add-a-feature",
+      "passed": true,
+      "costUsd": 0.1231809,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 17.875299800000008,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 58329,
+        "cacheWrite": 22865,
+        "output": 2588
+      }
+    },
+    {
+      "task": "shop-tax-complaint",
+      "passed": true,
+      "costUsd": 0.1312544,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 20.96168160000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28717,
+        "output": 1412
+      }
+    },
+    {
+      "task": "shop-long-session",
+      "passed": true,
+      "costUsd": 0.2947341,
+      "modelCalls": 8,
+      "toolCalls": 4,
+      "seconds": 56.013689299999996,
+      "tokens": {
+        "input": 20,
+        "cacheRead": 458001,
+        "cacheWrite": 46396,
+        "output": 6331
+      }
+    },
+    {
+      "task": "held-shop-gateway-wait",
+      "passed": true,
+      "costUsd": 0.2104723,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 54.1525424,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 136943,
+        "cacheWrite": 40323,
+        "output": 3547
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-gift-wrap",
+      "passed": true,
+      "costUsd": 0.2014352,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 41.33998430000001,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 74052,
+        "cacheWrite": 40033,
+        "output": 3389
+      }
+    },
+    {
+      "task": "held-template-scope",
+      "passed": true,
+      "costUsd": 0.0713924,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 9.123821999999986,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 14534,
+        "output": 1099
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-waitlist",
+      "passed": true,
+      "costUsd": 0.1596044,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 35.88358789999998,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 29007,
+        "output": 4131
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-points-question",
+      "passed": true,
+      "costUsd": 0.1236284,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 6.394984400000015,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28708,
+        "output": 653
+      },
+      "heldOut": true
+    },
+    {
+      "task": "fix-failing-test",
+      "passed": true,
+      "costUsd": 0.0576564,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.424146000000008,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13245,
+        "output": 241
+      }
+    },
+    {
+      "task": "shop-back-after-a-break",
+      "passed": true,
+      "costUsd": 0.242724,
+      "modelCalls": 6,
+      "toolCalls": 2,
+      "seconds": 31.083885900000023,
+      "tokens": {
+        "input": 18,
+        "cacheRead": 327380,
+        "cacheWrite": 42265,
+        "output": 4089
+      }
+    },
+    {
+      "task": "rename-across-files",
+      "passed": true,
+      "costUsd": 0.1087689,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 8.502438599999994,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 102549,
+        "cacheWrite": 22438,
+        "output": 875
+      }
+    },
+    {
+      "task": "edit-commented-config",
+      "passed": true,
+      "costUsd": 0.0574724,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.754090400000045,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13139,
+        "output": 265
+      }
+    },
+    {
+      "task": "answer-from-code",
+      "passed": true,
+      "costUsd": 0.056166400000000005,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 4.132594900000026,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13100,
+        "output": 150
+      }
+    },
+    {
+      "task": "add-a-feature",
+      "passed": true,
+      "costUsd": 0.1205546,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 16.267681500000005,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 58526,
+        "cacheWrite": 22911,
+        "output": 2305
+      }
+    },
+    {
+      "task": "shop-tax-complaint",
+      "passed": true,
+      "costUsd": 0.1313804,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 21.648576100000007,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28726,
+        "output": 1421
+      }
+    },
+    {
+      "task": "shop-long-session",
+      "passed": true,
+      "costUsd": 0.2788096,
+      "modelCalls": 6,
+      "toolCalls": 4,
+      "seconds": 81.00716770000005,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 329916,
+        "cacheWrite": 46591,
+        "output": 5943
+      }
+    },
+    {
+      "task": "held-shop-gateway-wait",
+      "passed": true,
+      "costUsd": 0.2113279,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 59.677344099999985,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 136959,
+        "cacheWrite": 40374,
+        "output": 3612
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-gift-wrap",
+      "passed": true,
+      "costUsd": 0.2111596,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 54.83100600000005,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 74236,
+        "cacheWrite": 40892,
+        "output": 4016
+      }
+    },
+    {
+      "task": "held-template-scope",
+      "passed": true,
+      "costUsd": 0.0726604,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 11.156133900000015,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 14356,
+        "output": 1297
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-waitlist",
+      "passed": true,
+      "costUsd": 0.1605824,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 37.213821100000004,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 29019,
+        "output": 4224
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-points-question",
+      "passed": true,
+      "costUsd": 0.1240444,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 6.766804300000018,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28707,
+        "output": 695
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-back-after-a-break",
+      "passed": true,
+      "costUsd": 0.2771516,
+      "modelCalls": 7,
+      "toolCalls": 3,
+      "seconds": 40.57283529999998,
+      "tokens": {
+        "input": 18,
+        "cacheRead": 406216,
+        "cacheWrite": 47191,
+        "output": 4773
+      }
+    },
+    {
+      "task": "fix-failing-test",
+      "passed": true,
+      "costUsd": 0.0576204,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.3314015000000365,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13246,
+        "output": 237
+      }
+    },
+    {
+      "task": "rename-across-files",
+      "passed": true,
+      "costUsd": 0.0589504,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 4.102005799999985,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13266,
+        "output": 362
+      }
+    },
+    {
+      "task": "edit-commented-config",
+      "passed": true,
+      "costUsd": 0.057456400000000005,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 3.534345900000015,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13140,
+        "output": 263
+      }
+    },
+    {
+      "task": "answer-from-code",
+      "passed": true,
+      "costUsd": 0.0563664,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 2.9677494000000295,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 13085,
+        "output": 176
+      }
+    },
+    {
+      "task": "add-a-feature",
+      "passed": true,
+      "costUsd": 0.1225903,
+      "modelCalls": 2,
+      "toolCalls": 2,
+      "seconds": 16.783364899999984,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 58523,
+        "cacheWrite": 22960,
+        "output": 2489
+      }
+    },
+    {
+      "task": "shop-tax-complaint",
+      "passed": true,
+      "costUsd": 0.1313084,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 21.00274100000004,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28713,
+        "output": 1419
+      }
+    },
+    {
+      "task": "shop-gift-wrap",
+      "passed": true,
+      "costUsd": 0.1467364,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 26.96082500000001,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28985,
+        "output": 2853
+      }
+    },
+    {
+      "task": "held-shop-gateway-wait",
+      "passed": true,
+      "costUsd": 0.210175,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 53.34484519999998,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 136570,
+        "cacheWrite": 40118,
+        "output": 3603
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-long-session",
+      "passed": true,
+      "costUsd": 0.2681986,
+      "modelCalls": 6,
+      "toolCalls": 4,
+      "seconds": 81.63605380000004,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 322886,
+        "cacheWrite": 45884,
+        "output": 5235
+      }
+    },
+    {
+      "task": "held-template-scope",
+      "passed": true,
+      "costUsd": 0.0722684,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 9.356312700000009,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 14523,
+        "output": 1191
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-back-after-a-break",
+      "passed": true,
+      "costUsd": 0.2339617,
+      "modelCalls": 5,
+      "toolCalls": 2,
+      "seconds": 29.938444200000028,
+      "tokens": {
+        "input": 14,
+        "cacheRead": 263577,
+        "cacheWrite": 42224,
+        "output": 3868
+      }
+    },
+    {
+      "task": "held-shop-points-question",
+      "passed": true,
+      "costUsd": 0.1248104,
+      "modelCalls": 1,
+      "toolCalls": 0,
+      "seconds": 6.616430999999983,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28891,
+        "output": 698
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-shop-waitlist",
+      "passed": true,
+      "costUsd": 0.1616684,
+      "modelCalls": 1,
+      "toolCalls": 1,
+      "seconds": 36.43268239999999,
+      "tokens": {
+        "input": 2,
+        "cacheRead": 22624,
+        "cacheWrite": 28823,
+        "output": 4411
+      },
+      "heldOut": true
+    },
+    {
+      "task": "shop-long-session",
+      "passed": true,
+      "costUsd": 0.2735706,
+      "modelCalls": 6,
+      "toolCalls": 4,
+      "seconds": 75.2018433000003,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 328586,
+        "cacheWrite": 46097,
+        "output": 5630
+      }
+    },
+    {
+      "task": "held-shop-gateway-wait",
+      "passed": true,
+      "costUsd": 0.209743,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 55.71495290000003,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 136870,
+        "cacheWrite": 40235,
+        "output": 3510
+      },
+      "heldOut": true
+    }
+  ]
+}

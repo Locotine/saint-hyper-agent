@@ -3,7 +3,7 @@
 //          remote host onto this computer or browser.
 // Layer: Web workspace transport
 // Exports: downloadWorkspaceFiles, canDownloadWorkspaceFiles, folderNameOfWorkspaceRoot,
-//          parentWorkspaceRoot, joinChildWorkspaceRoot
+//          parentWorkspaceRoot
 
 import type { DesktopWorkspaceDownloadResult } from "@saint/contracts";
 import { WORKSPACE_DOWNLOAD_ROUTE_PATH } from "@saint/shared/binaryTransfer";
@@ -37,18 +37,6 @@ export function parentWorkspaceRoot(cwd: string): string | null {
     return `${parent}${sep}`;
   }
   return parent;
-}
-
-export function joinChildWorkspaceRoot(cwd: string, relativeDirectory: string): string {
-  const usesBackslash = cwd.includes("\\") && !cwd.includes("/");
-  const sep = usesBackslash ? "\\" : "/";
-  const base = cwd.replace(/[\\/]+$/, "");
-  const child = relativeDirectory
-    .replace(/^[\\/]+|[\\/]+$/g, "")
-    .replaceAll("/", sep)
-    .replaceAll("\\", sep);
-  if (!child) return cwd;
-  return `${base}${sep}${child}`;
 }
 
 function downloadFileNameForEntry(

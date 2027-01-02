@@ -74,6 +74,10 @@ it("renders HTML in a sandboxed preview frame and keeps Source one click away", 
     expect(iframe.getAttribute("src")).toContain("/api/html-preview/grant-123/report%20page.html");
     expect(iframe.getAttribute("sandbox")).toContain("allow-scripts");
     expect(iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    const ownTab = page.getByRole("link", { name: "Open in new tab" }).element();
+    expect(ownTab.getAttribute("href")).toBe(iframe.getAttribute("src"));
+    expect(ownTab.getAttribute("target")).toBe("_blank");
+    expect(ownTab.getAttribute("rel")).toContain("noopener");
     expect(createHtmlPreviewGrant).toHaveBeenCalledWith({
       path: `${WORKSPACE_ROOT}/${FILE}`,
     });

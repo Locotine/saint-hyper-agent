@@ -48,11 +48,17 @@ function answer(message) {
   const task = steps.find((candidate) => text.includes(candidate.prompt));
   if (turns === 0) out({ type: "system", subtype: "init", model: "claude-fake" });
   turns += 1;
-  if (task?.solution.files) {
+  const { files = {}, edits = {} } = task?.solution ?? {};
+  if (Object.keys({ ...files, ...edits }).length > 0) {
     say([
       { type: "tool_use", id: `use-${turns}`, name: "Write", input: { file_path: "solution" } },
     ]);
-    for (const [file, content] of Object.entries(task.solution.files)) writeFileSync(file, content);
+    for (const [file, replacements] of Object.entries(edits)) {
+      const text = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+      const edited = replacements.reduce((all, [from, to]) => all.replaceAll(from, () => to), text);
+      writeFileSync(file, edited);
+    }
+    for (const [file, content] of Object.entries(files)) writeFileSync(file, content);
     const done = { type: "tool_result", tool_use_id: `use-${turns}`, content: "ok" };
     out({ type: "user", message: { role: "user", content: [done] } });
   }

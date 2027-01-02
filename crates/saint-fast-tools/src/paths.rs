@@ -31,7 +31,7 @@ pub fn normalize_workspace_path(raw: &str) -> Result<String, FastToolsError> {
         || is_windows_drive_absolute(&trimmed)
         || trimmed
             .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg == ".git")
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || is_git(seg))
     {
         return Err(FastToolsError::new(
             "escapes_workspace",
@@ -41,8 +41,16 @@ pub fn normalize_workspace_path(raw: &str) -> Result<String, FastToolsError> {
     Ok(trimmed)
 }
 
+/// Windows and macOS find the folder under any spelling.
+fn is_git(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
+/// Whether a path without links is below the root and not in a `.git` folder there.
 pub fn is_contained_path(canonical_root: &Path, candidate: &Path) -> bool {
-    candidate.starts_with(canonical_root)
+    candidate
+        .strip_prefix(canonical_root)
+        .is_ok_and(|inner| !inner.components().any(|part| part.as_os_str().to_str().is_some_and(is_git)))
 }
 
 #[derive(Debug, Clone)]

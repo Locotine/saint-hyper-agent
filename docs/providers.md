@@ -302,27 +302,35 @@ In a full-access Claude chat outside plan mode:
 - **`saint_shell` replaces Claude's Bash** for commands that Claude waits for. It runs your bash or zsh
   in its own process group with the `env` of your Claude settings, can be part of a batch, and stops
   with everything it started when the call is cancelled. Bash stays for background commands, whose
-  wake-up, panel and Stop belong to Claude Code, on Windows, and in agents you define without Saint's
-  tools.
+  wake-up, panel and Stop belong to Claude Code, and in agents you define without Saint's tools.
+- **On Windows `saint_shell` is Git Bash**, found like Claude Code finds it: `CLAUDE_CODE_GIT_BASH_PATH`,
+  the `git` on your path, then the usual folders. Without Git for Windows Claude keeps its own shell.
+  The Bash of WSL is never used, and Claude's PowerShell tool stays as it is.
 - The tools that read and edit one file also take absolute paths outside the workspace. Files in a
   `.git` folder are refused.
 - A `saint_batch` can end the turn with its `reply`, without one more model request, when a check that
-  passed followed every edit of code. Reads, failures, new diagnostics, command output, a run without
-  tests and a test that failed on purpose and did not pass afterwards always go back to Claude.
+  passed followed every edit, other than of `.md` and `.txt` files. A batch without a check can also end it
+  when it only changed data such as JSON or YAML, but not a file that decides how the project is built. A
+  command that printed nothing counts as an edit, and `node -e` or `node --check` is no check. Reads, failures, new
+  diagnostics, command output, a run without tests and a test that failed on purpose and did not pass afterwards always go back to Claude.
 - The first message of a new chat brings the text files of a small workspace (at most 60 files and
   48 KB), so Claude need not ask for them. Files that may hold a key or a password are only named.
 - `saint_run_check` with `expectFailure` proves that a new test fails before the fix.
 
 Your own rules for Claude's tools go first. Saint reads them from the user, project and managed settings
-and from enabled plugins:
+(on Windows also the `ClaudeCode` policy in the registry), what your organization sends, and enabled plugins:
 
 | Your Claude settings                                                                                                  | What Saint leaves to Claude                                      |
 | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | A denied or asked Bash or file rule, or the sandbox                                                                   | Bash, files outside the workspace; no files in the first message |
-| A tool hook for Bash, or a script that looks for that name                                                            | Bash                                                             |
-| The same for Read, Edit, Write, Glob or Grep                                                                          | Files outside the workspace; no files in the first message       |
+| A tool hook for Bash, for every tool (`*` or no matcher) or for a pattern; `CLAUDE_CODE_SHELL_PREFIX`                 | Bash                                                             |
+| The same kind of hook for Read, Edit, Write, Glob or Grep                                                             | Files outside the workspace; no files in the first message       |
 | A `Stop` hook                                                                                                         | The end of the turn, since Claude Code would skip the hook       |
 | `--settings`, `--plugin-dir`, `--disallowed…` or Bash in the launch arguments, or a settings file that cannot be read | All of these                                                     |
+| A managed profile on a Mac, or settings that a policy helper computes                                                 | All of these                                                     |
+
+Saint does not see two things: what a `SessionStart` hook writes to `CLAUDE_ENV_FILE`, and hooks that a skill or an
+agent brings in its own file.
 
 ## Keep Saint responsive
 

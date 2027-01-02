@@ -3959,6 +3959,16 @@ diffs-container {
   }
 }
 
+/* A long press on a row or tab opens its menu instead of selecting its label. */
+@media (pointer: coarse) {
+  button,
+  [role="button"] {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
 /* Prevent iOS Safari / Brave auto-zooming and web-style pinch/double-tap zoom drift in mobile/PWA. */
 @media (max-width: 767px) and (pointer: coarse),
   (display-mode: standalone) and (pointer: coarse),

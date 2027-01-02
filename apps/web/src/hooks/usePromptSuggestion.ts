@@ -7,6 +7,7 @@ import type { ThreadId, TurnId } from "@saint/contracts";
 import { useEffect, useSyncExternalStore } from "react";
 
 import { useHostHandle } from "~/hosts/hostScope";
+import { serverNowMs } from "../lib/serverClock";
 
 /** Lets a queued message or the next goal turn start first. */
 const SETTLE_MS = 1_500;
@@ -53,7 +54,7 @@ export function usePromptSuggestion(input: {
 
   useEffect(() => {
     if (!enabled || !key || !turnState || suggestionByTurn.has(key)) return;
-    if (!shouldAskForSuggestion({ turn: { state: turnState, completedAt }, now: Date.now() })) {
+    if (!shouldAskForSuggestion({ turn: { state: turnState, completedAt }, now: serverNowMs() })) {
       return;
     }
     const timer = window.setTimeout(() => {

@@ -1,0 +1,114 @@
+{
+  "label": "fixed",
+  "serverVersion": "2.1.4",
+  "provider": "claudeAgent",
+  "model": "claude-sonnet-5-6",
+  "effort": "medium",
+  "fake": false,
+  "suite": "e8b17e917e7cf699",
+  "stoppedEarly": false,
+  "runs": [
+    {
+      "task": "big-key-question",
+      "passed": true,
+      "costUsd": 0.2008303,
+      "modelCalls": 3,
+      "toolCalls": 2,
+      "seconds": 10.0289115,
+      "tokens": {
+        "input": 6,
+        "cacheRead": 128723,
+        "cacheWrite": 45324,
+        "output": 665
+      }
+    },
+    {
+      "task": "big-alias-limit",
+      "passed": true,
+      "costUsd": 0.2379032,
+      "modelCalls": 6,
+      "toolCalls": 7,
+      "seconds": 25.1664629,
+      "tokens": {
+        "input": 12,
+        "cacheRead": 322452,
+        "cacheWrite": 44041,
+        "output": 2947
+      }
+    },
+    {
+      "task": "held-big-fraction",
+      "passed": true,
+      "costUsd": 0.19250520000000004,
+      "modelCalls": 4,
+      "toolCalls": 4,
+      "seconds": 14.277539200000001,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 184072,
+        "cacheWrite": 39423,
+        "output": 1639
+      },
+      "heldOut": true
+    },
+    {
+      "task": "held-big-error-question",
+      "passed": true,
+      "costUsd": 0.1091935,
+      "modelCalls": 2,
+      "toolCalls": 1,
+      "seconds": 6.826574499999999,
+      "tokens": {
+        "input": 4,
+        "cacheRead": 66395,
+        "cacheWrite": 24384,
+        "output": 501
+      },
+      "heldOut": true
+    },
+    {
+      "task": "big-final-newline",
+      "passed": true,
+      "costUsd": 0.23460769999999995,
+      "modelCalls": 4,
+      "toolCalls": 4,
+      "seconds": 36.37703,
+      "tokens": {
+        "input": 8,
+        "cacheRead": 185177,
+        "cacheWrite": 42026,
+        "output": 4797
+      }
+    },
+    {
+      "task": "big-long-session",
+      "passed": true,
+      "costUsd": 0.33940970000000004,
+      "modelCalls": 12,
+      "toolCalls": 11,
+      "seconds": 47.874998099999985,
+      "tokens": {
+        "input": 24,
+        "cacheRead": 736557,
+        "cacheWrite": 54399,
+        "output": 4811
+      }
+    },
+    {
+      "task": "held-big-strip-comments",
+      "passed": false,
+      "failure": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+      "costUsd": 0.3970307,
+      "modelCalls": 7,
+      "toolCalls": 7,
+      "seconds": 68.3679511,
+      "tokens": {
+        "input": 14,
+        "cacheRead": 407307,
+        "cacheWrite": 65928,
+        "output": 9256
+      },
+      "heldOut": true
+    }
+  ]
+}

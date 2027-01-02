@@ -91,5 +91,13 @@ it("offers the shortcut hint, is found by the shortcuts and opens the host's thr
     to: "/$threadId",
     params: { threadId: SCOPED },
   });
+  // Two quick taps rename it, as they do for this computer's chats.
+  const row = page.getByRole("button", { name: "Open Remote chat" }).element();
+  const tap = () =>
+    row.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "touch" }));
+  tap();
+  expect(page.getByRole("dialog").elements()).toHaveLength(0);
+  tap();
+  await expect.element(page.getByRole("dialog")).toBeVisible();
   await screen.unmount();
 });

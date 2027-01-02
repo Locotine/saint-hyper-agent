@@ -261,6 +261,32 @@ impl SqliteStore {
         Ok(threads)
     }
 
+    /// Gives a message that seems younger than the turn it started the time of that turn. Earlier
+    /// servers took the time from the sender, whose clock could be ahead.
+    pub fn put_messages_before_their_turns(&self) -> Result<usize, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projection_thread_messages AS m
+             SET created_at = began.at, updated_at = began.at
+             FROM (SELECT t.thread_id, t.pending_message_id, MIN(a.created_at) AS at
+                   FROM projection_thread_activities a
+                   JOIN projection_turns t ON t.thread_id = a.thread_id AND t.turn_id = a.turn_id
+                   WHERE a.kind = 'turn.started' AND t.pending_message_id IS NOT NULL
+                   GROUP BY t.thread_id, t.pending_message_id) AS began
+             WHERE m.thread_id = began.thread_id AND m.message_id = began.pending_message_id
+               AND m.role = 'user' AND m.created_at > began.at",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE projection_turns AS t SET requested_at = began.at, started_at = began.at
+             FROM (SELECT thread_id, turn_id, MIN(created_at) AS at FROM projection_thread_activities
+                   WHERE kind = 'turn.started' GROUP BY thread_id, turn_id) AS began
+             WHERE t.thread_id = began.thread_id AND t.turn_id = began.turn_id
+               AND t.started_at > began.at",
+            [],
+        )?;
+        Ok(changed)
+    }
+
     /// The live threads that sleep, and until when.
     pub fn snoozed_threads(&self) -> Result<Vec<(String, String)>, SqliteStoreError> {
         let mut rows = self.conn.prepare(

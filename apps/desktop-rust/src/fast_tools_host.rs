@@ -611,6 +611,7 @@ mod tests {
             edits: vec![crate::fast_tools::patch::FastToolsLineEditInput {
                 start: Some(anchor_line3),
                 end: None,
+                old: None,
                 after: None,
                 before: None,
                 content: "  return x * y;".to_string(),

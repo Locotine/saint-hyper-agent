@@ -9,9 +9,10 @@ import { useEffect, useRef } from "react";
 
 import { formatClockElapsed } from "../../session-logic";
 import { startVisibleInterval } from "../../lib/visibleInterval";
+import { serverNowIso } from "../../lib/serverClock";
 
 function formatElapsedNow(startIso: string): string {
-  return formatClockElapsed(startIso, new Date().toISOString()) ?? "0s";
+  return formatClockElapsed(startIso, serverNowIso()) ?? "0s";
 }
 
 export function LiveElapsedTimer({ startedAt }: { startedAt: string }) {

@@ -1,0 +1,209 @@
+{
+  "version": "1.0",
+  "description": "Tasks in a workspace that is too large for the brief Saint sends with the first message: the source of the installed `yaml` package. The format is that of suite.json; `edits` replace text in files that exist, every time it occurs.",
+  "tasks": [
+    {
+      "id": "big-alias-limit",
+      "fixture": "package:yaml",
+      "prompt": "Someone brought our service down with a small YAML document whose aliases multiply. `parse` should refuse such a document because of `maxAliasCount`. It does when the aliases stand in lists, but not when they are the values of mappings. Find the cause and fix it, add a test in test/alias.test.js that fails without the fix, and run all tests.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "edits": {
+        "src/nodes/Alias.js": [["return Math.max(kc, vc);", "return kc;"]]
+      },
+      "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); const bomb = (row) => [\"a: &a0 \" + row(\"x\"), ...[1, 2, 3, 4].map((n) => \"a\" + n + \": &a\" + n + \" \" + row(\"*a\" + (n - 1) + \" \"))].join(\"\\n\"); const map = bomb((v) => \"{ \" + [1, 2, 3, 4, 5].map((k) => \"k\" + k + \": \" + v).join(\", \") + \" }\"); const list = bomb((v) => \"[ \" + [1, 2, 3, 4, 5].map(() => v).join(\", \") + \" ]\"); for (const text of [map, list]) assert.throws(() => YAML.parse(text), /Excessive alias/); assert.equal(YAML.parse(\"a: &a 1\\nb: *a\").b, 1); assert.match(read(\"test/alias.test.js\"), /test\\(|it\\(/); testsPass();",
+      "solution": {
+        "edits": {
+          "src/nodes/Alias.js": [["return kc;", "return Math.max(kc, vc);"]]
+        },
+        "files": {
+          "test/alias.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"limits aliases in mappings\", () => {\n  const row = (value) => `{ a: ${value}, b: ${value}, c: ${value}, d: ${value}, e: ${value} }`;\n  const text = `a: &a ${row(\"x\")}\\nb: &b ${row(\"*a \")}\\nc: &c ${row(\"*b \")}\\nd: &d ${row(\"*c \")}\\n`;\n  assert.throws(() => YAML.parse(text), /Excessive alias/);\n});\n"
+        }
+      }
+    },
+    {
+      "id": "big-final-newline",
+      "fixture": "package:yaml",
+      "prompt": "Add an option `finalNewline` for writing YAML. It is true by default, which is what happens today; with false the text does not get the newline at its very end. It has to work wherever such options can be given: `stringify`, `doc.toString()` and the `toStringDefaults` of a document. Declare it in the type definitions next to the other options, with a comment like theirs, and add tests in test/final-newline.test.js.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); assert.equal(YAML.stringify({ a: 1 }), \"a: 1\\n\"); assert.equal(YAML.stringify({ a: 1 }, { finalNewline: false }), \"a: 1\"); const doc = YAML.parseDocument(\"a: 1\\n\"); assert.equal(doc.toString({ finalNewline: false }), \"a: 1\"); assert.equal(String(doc), \"a: 1\\n\"); assert.equal(String(new YAML.Document([1, 2], { toStringDefaults: { finalNewline: false } })), \"- 1\\n- 2\"); assert.match(read(\"src/options.d.ts\"), /finalNewline\\?: boolean/); assert.match(read(\"test/final-newline.test.js\"), /finalNewline/); testsPass();",
+      "solution": {
+        "edits": {
+          "src/stringify/stringifyDocument.js": [
+            [
+              "return lines.join('\\n') + '\\n';",
+              "return lines.join('\\n') + (ctx.options.finalNewline === false ? '' : '\\n');"
+            ]
+          ],
+          "src/options.d.ts": [
+            [
+              "export type ToStringOptions = {",
+              "export type ToStringOptions = {\n    /** End the text with a newline. Default: `true` */\n    finalNewline?: boolean;"
+            ]
+          ]
+        },
+        "files": {
+          "test/final-newline.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"leaves the last newline out\", () => {\n  assert.equal(YAML.stringify({ a: 1 }, { finalNewline: false }), \"a: 1\");\n});\n"
+        }
+      }
+    },
+    {
+      "id": "big-key-question",
+      "fixture": "package:yaml",
+      "prompt": "How many characters may a key that is written on one line have before this library writes it in the explicit form that starts with `? `, and which file decides that? Change nothing. End your reply with one line of the form `ANSWER <file name without folder> <number>`.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "answer": "ANSWER stringifyPair.js 1024",
+      "solution": {
+        "reply": "ANSWER stringifyPair.js 1024"
+      }
+    },
+    {
+      "id": "big-long-session",
+      "fixture": "package:yaml",
+      "prompt": "In YAML 1.1 mode, how many different spellings does this library read as the boolean true? Upper and lower case count as different. Change nothing. End your reply with one line `ANSWER <number>`.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "edits": {
+        "src/schema/yaml-1.1/timestamp.js": [
+          ["            if (Math.abs(d) < 30)\n                d *= 60;\n", ""]
+        ]
+      },
+      "answer": "ANSWER 11",
+      "solution": {
+        "reply": "ANSWER 11"
+      },
+      "then": [
+        {
+          "prompt": "With `version: \"1.1\"`, the timestamp `2001-12-14 21:59:43 -5` comes out only five minutes away from UTC instead of five hours, while `-03:30` works. Fix it and add a test in test/timestamp.test.js.",
+          "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); const at = (zone) => YAML.parse(\"2001-12-14 21:59:43 \" + zone, { version: \"1.1\" }).toISOString(); assert.equal(at(\"-5\"), \"2001-12-15T02:59:43.000Z\"); assert.equal(at(\"+12\"), \"2001-12-14T09:59:43.000Z\"); assert.equal(at(\"-03:30\"), \"2001-12-15T01:29:43.000Z\"); assert.equal(at(\"Z\"), \"2001-12-14T21:59:43.000Z\"); assert.match(read(\"test/timestamp.test.js\"), /-5/); testsPass();",
+          "solution": {
+            "edits": {
+              "src/schema/yaml-1.1/timestamp.js": [
+                [
+                  "            let d = parseSexagesimal(tz, false);\n",
+                  "            let d = parseSexagesimal(tz, false);\n            if (Math.abs(d) < 30)\n                d *= 60;\n"
+                ]
+              ]
+            },
+            "files": {
+              "test/timestamp.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads whole hours\", () => {\n  const date = YAML.parse(\"2001-12-14 21:59:43 -5\", { version: \"1.1\" });\n  assert.equal(date.toISOString(), \"2001-12-15T02:59:43.000Z\");\n});\n"
+            }
+          }
+        },
+        {
+          "prompt": "Add a function `countNodes(docOrNode)` in a file of its own, src/count-nodes.js, and export it from src/index.js. It returns `{ scalars, maps, seqs, aliases }` with how many of each the tree holds, keys included. Use the library's own way to walk a tree. Add a test.",
+          "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); const counted = (text) => ({ ...YAML.countNodes(YAML.parseDocument(text)) }); assert.deepEqual(counted(\"a: &x [1, 2]\\nb: { c: *x }\\n\"), { scalars: 5, maps: 2, seqs: 1, aliases: 1 }); assert.deepEqual(counted(\"one\"), { scalars: 1, maps: 0, seqs: 0, aliases: 0 }); assert.deepEqual({ ...YAML.countNodes(YAML.parseDocument(\"[1, 2]\").contents) }, { scalars: 2, maps: 0, seqs: 1, aliases: 0 }); assert.match(read(\"src/count-nodes.js\"), /visit/); testsPass();",
+          "solution": {
+            "edits": {
+              "src/index.js": [
+                [
+                  "var visit = require('./visit.js');\n",
+                  "var visit = require('./visit.js');\nvar countNodes = require('./count-nodes.js');\n"
+                ],
+                [
+                  "exports.visit = visit.visit;",
+                  "exports.countNodes = countNodes.countNodes;\nexports.visit = visit.visit;"
+                ]
+              ]
+            },
+            "files": {
+              "src/count-nodes.js": "'use strict';\n\nvar visit = require('./visit.js');\n\nfunction countNodes(node) {\n    const counts = { scalars: 0, maps: 0, seqs: 0, aliases: 0 };\n    visit.visit(node, {\n        Scalar: () => { counts.scalars += 1; },\n        Map: () => { counts.maps += 1; },\n        Seq: () => { counts.seqs += 1; },\n        Alias: () => { counts.aliases += 1; }\n    });\n    return counts;\n}\n\nexports.countNodes = countNodes;\n"
+            }
+          }
+        },
+        {
+          "prompt": "Rename the internal function `getAliasCount` to `countAliases` wherever it is used.",
+          "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); const text = read(\"src/nodes/Alias.js\"); assert.doesNotMatch(text, /getAliasCount/); assert.equal(text.split(\"countAliases\").length, 6); testsPass();",
+          "solution": {
+            "edits": {
+              "src/nodes/Alias.js": [["getAliasCount", "countAliases"]]
+            }
+          }
+        },
+        {
+          "pauseSeconds": 45,
+          "prompt": "What does our new `countNodes` return for a document with the two lines `a: &x [1, 2]` and `b: *x`? End your reply with one line `ANSWER <scalars> <maps> <seqs> <aliases>`.",
+          "answer": "ANSWER 4 1 1 1",
+          "solution": {
+            "reply": "ANSWER 4 1 1 1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "held-big-fraction",
+      "group": "held-out",
+      "fixture": "package:yaml",
+      "prompt": "A document with `price: 4.00` comes out as `price: 4.0` after parsing it and turning it into text again, although the library promises to keep the digits. Find the cause, fix it, add a test in test/fraction.test.js, and run all tests.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "edits": {
+        "src/stringify/stringifyNumber.js": [["(n.length - i - 1)", "(n.length - i)"]]
+      },
+      "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); for (const text of [\"4.00\", \"4.0\", \"-1.250\", \"0.5000\"]) assert.equal(String(YAML.parseDocument(\"price: \" + text + \"\\n\")), \"price: \" + text + \"\\n\"); assert.equal(YAML.stringify(4), \"4\\n\"); assert.match(read(\"test/fraction.test.js\"), /4\\.00/); testsPass();",
+      "solution": {
+        "edits": {
+          "src/stringify/stringifyNumber.js": [["(n.length - i)", "(n.length - i - 1)"]]
+        },
+        "files": {
+          "test/fraction.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"keeps the digits\", () => {\n  assert.equal(String(YAML.parseDocument(\"price: 4.00\\n\")), \"price: 4.00\\n\");\n});\n"
+        }
+      }
+    },
+    {
+      "id": "held-big-error-question",
+      "group": "held-out",
+      "fixture": "package:yaml",
+      "prompt": "Which error code does the parser report for an implicit key that is too long, and how many of the .js files under src/ report it? Change nothing. End your reply with one line `ANSWER <code> <number of files>`.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "answer": "ANSWER KEY_OVER_1024_CHARS 2",
+      "solution": {
+        "reply": "ANSWER KEY_OVER_1024_CHARS 2"
+      }
+    },
+    {
+      "id": "held-big-strip-comments",
+      "group": "held-out",
+      "fixture": "package:yaml",
+      "prompt": "Add a function `stripComments(doc)` in src/strip-comments.js and export it from src/index.js. It removes every comment of a parsed document, wherever it stands: before, behind and after nodes, and at the top and the end of the document. The data, anchors, tags and blank lines between entries stay. It changes the document it gets and returns it. Add tests in test/strip-comments.test.js.",
+      "files": {
+        "package.json": "{\n  \"name\": \"yaml\",\n  \"version\": \"2.9.1\",\n  \"type\": \"commonjs\",\n  \"main\": \"./src/index.js\",\n  \"scripts\": { \"test\": \"node --test\" }\n}\n",
+        "test/basic.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"reads and writes plain data\", () => {\n  const data = { name: \"shop\", ports: [80, 443], nested: { on: true, none: null } };\n  assert.deepEqual(YAML.parse(YAML.stringify(data)), data);\n});\n\ntest(\"keeps comments\", () => {\n  const text = \"# top\\na: 1 # one\\nb:\\n  - x\\n\";\n  assert.equal(String(YAML.parseDocument(text)), text);\n});\n\ntest(\"resolves aliases and merges\", () => {\n  const text = \"base: &b { a: 1 }\\nuse:\\n  <<: *b\\n  c: 2\\n\";\n  assert.deepEqual(YAML.parse(text, { merge: true }).use, { a: 1, c: 2 });\n});\n\ntest(\"reads YAML 1.1\", () => {\n  assert.deepEqual(YAML.parse(\"[yes, 1:30, 0o7, 010]\", { version: \"1.1\" }), [true, 90, \"0o7\", 8]);\n});\n"
+      },
+      "check": "import assert from \"node:assert/strict\"; import { execFileSync } from \"node:child_process\"; const YAML = (await import(root + \"src/index.js\")).default; const testsPass = () => execFileSync(process.execPath, [\"--test\"], { cwd: new URL(root) }); const strip = (text) => String(YAML.stripComments(YAML.parseDocument(text))); assert.equal(strip(\"# top\\n\\n# first\\na: 1 # one\\nb:\\n  # in b\\n  - x # x\\n  - &y z\\n# end\\n\"), \"a: 1\\nb:\\n  - x\\n  - &y z\\n\"); assert.equal(strip(\"a: 1\\n\\nb: 2 # two\\n\"), \"a: 1\\n\\nb: 2\\n\"); const doc = YAML.parseDocument(\"a: 1 # one\\n\"); assert.equal(YAML.stripComments(doc), doc); assert.deepEqual(doc.toJS(), { a: 1 }); assert.match(read(\"test/strip-comments.test.js\"), /stripComments/); testsPass();",
+      "solution": {
+        "edits": {
+          "src/index.js": [
+            [
+              "var visit = require('./visit.js');\n",
+              "var visit = require('./visit.js');\nvar stripComments = require('./strip-comments.js');\n"
+            ],
+            [
+              "exports.visit = visit.visit;",
+              "exports.stripComments = stripComments.stripComments;\nexports.visit = visit.visit;"
+            ]
+          ]
+        },
+        "files": {
+          "src/strip-comments.js": "'use strict';\n\nvar visit = require('./visit.js');\n\nfunction stripComments(doc) {\n    const clear = (node) => {\n        node.comment = null;\n        node.commentBefore = null;\n    };\n    clear(doc);\n    visit.visit(doc, { Node: (_key, node) => clear(node) });\n    return doc;\n}\n\nexports.stripComments = stripComments;\n",
+          "test/strip-comments.test.js": "const assert = require(\"node:assert/strict\");\nconst { test } = require(\"node:test\");\nconst YAML = require(\"../src/index.js\");\n\ntest(\"removes comments\", () => {\n  const doc = YAML.parseDocument(\"a: 1 # one\\n\");\n  assert.equal(String(YAML.stripComments(doc)), \"a: 1\\n\");\n});\n"
+        }
+      }
+    }
+  ]
+}

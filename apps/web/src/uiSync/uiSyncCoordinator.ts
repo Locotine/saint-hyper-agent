@@ -723,10 +723,9 @@ function applyRemoteOpsToLocalStores(
           }
           break;
         }
-        case "drafts.setQueuedTurns": {
-          useUiSyncPresenceStore.getState().setRemoteQueuedTurns(op.scopedThreadId, op.turns);
+        case "drafts.setQueuedTurns":
+          // The coordinator keeps the server's queues and sorts out whose they are.
           break;
-        }
       }
     }
   });
@@ -848,11 +847,16 @@ export function startUiSyncCoordinator(): {
     })),
   });
 
-  /** Shows what other devices queued, and corrects the server's copy of this device's queue. */
-  const applyServerQueuedTurns = (
-    server: UiSyncState["drafts"]["queuedTurnsByThreadId"],
-    presences: Extract<UiSyncStreamEvent, { type: "snapshot" }>["presences"],
-  ) => {
+  let serverQueuedTurns: UiSyncState["drafts"]["queuedTurnsByThreadId"] = {};
+  let firstSeenAt: ReadonlyMap<string, string> | null = null;
+
+  /**
+   * Shows what other devices queued, and corrects the server's copy of this device's queue. Runs
+   * again when a device comes or goes, because that decides whose message a queued one is.
+   */
+  const applyServerQueuedTurns = () => {
+    const { presences } = useUiSyncPresenceStore.getState();
+    firstSeenAt ??= new Map(presences.map((p) => [p.clientId, p.updatedAt]));
     const localIdsByThreadId = new Map(
       Object.entries(useComposerDraftStore.getState().draftsByThreadId).map(([id, draft]) => [
         id,
@@ -860,9 +864,10 @@ export function startUiSyncCoordinator(): {
       ]),
     );
     const { foreign, staleThreadIds } = reconcileQueuedTurns({
-      server,
+      server: serverQueuedTurns,
       localIdsByThreadId,
       presences,
+      firstSeenAt,
       selfClientId,
       isEarlierSelf: isEarlierUiSyncClientId,
     });
@@ -874,6 +879,7 @@ export function startUiSyncCoordinator(): {
     if (disposed) return;
     if (event.type === "presenceUpdated") {
       useUiSyncPresenceStore.getState().setPresences(event.presences);
+      if (hasInitialSnapshot) applyServerQueuedTurns();
       return;
     }
     if (event.type === "snapshot") {
@@ -901,15 +907,22 @@ export function startUiSyncCoordinator(): {
         if (event.state.sidebar.learnAutomationIds === undefined && lessons.length > 0) {
           sendOps([{ kind: "sidebar.patch", patch: { learnAutomationIds: lessons } }]);
         }
-        applyServerQueuedTurns(event.state.drafts.queuedTurnsByThreadId, event.presences);
+        serverQueuedTurns = event.state.drafts.queuedTurnsByThreadId;
+        applyServerQueuedTurns();
       }
       pushPresence();
       return;
     }
     if (event.type === "opsApplied") {
-      if (event.originClientId === selfClientId) return;
-      applyRemoteOpsToLocalStores(event.ops, event.originClientId, selfClientId);
-      captureLocalBaselines();
+      const queueOps = event.ops.filter((op) => op.kind === "drafts.setQueuedTurns");
+      for (const op of queueOps) {
+        serverQueuedTurns = { ...serverQueuedTurns, [op.scopedThreadId]: op.turns };
+      }
+      if (event.originClientId !== selfClientId) {
+        applyRemoteOpsToLocalStores(event.ops, event.originClientId, selfClientId);
+        captureLocalBaselines();
+      }
+      if (queueOps.length > 0 && hasInitialSnapshot) applyServerQueuedTurns();
     }
   };
 

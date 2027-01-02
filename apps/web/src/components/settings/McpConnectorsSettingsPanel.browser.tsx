@@ -4,6 +4,7 @@ import "../../index.css";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
+import { signInReturnsElsewhere } from "./McpConnectorConnectDialog";
 import { McpConnectorsSettingsPanel } from "./McpConnectorsSettingsPanel";
 
 const api = vi.hoisted(() => ({
@@ -58,6 +59,9 @@ it.each(["slack", null])(
       await expect
         .poll(() => api.connectMcpConnector.mock.calls.at(-1)?.[0])
         .toEqual(presetId ? { presetId } : { url: "https://example.com/mcp", name });
+      await expect
+        .element(screen.getByRole("link", { name: "Open the sign-in page" }))
+        .toHaveAttribute("href", "https://example.com/authorize");
     } finally {
       await screen.unmount();
       queryClient.clear();
@@ -65,3 +69,13 @@ it.each(["slack", null])(
     }
   },
 );
+
+it("knows when the sign-in page would return to a phone instead of this computer", () => {
+  const signIn = (redirect: string) =>
+    `https://example.com/authorize?redirect_uri=${encodeURIComponent(redirect)}`;
+  const loopback = signIn("http://127.0.0.1:5999/oauth/mcp/callback");
+  expect(signInReturnsElsewhere(loopback, "192.168.1.4")).toBe(true);
+  expect(signInReturnsElsewhere(loopback, "localhost")).toBe(false);
+  const network = signIn("http://192.168.1.4:5999/oauth/mcp/callback");
+  expect(signInReturnsElsewhere(network, "192.168.1.4")).toBe(false);
+});

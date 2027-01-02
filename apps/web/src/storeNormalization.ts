@@ -50,6 +50,7 @@ import type {
   ThreadShell,
   ThreadTurnState,
 } from "./types";
+import { serverNowMs } from "./lib/serverClock";
 
 type ReadModelProject = OrchestrationReadModel["projects"][number];
 type ReadModelSpace = OrchestrationReadModel["spaces"][number];
@@ -757,7 +758,7 @@ function shouldRetainLiveUserMessageForHotPath(
   }
   const createdAtMs = Date.parse(message.createdAt);
   return (
-    Number.isFinite(createdAtMs) && Date.now() - createdAtMs <= LOCAL_USER_MESSAGE_RETENTION_MS
+    Number.isFinite(createdAtMs) && serverNowMs() - createdAtMs <= LOCAL_USER_MESSAGE_RETENTION_MS
   );
 }
 

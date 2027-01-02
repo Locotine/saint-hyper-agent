@@ -34,11 +34,11 @@ const LOOK_AT_REST: Duration = Duration::from_secs(2);
 /// Whether this chat runs its commands here. Claude's own Bash follows rules this tool cannot, so
 /// a user who set any for it keeps it.
 pub(crate) fn offered(state: &AppState, caller: &GatewayCaller) -> bool {
-    // Windows sessions keep the shell Claude Code finds there.
-    cfg!(unix)
-        && caller.workspace_write
-        && browser_tools::provider_of(state, caller).as_deref() == Some("claudeAgent")
-        && !claude_rules::of(state, &caller.thread_id).shell
+    if !caller.workspace_write || browser_tools::provider_of(state, caller).as_deref() != Some("claudeAgent") {
+        return false;
+    }
+    let rules = claude_rules::of(state, &caller.thread_id);
+    !rules.shell && shell(&rules.env).is_some()
 }
 
 struct Ran {
@@ -65,7 +65,9 @@ impl Drop for Running {
 }
 
 /// The user's shell when it reads commands like Claude's Bash does.
-fn shell() -> PathBuf {
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn shell(_env: &[(String, String)]) -> Option<PathBuf> {
     let own = std::env::var_os("SHELL").map(PathBuf::from);
     let fits = |path: &PathBuf| {
         let name = path.file_name().and_then(|name| name.to_str());
@@ -73,7 +75,67 @@ fn shell() -> PathBuf {
     };
     own.filter(fits)
         .or_else(|| saint_providers::generic_cli::resolve_binary_path("bash"))
-        .unwrap_or_else(|| PathBuf::from("/bin/sh"))
+        .or_else(|| Some(PathBuf::from("/bin/sh")))
+}
+
+/// Git Bash, where Claude Code looks for it. The `bash` on the path may be the one of WSL, which
+/// is another computer with other files.
+#[cfg(windows)]
+fn shell(env: &[(String, String)]) -> Option<PathBuf> {
+    const CHOSEN: &str = "CLAUDE_CODE_GIT_BASH_PATH";
+    // It starts `usr/bin/bash.exe` with the programs of Git Bash on its path.
+    let bash_of = |root: &Path| {
+        let bash = root.join("bin/bash.exe");
+        (bash.is_file() && root.join("usr/bin/bash.exe").is_file()).then_some(bash)
+    };
+    // From `cmd/git.exe`, `mingw64/bin/git.exe`, `bin/bash.exe` or `usr/bin/bash.exe`.
+    let around = |program: PathBuf| program.ancestors().skip(2).take(2).find_map(bash_of);
+    let chosen = env.iter().rev().find(|(name, _)| name == CHOSEN).map(|(_, path)| path.into());
+    let chosen = chosen.or_else(|| std::env::var_os(CHOSEN)).map(PathBuf::from);
+    if let Some(chosen) = chosen.filter(|path| path.is_file()) {
+        return around(chosen);
+    }
+    let folder = |(name, below): &(&str, &str)| {
+        let dir = PathBuf::from(std::env::var_os(name)?);
+        bash_of(&dir.join(below))
+    };
+    saint_providers::generic_cli::resolve_binary_path("git").and_then(around).or_else(|| {
+        [("ProgramFiles", "Git"), ("LOCALAPPDATA", "Programs/Git")].iter().find_map(folder)
+    })
+}
+
+/// A path as Git Bash prints it (`/c/work`) the way Windows knows it (`C:/work`).
+pub(super) fn windows_path(path: &str) -> Option<String> {
+    let mut chars = path.strip_prefix('/')?.chars();
+    let drive = chars.next().filter(|_| cfg!(windows)).filter(char::is_ascii_alphabetic)?;
+    let rest = chars.as_str();
+    (rest.is_empty() || rest.starts_with('/')).then(|| {
+        format!("{}:/{}", drive.to_ascii_uppercase(), rest.trim_start_matches('/'))
+    })
+}
+
+/// The command in a file. A Windows command line holds half as much as a command may have, and
+/// Git Bash would take quotes and wildcards in it apart by rules of its own.
+#[cfg(windows)]
+struct Script(PathBuf);
+
+#[cfg(windows)]
+impl Script {
+    /// Reads the file at once, so nothing the command leaves running needs it.
+    const RUN: &str = r#"saint_command=$(<"$1"); shift; eval "$saint_command""#;
+
+    fn new(command: &str) -> std::io::Result<Self> {
+        let script = Self(std::env::temp_dir().join(format!("saint-shell-{}.sh", uuid::Uuid::new_v4())));
+        std::fs::write(&script.0, command)?;
+        Ok(script)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Script {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 async fn execute(
@@ -88,9 +150,12 @@ async fn execute(
     // both streams keep their order in it.
     let path = std::env::temp_dir().join(format!("saint-shell-{}", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).append(true).read(true);
+    options.create_new(true).read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(options.append(true), 0o600);
+    // Git Bash writes nothing at all to a file it may only append to.
+    #[cfg(windows)]
+    options.write(true);
     let written = options.open(&path).map_err(failed)?;
     let output = std::fs::File::open(&path);
     // Only the open files need it.
@@ -98,19 +163,25 @@ async fn execute(
     let mut output = output.map_err(failed)?;
     let left = written.try_clone().map_err(failed)?;
 
-    let mut cmd = crate::provider_runtime::build_spawn_command(&shell());
+    let rules = claude_rules::of(state, thread_id);
+    let shell = shell(&rules.env).ok_or("Git Bash was not found. Use your own shell.")?;
+    let mut cmd = crate::provider_runtime::build_spawn_command(&shell);
     let settings = crate::rpc::server_and_provider::load_settings(state);
     let thread = super::require_thread_shell(state, thread_id)?;
     let instance = thread["modelSelection"]["instanceId"].as_str().unwrap_or("claudeAgent");
     cmd.envs(crate::provider_accounts::environment(&state.config, &settings, instance));
-    cmd.envs(claude_rules::of(state, thread_id).env);
+    cmd.envs(rules.env);
     cmd.envs(state.gitlab_auth.child_env_for_scope(None).await);
     // What Claude Code sets for its Bash: programs look for the first, and nobody can answer an
     // editor.
     cmd.env("CLAUDECODE", "1").env("GIT_EDITOR", "true");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(cwd)
+    #[cfg(not(windows))]
+    cmd.arg("-c").arg(command);
+    #[cfg(windows)]
+    let script = Script::new(command).map_err(failed)?;
+    #[cfg(windows)]
+    cmd.args(["-c", Script::RUN, "bash"]).arg(&script.0);
+    cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(written.try_clone().map_err(failed)?)
         .stderr(written)
@@ -140,10 +211,15 @@ async fn execute(
     };
     // What a finished command left running goes on, like after Bash.
     running.ended = status.is_some();
-    drop(running);
     #[cfg(unix)]
     if let Some(group) = group.filter(|_| status.is_some()) {
-        keep_small(left, group);
+        // SAFETY: signal 0 only asks whether the process group still has a member.
+        keep_small(left, move || unsafe { libc::killpg(group, 0) } == 0);
+    }
+    // Its job ends with the last handle to it, and with the job everything in it.
+    #[cfg(windows)]
+    if running.ended && running.tree.has_members() {
+        keep_small(left, move || running.tree.has_members());
     }
     let output = tokio::task::spawn_blocking(move || read_ends(&mut output)).await;
     Ok(Ran {
@@ -155,13 +231,12 @@ async fn execute(
 
 /// Empties the file whenever what a finished command left running has filled it: nobody reads it
 /// any more, and it has no name by which the user could find it.
-#[cfg(unix)]
-fn keep_small(file: std::fs::File, group: i32) {
+fn keep_small(mut file: std::fs::File, goes_on: impl Fn() -> bool + Send + 'static) {
     tokio::spawn(async move {
-        // SAFETY: signal 0 only asks whether the process group still has a member.
-        while unsafe { libc::killpg(group, 0) } == 0 {
+        while goes_on() {
             if file.metadata().is_ok_and(|file| file.len() > MAX_OUTPUT_BYTES) {
-                let _ = file.set_len(0);
+                // On Windows the command writes where this handle, a copy of its own, stands.
+                let _ = file.set_len(0).and_then(|()| file.rewind());
             }
             tokio::time::sleep(LOOK_AT_REST).await;
         }
@@ -185,8 +260,9 @@ fn read_ends(file: &mut std::fs::File) -> std::io::Result<String> {
 }
 
 fn directory(root: &str, cwd: Option<String>) -> Result<PathBuf, ToolFailure> {
+    let cwd = cwd.map(|cwd| windows_path(&cwd).unwrap_or(cwd));
     let dir = Path::new(root).join(cwd.as_deref().unwrap_or_default());
-    let found = std::fs::canonicalize(&dir).ok().filter(|dir| dir.is_dir());
+    let found = crate::client_access::real_path(&dir).filter(|dir| dir.is_dir());
     found.ok_or_else(|| format!("Directory \"{}\" does not exist.", dir.display()).into())
 }
 
@@ -248,6 +324,6 @@ pub(super) fn plain(outcome: ToolResult) -> Value {
     answer
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "shell_tool_tests.rs"]
 mod tests;

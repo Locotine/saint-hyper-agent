@@ -26,12 +26,14 @@ import { readableBrandColor } from "~/lib/brandIcons";
 import { mcpConnectorsQueryOptions } from "~/lib/mcpConnectorsReactQuery";
 import { ArrowUpRightIcon } from "~/lib/icons";
 import { projectApiFor, withHostKey } from "~/lib/projectReactQuery";
+import { isLoopbackHostname } from "~/lib/loopbackHostname";
 import { hostTunnelOrigin } from "~/lib/wsHttpUrl";
 import { useHostId } from "~/hosts/hostScope";
 import { ensureLocalNativeApi } from "~/nativeApi";
 
 import { mcpConnectorArtwork } from "./McpConnectorGlyph";
 import { SettingsCard } from "./SettingsPanelPrimitives";
+import { serverNowMs } from "~/lib/serverClock";
 
 /** Stop waiting for the browser sign-in after the server forgets the attempt. */
 const SIGN_IN_TIMEOUT_MS = 10 * 60_000;
@@ -67,6 +69,23 @@ function ConsentSection(props: { title: string; children: React.ReactNode }) {
   );
 }
 
+/**
+ * Whether the sign-in page would send this browser to its own loopback address, where no Saint
+ * runs: a phone that opened the app over the network.
+ */
+export function signInReturnsElsewhere(authorizationUrl: string, pageHostname: string): boolean {
+  try {
+    const redirect = new URL(authorizationUrl).searchParams.get("redirect_uri");
+    return (
+      redirect !== null &&
+      isLoopbackHostname(new URL(redirect).hostname) &&
+      !isLoopbackHostname(pageHostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isTargetConnected(
   connectors: ReadonlyArray<McpConnector> | undefined,
   target: McpConnectorTarget,
@@ -96,6 +115,7 @@ export function McpConnectorConnectDialog(props: {
   const [error, setError] = useState<string | null>(null);
   // Set once the browser sign-in starts; the list is polled until it lands.
   const [waitingSince, setWaitingSince] = useState<number | null>(null);
+  const [signInUrl, setSignInUrl] = useState<string | null>(null);
   // The user's own OAuth app, asked for up front (Slack) or after the server
   // turns out not to register clients itself.
   const [askForOwnApp, setAskForOwnApp] = useState(false);
@@ -154,7 +174,7 @@ export function McpConnectorConnectDialog(props: {
         setWaitingSince(null);
         setError(`The sign-in to ${target.name} timed out. Try again.`);
       },
-      Math.max(0, waitingSince + SIGN_IN_TIMEOUT_MS - Date.now()),
+      Math.max(0, waitingSince + SIGN_IN_TIMEOUT_MS - serverNowMs()),
     );
     return () => window.clearTimeout(timer);
   }, [listQuery.data, onConnected, target, waitingSince]);
@@ -162,7 +182,7 @@ export function McpConnectorConnectDialog(props: {
   const start = async () => {
     if (!target) return;
     setError(null);
-    const startedAt = Date.now();
+    const startedAt = serverNowMs();
     try {
       const result = await connectMutation.mutateAsync(target);
       if (result.connector) {
@@ -170,6 +190,16 @@ export function McpConnectorConnectDialog(props: {
         return;
       }
       if (result.authorizationUrl) {
+        if (
+          !window.desktopBridge &&
+          signInReturnsElsewhere(result.authorizationUrl, window.location.hostname)
+        ) {
+          setError(
+            `Connect ${target.name} on the computer that runs Saint. Its sign-in page can only return there. Afterwards it also works here.`,
+          );
+          return;
+        }
+        setSignInUrl(result.authorizationUrl);
         setWaitingSince(startedAt);
         await ensureLocalNativeApi().shell.openExternal(result.authorizationUrl);
       }
@@ -354,6 +384,20 @@ export function McpConnectorConnectDialog(props: {
               {waitingSince !== null ? (
                 <p className="text-center text-ui-sm text-muted-foreground">
                   Finish signing in in your browser. This updates on its own.
+                  {signInUrl && !window.desktopBridge ? (
+                    // Browsers may block a tab that opens after a wait, so offer a plain link.
+                    <>
+                      {" "}
+                      <a
+                        href={signInUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="rounded-sm text-foreground underline decoration-muted-foreground/40 underline-offset-[3px] hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring"
+                      >
+                        Open the sign-in page
+                      </a>
+                    </>
+                  ) : null}
                 </p>
               ) : null}
             </div>

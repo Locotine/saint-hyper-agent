@@ -242,7 +242,10 @@ export function SidebarArchivedHubs<Id extends string>(props: {
               <SidebarMenuSubButton
                 render={<div role="button" tabIndex={0} />}
                 size="sm"
-                className={cn("text-muted-foreground", SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME)}
+                className={cn(
+                  "text-muted-foreground max-md:pr-24 pointer-coarse:pr-24",
+                  SIDEBAR_ROW_LABEL_TEXT_CLASS_NAME,
+                )}
                 aria-label={`Archived hub ${hub.label}`}
                 onContextMenu={(event) => {
                   event.preventDefault();
@@ -256,7 +259,8 @@ export function SidebarArchivedHubs<Id extends string>(props: {
                 type="button"
                 className={cn(
                   "sidebar-icon-button absolute right-1.5 top-1/2 z-20 -translate-y-1/2 cursor-pointer rounded-sm px-1 text-ui-xs text-muted-foreground transition-opacity hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
-                  "pointer-events-none opacity-0 md:group-hover/archived-row:pointer-events-auto md:group-hover/archived-row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100",
+                  // Hover reveals it; a phone or touch screen always shows it.
+                  "md:pointer-fine:pointer-events-none md:pointer-fine:opacity-0 md:pointer-fine:group-hover/archived-row:pointer-events-auto md:pointer-fine:group-hover/archived-row:opacity-100 md:pointer-fine:focus-visible:pointer-events-auto md:pointer-fine:focus-visible:opacity-100",
                 )}
                 aria-label={`Unarchive ${hub.label}`}
                 onClick={(event) => {

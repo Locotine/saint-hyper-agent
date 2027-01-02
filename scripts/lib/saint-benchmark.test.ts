@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
+import large from "../../benchmarks/fast-harness/tasks/large.json" with { type: "json" };
 import suite from "../../benchmarks/fast-harness/tasks/suite.json" with { type: "json" };
 import {
   type BenchmarkResult,
@@ -11,6 +12,7 @@ import {
   type BenchmarkTask,
   checkTask,
   compareResults,
+  editTaskFiles,
   prepareWorkspace,
   stepsOf,
   suiteHash,
@@ -43,13 +45,14 @@ const result = (label: string, runs: BenchmarkRun[]): BenchmarkResult => ({
 });
 
 describe("the task suite", () => {
-  it.each(suite.tasks as unknown as BenchmarkTask[])(
+  it.each([...suite.tasks, ...large.tasks] as unknown as BenchmarkTask[])(
     "$id fails untouched and passes when solved",
     async (task) => {
       const root = path.join(scratch, task.id);
       prepareWorkspace(task, root);
       for (const step of stepsOf(task)) {
         expect(await checkTask(step, root, "")).not.toBeNull();
+        editTaskFiles(root, step.solution.edits);
         writeTaskFiles(root, step.solution.files ?? {});
         expect(await checkTask(step, root, step.solution.reply ?? "")).toBeNull();
       }

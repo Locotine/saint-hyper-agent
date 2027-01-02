@@ -33,8 +33,6 @@ describe("dockExplorerBrowseStore", () => {
       openFilePaths: ["src/a.ts"],
       expandedDirectories: new Set(["src"]),
       searchQuery: "read",
-      activeRootPath: null,
-      rootHistory: [],
       splitLayout: null,
     });
     expect(stateB).toEqual({
@@ -42,8 +40,6 @@ describe("dockExplorerBrowseStore", () => {
       openFilePaths: ["docs/b.md"],
       expandedDirectories: new Set(),
       searchQuery: "",
-      activeRootPath: null,
-      rootHistory: [],
       splitLayout: null,
     });
   });

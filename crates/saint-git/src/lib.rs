@@ -1,6 +1,6 @@
 //! Native Git operations for `saint-server` (Phase 1 hot-path offload).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -642,6 +642,21 @@ pub fn git_list_branches(cwd: &Path) -> Result<Vec<GitBranchInfo>, GitError> {
         });
     }
     Ok(branches)
+}
+
+/// Which of `paths`, relative to the folder `dir`, Git ignores: by a `.gitignore`, the
+/// repository's `info/exclude` or the user's own list. None outside a repository.
+pub fn git_ignored_paths(dir: &Path, paths: &[&str]) -> HashSet<String> {
+    const MOST: usize = 16 * 1024 * 1024;
+    if paths.is_empty() {
+        return HashSet::new();
+    }
+    // With `./` in front, no name is taken for a pathspec such as `:(top)`.
+    let asked: String = paths.iter().map(|path| format!("./{path}\0")).collect();
+    // It also fails when nothing is ignored.
+    let found = diff::capture(dir, &["check-ignore", "--stdin", "-z"], None, asked.as_bytes(), MOST);
+    let found = found.map(|found| found.patch).unwrap_or_default();
+    found.split('\0').filter_map(|path| path.strip_prefix("./")).map(str::to_string).collect()
 }
 
 pub fn git_is_repo(cwd: &Path) -> bool {

@@ -37,7 +37,7 @@ import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useHostId } from "~/hosts/hostScope";
 import { ColumnResizeHandle } from "../ui/ColumnResizeHandle";
 import { PanelStateMessage } from "./PanelStateMessage";
-import { resolveExplorerPathForBaseRoot, WorkspaceExplorerSidebar } from "./workspaceExplorer";
+import { WorkspaceExplorerSidebar } from "./workspaceExplorer";
 
 // The dock lays out as a fixed horizontal row, so the shared sidebar takes a
 // full-height fixed-width column (the editor's responsive default would collapse
@@ -72,10 +72,8 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   // unmounts on a thread switch and remounts on return, so useState here would
   // reset the selected file, expanded directories, and search query every time.
   const browseState = useDockExplorerBrowseStore(selectDockExplorerBrowseState(props.threadId));
-  const { selectedFilePath, expandedDirectories, searchQuery, activeRootPath, rootHistory } =
-    browseState;
+  const { selectedFilePath, expandedDirectories, searchQuery } = browseState;
   const splitLayout = dockExplorerSplitLayout(browseState);
-  const effectiveWorkspaceRoot = activeRootPath ?? props.workspaceRoot;
   const treeColumnRef = useRef<HTMLDivElement>(null);
   const [treeWidth, setTreeWidth] = useLocalStorage(
     TREE_WIDTH_STORAGE_KEY,
@@ -139,7 +137,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   const selectionRequestRef = useRef(0);
   const handleSelectFile = (path: string) => {
     const request = ++selectionRequestRef.current;
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
+    void flushWorkspaceEditors(queryClient, props.workspaceRoot, hostId).then((saved) => {
       if (saved && request === selectionRequestRef.current) {
         useDockExplorerBrowseStore.getState().selectFile(props.threadId, path);
       }
@@ -156,22 +154,18 @@ export const DockExplorerPane = function DockExplorerPane(props: {
 
   const handleCloseTabInGroup = (groupId: string, path: string) => {
     // A dirty buffer is saved first, like switching files.
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
+    void flushWorkspaceEditors(queryClient, props.workspaceRoot, hostId).then((saved) => {
       if (saved) handleSetSplitLayout((current) => closeFileInSplitGroup(current, groupId, path));
     });
   };
 
   const handleCloseDeletedPaths = (paths: readonly string[]) => {
     if (paths.length === 0) return;
-    if (effectiveWorkspaceRoot) {
-      discardDeletedWorkspaceFileState(queryClient, effectiveWorkspaceRoot, paths, hostId);
+    if (props.workspaceRoot) {
+      discardDeletedWorkspaceFileState(queryClient, props.workspaceRoot, paths, hostId);
     }
     handleSetSplitLayout((current) => closeDeletedPathsInSplitLayout(current, paths));
-    props.onDeletePaths?.(
-      paths.map((path) =>
-        resolveExplorerPathForBaseRoot(path, effectiveWorkspaceRoot, props.workspaceRoot),
-      ),
-    );
+    props.onDeletePaths?.(paths);
   };
 
   const handleToggleDirectory = (path: string) => {
@@ -180,33 +174,6 @@ export const DockExplorerPane = function DockExplorerPane(props: {
 
   const handleQueryChange = (query: string) => {
     useDockExplorerBrowseStore.getState().setSearchQuery(props.threadId, query);
-  };
-
-  const handleNavigateRoot = (nextRoot: string) => {
-    if (!effectiveWorkspaceRoot) return;
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
-      if (saved) {
-        useDockExplorerBrowseStore
-          .getState()
-          .navigateRoot(props.threadId, nextRoot, effectiveWorkspaceRoot);
-      }
-    });
-  };
-
-  const handleNavigateBack = () => {
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
-      if (saved) {
-        useDockExplorerBrowseStore.getState().navigateBackRoot(props.threadId, props.workspaceRoot);
-      }
-    });
-  };
-
-  const handleResetRoot = () => {
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
-      if (saved) {
-        useDockExplorerBrowseStore.getState().resetRoot(props.threadId);
-      }
-    });
   };
 
   return (
@@ -218,12 +185,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
         style={{ width: treeWidth }}
       >
         <WorkspaceExplorerSidebar
-          workspaceRoot={effectiveWorkspaceRoot}
-          projectWorkspaceRoot={props.workspaceRoot}
-          canNavigateBack={rootHistory.length > 0}
-          onNavigateRoot={handleNavigateRoot}
-          onNavigateBack={handleNavigateBack}
-          onResetRoot={handleResetRoot}
+          workspaceRoot={props.workspaceRoot}
           selectedFilePath={selectedFilePath}
           expandedDirectories={expandedDirectories}
           query={searchQuery}
@@ -253,7 +215,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
           onCloseTab={handleCloseTabInGroup}
           renderGroupBody={(group) => (
             <WorkspaceFilePreview
-              workspaceRoot={effectiveWorkspaceRoot}
+              workspaceRoot={props.workspaceRoot}
               filePath={group.selectedFilePath}
               previewModeStorageKey={DOCK_EXPLORER_PREVIEW_MODE_STORAGE_KEY}
               liveRevalidationEnabled={props.isVisible}

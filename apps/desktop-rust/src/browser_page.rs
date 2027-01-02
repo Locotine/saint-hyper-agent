@@ -1392,6 +1392,7 @@ mod tests {
         std::fs::create_dir_all(root.join("dir")).unwrap();
         std::fs::write(root.join("dir/a.txt"), "hello").unwrap();
         std::fs::write(base.join("secret"), "no").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("secret"), root.join("link")).unwrap();
         let read = |path: &str| {
             let (root, path) = (root.to_string_lossy().into_owned(), path.to_string());
@@ -1402,10 +1403,12 @@ mod tests {
             (files[0].name.as_str(), files[0].mime.as_str()),
             ("a.txt", "text/plain")
         );
+        let absolute = base.join("secret").to_string_lossy().into_owned();
         for (path, code) in [
+            #[cfg(unix)]
             ("link", "BrowserUploadPathOutsideWorkspace"),
             ("../secret", "BrowserUploadPathOutsideWorkspace"),
-            ("/etc/passwd", "BrowserUploadPathOutsideWorkspace"),
+            (absolute.as_str(), "BrowserUploadPathOutsideWorkspace"),
             ("dir", "BrowserUploadFileUnsupported"),
             ("missing", "BrowserUploadFileUnsupported"),
         ] {

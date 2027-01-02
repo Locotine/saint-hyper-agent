@@ -1,5 +1,40 @@
 # Changelog
 
+## 2.1.5 — 2027-01-02
+
+**The web app and the PWA catch up with the desktop app: messages stay in order, no ghost queue rows, and the actions that needed a mouse work on a phone. Claude finishes work in small projects in fewer steps.**
+
+### Added
+
+- **On a phone or tablet:** press and hold a chat, hub, tab or file for its menu on iPhone and iPad, tap a connected host's chat twice to rename it, and see the buttons for edited files, **Unarchive** and **Run in background** without hovering.
+- The Library downloads files that it cannot show when you open Saint in a browser.
+- An HTML preview in a browser has **Open in new tab**.
+- On a phone the Automations page lists your automations.
+- In full-access Claude chats, Saint's own shell runs the commands that Claude waits for, also on Windows with Git for Windows. Your own Claude rules and hooks go first; see the provider docs.
+- The Explorer shows folders that Git ignores in dimmed italics, and hidden ones underlined with **Show hidden items**.
+
+### Changed
+
+- Claude can edit, check and finish in one step, and a new chat in a small project starts with its text files. In our benchmark of small projects on Windows a task cost 27% less and took 35% less time, with every task passed in both versions. In a larger project the difference was not proven.
+- The Explorer is a single tree: a click opens or closes a folder.
+- Long chats open faster on the server.
+- After an update, an open web page or PWA loads the new version by itself once it is not in use.
+
+### Fixed
+
+- **Answers and thinking above your last message** when the clock of the phone was ahead. Saint now uses the server's time, and puts messages that were already stored in the wrong place back in order once, at the next start.
+- **"Queued · Other device"** stayed in the web app and the PWA after the message was sent or the device was gone. The row now shows only while that device is connected.
+- A connected host whose connection dropped could stay on "reconnecting", and its opened ports could point to the old connection.
+- Clicking twice for a new chat on a slow host left empty chats behind, and deleting a chat reported an error when only the answer was lost.
+- After a stopped or failed turn the agent is told which tool calls were cut off, so it checks instead of assuming.
+- Signing in to a connector from a phone ended on a page that cannot load. Saint now says to do it on the computer that runs it.
+- A setting changed on one device no longer resets settings of another that it had not heard of yet.
+
+### Not verified
+
+- The touch actions were tested in an emulated phone browser, not on a real iPhone or iPad.
+- A very heavy HTML page can still freeze Safari before **Open in new tab** can be pressed.
+
 ## 2.1.4 — 2026-12-30
 
 **Chats on connected hosts work like the ones on this computer, down to hubs, connectors and the in-app browser, and opening chats, tabs and the `/` menu is much faster.**

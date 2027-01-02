@@ -85,7 +85,12 @@ it("reveals Windows links using actual entry casing and still collapses manually
   );
 
   await expect.element(page.getByTitle("src/inner/readme.md", { exact: true })).toBeVisible();
-  expect(listDirectories).toHaveBeenCalledWith({ cwd, relativePath: "src", includeFiles: true });
+  expect(listDirectories).toHaveBeenCalledWith({
+    cwd,
+    markIgnored: true,
+    relativePath: "src",
+    includeFiles: true,
+  });
   await page.getByTitle("src", { exact: true }).click();
   await expect
     .element(page.getByTitle("src", { exact: true }))
@@ -171,7 +176,12 @@ it("refreshes an invalidated listing before resolving a Windows reveal", async (
   await expect
     .element(page.getByTitle("src/new", { exact: true }))
     .toHaveAttribute("aria-expanded", "true");
-  expect(listDirectories).toHaveBeenCalledWith({ cwd, relativePath: "src", includeFiles: true });
+  expect(listDirectories).toHaveBeenCalledWith({
+    cwd,
+    markIgnored: true,
+    relativePath: "src",
+    includeFiles: true,
+  });
 });
 
 it("keeps the open file, expanded directories, and search query when the thread remounts", async () => {
@@ -431,4 +441,59 @@ it("resizes the file tree with the separator's arrow keys", async () => {
   (separator.element() as HTMLElement).focus();
   await userEvent.keyboard("{ArrowRight}{ArrowRight}");
   await expect.poll(column).toBeGreaterThan(before);
+});
+
+it("tells ignored and hidden folders apart from the others", async () => {
+  localStorage.setItem("saint:explorer:show-hidden", "true");
+  try {
+    const listDirectories = vi
+      .fn<NativeApi["projects"]["listDirectories"]>()
+      .mockImplementation(async ({ relativePath }) => ({
+        entries: relativePath
+          ? [{ ...directory("dist/deep"), ignored: true }]
+          : [
+              directory(".git"),
+              { ...directory("dist"), ignored: true },
+              { ...directory("node_modules"), ignored: true },
+              directory("src"),
+            ],
+      }));
+    await renderExplorer("/repo/app", listDirectories);
+    const row = (path: string) => page.getByTitle(path, { exact: true });
+    await expect.element(row("src")).toHaveTextContent(/^src$/);
+    await expect.element(row("dist")).toHaveTextContent(/^distignored by Git$/);
+    await expect.element(row(".git")).toHaveTextContent(/^\.githidden$/);
+    await expect.element(row("node_modules")).toHaveTextContent(/^node_moduleshidden$/);
+    const style = (path: string) => getComputedStyle(row(path).element()).fontStyle;
+    expect(["dist", ".git", "node_modules", "src"].map(style)).toEqual([
+      "italic",
+      "italic",
+      "italic",
+      "normal",
+    ]);
+    // Only what is hidden is underlined too.
+    const line = (path: string) =>
+      getComputedStyle(row(path).element().querySelector("span")!).textDecorationLine;
+    expect(["dist", ".git", "node_modules"].map(line)).toEqual(["none", "underline", "underline"]);
+    expect(listDirectories).toHaveBeenCalledWith(expect.objectContaining({ markIgnored: true }));
+
+    // Everything in an ignored folder is ignored: in italics too.
+    await row("dist").click();
+    await expect.element(row("dist/deep")).toHaveTextContent(/^deepignored by Git$/);
+    expect(style("dist/deep")).toBe("italic");
+  } finally {
+    localStorage.removeItem("saint:explorer:show-hidden");
+  }
+});
+
+it("only opens and closes a folder in the tree, and never leaves the workspace root", async () => {
+  await renderExplorer("/repo/app", flatWorkspace());
+  const docs = page.getByTitle("docs", { exact: true });
+  await docs.dblClick();
+  await expect.element(docs).toHaveAttribute("aria-expanded", "false");
+  await expect.element(page.getByTitle("a.txt", { exact: true })).toBeVisible();
+  expect(page.getByText("..", { exact: true }).elements()).toHaveLength(0);
+  expect(
+    page.getByRole("button", { name: /parent folder|previous folder/i }).elements(),
+  ).toHaveLength(0);
 });

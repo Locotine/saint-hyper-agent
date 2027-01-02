@@ -76,7 +76,7 @@ export function EditedFileRow(props: EditedFileRowProps) {
         </span>
       </button>
 
-      <div className="grid shrink-0 items-center justify-items-end px-2.5 [&:focus-within_[data-edited-file-stat]]:opacity-0 [&:has([data-popup-open])_[data-edited-file-stat]]:opacity-0">
+      <div className="grid shrink-0 items-center justify-items-end px-2.5 pointer-fine:[&:focus-within_[data-edited-file-stat]]:opacity-0 pointer-fine:[&:has([data-popup-open])_[data-edited-file-stat]]:opacity-0">
         {hasDiffStat ? (
           <span
             data-edited-file-stat="true"
@@ -88,8 +88,9 @@ export function EditedFileRow(props: EditedFileRowProps) {
         ) : null}
         {/* One compact action pair per row: the preferred editor's own icon (opens the
             file in that app) plus its picker menu. The whole row already opens the
-            review, so no per-row Review button and no separate in-app open. */}
-        <div className="col-start-1 row-start-1 -mr-1.5 opacity-0 transition-opacity group-hover/edited-file-row:opacity-100 focus-within:opacity-100 pointer-coarse:pointer-events-none [&:has([data-popup-open])]:opacity-100">
+            review, so no per-row Review button and no separate in-app open. A touch screen
+            has no hover, so there the pair always shows, next to the counts. */}
+        <div className="col-start-1 row-start-1 -mr-1.5 opacity-0 transition-opacity group-hover/edited-file-row:opacity-100 focus-within:opacity-100 pointer-coarse:col-start-2 pointer-coarse:ml-2 pointer-coarse:opacity-100 [&:has([data-popup-open])]:opacity-100">
           <OpenInPicker
             variant="compact"
             {...(props.keybindings ? { keybindings: props.keybindings } : {})}

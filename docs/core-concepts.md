@@ -157,6 +157,12 @@ then use **Hand off thread → Continue in a new thread** and select that accoun
 carries the conversation history and uses the destination account's own credentials. A started
 thread's model picker cannot change its account in place.
 
+### On a phone or tablet
+
+- Press and hold a chat, hub, tab or file for the menu that a right-click opens. Tap a chat twice to rename it.
+- In the Library, tapping a file that Saint cannot show downloads it to the device.
+- A message queued on another device shows in the chat while that device is connected.
+
 ## Projects
 
 A project is the folder Saint works with.
@@ -482,7 +488,8 @@ The server checks a public HTTPS endpoint with an MCP initialization request. Wh
 is required, Saint uses OAuth with PKCE. It registers a client when possible or uses the
 owner's OAuth app. Sign-in expires after ten minutes and can complete only once.
 The browser confirms the connection or explains how to retry. After a successful
-sign-in, close the tab and return to Saint.
+sign-in, close the tab and return to Saint. The sign-in page returns to the computer that runs
+Saint, so connect there: a phone on the network cannot finish it, and says so.
 Claude, Codex and ACP receive local proxy URLs on new full-access
 turns outside plan mode. Disconnecting blocks new requests through the proxy. A turn's
 access expires when the turn ends.
@@ -663,6 +670,10 @@ complete current list.
 File and explorer panels can expand across the chat area. Restore returns to the
 split layout; closing the last maximized panel returns to the chat. Closing the
 last panel in the ordinary split layout keeps the panel launcher open.
+
+In the Explorer, a click opens or closes a folder in the tree. What Git ignores is in dimmed italics.
+**Show hidden items** (the eye button) also lists `.git`, `.saint*`, and dependency and build-cache
+folders such as `node_modules`, in dimmed, underlined italics.
 
 Word (`.docx`), Excel (`.xlsx`, `.xlsm`), PowerPoint (`.pptx`), and PDF files open as pages, sheets,
 and slides, read-only, on this computer and on a connected host. Saint asks before it loads a

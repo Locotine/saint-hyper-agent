@@ -1539,6 +1539,10 @@ pub async fn serve_static_or_spa(state: &AppState, path: &str, headers: &HeaderM
     } else {
         match resolve_contained_path(static_dir, trimmed) {
             Ok(p) if p.is_file() => p,
+            // A page from before an update asks for a file that is gone; the app is no answer.
+            _ if is_hashed_asset => {
+                return (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")], "Not found").into_response();
+            }
             _ => static_dir.join("index.html"),
         }
     };
@@ -2474,6 +2478,25 @@ mod attachment_access_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_asset_is_not_answered_with_the_app() {
+        let base = std::env::temp_dir().join(format!("saint-static-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("assets")).unwrap();
+        std::fs::write(base.join("index.html"), "<html>").unwrap();
+        std::fs::write(base.join("assets/new.js"), "1").unwrap();
+        let mut state = AppState::with_db(None, None);
+        Arc::make_mut(&mut state.config).static_dir = base.clone();
+        for (path, status, cached) in [
+            ("/assets/new.js", 200, "public, max-age=31536000, immutable"),
+            ("/assets/old.js", 404, "no-store"),
+            ("/some/route", 200, "no-cache"),
+        ] {
+            let answer = serve_static_or_spa(&state, path, &HeaderMap::new()).await;
+            assert_eq!((answer.status().as_u16(), &answer.headers()[CACHE_CONTROL]), (status, &HeaderValue::from_static(cached)), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     async fn create_project(state: &Arc<AppState>, scope: &str, id: &str, root: &str) {

@@ -6,7 +6,13 @@ import { render } from "vitest-browser-react";
 
 import "../../index.css";
 
-const fixture = vi.hoisted(() => ({ list: vi.fn(), grant: vi.fn(), navigate: vi.fn() }));
+const fixture = vi.hoisted(() => ({
+  list: vi.fn(),
+  grant: vi.fn(),
+  navigate: vi.fn(),
+  download: vi.fn(async (_input: { url: string; filename: string }) => {}),
+}));
+vi.mock("~/lib/browserDownload", () => ({ downloadUrlAsBlob: fixture.download }));
 vi.mock("~/nativeApi", () => {
   const api = {
     library: { list: fixture.list },
@@ -41,11 +47,12 @@ const PIXEL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 vi.mock("~/lib/wsHttpUrl", () => {
   const same = (path: string) => path;
+  const onHost = (_hostId: string, path: string) => path;
   return {
     buildTimeWsUrl: same,
     resolveWsHttpUrl: same,
-    resolveHostHttpUrlOrNull: same,
-    resolveHostHttpUrl: same,
+    resolveHostHttpUrlOrNull: onHost,
+    resolveHostHttpUrl: onHost,
     toAttachmentPreviewUrl: () => PIXEL,
     isHostAttachmentPath: same,
     hostAttachmentPreviewUrl: same,
@@ -127,7 +134,15 @@ it("shows files once, opens pictures, and leads to the chat they came from", asy
   await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 
   // Nothing here can show a spreadsheet, and a browser cannot reveal it in its folder.
-  await page.getByRole("button", { name: "Open chat: sheet.xlsx" }).click();
+  await page.getByRole("button", { name: "Download: sheet.xlsx" }).click();
+  await vi.waitFor(() =>
+    expect(fixture.download).toHaveBeenCalledExactlyOnceWith({
+      url: "/api/workspace/download?cwd=%2Fwork&path=sheet.xlsx",
+      filename: "sheet.xlsx",
+    }),
+  );
+  expect(fixture.navigate).not.toHaveBeenCalled();
+  await page.getByRole("button", { name: "Open chat: Quarterly numbers" }).last().click();
   expect(fixture.navigate).toHaveBeenLastCalledWith({
     to: "/$threadId",
     params: { threadId: "t1" },
